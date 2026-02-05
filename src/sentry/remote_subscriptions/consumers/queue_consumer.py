@@ -294,7 +294,9 @@ class SimpleQueueProcessingStrategy(ProcessingStrategy[KafkaPayload], Generic[T]
         try:
             result = self.decoder(message.payload)
 
-            assert isinstance(message.value, BrokerValue)
+            if not isinstance(message.value, BrokerValue):
+                logger.error("Invalid message value type", extra={"type": type(message.value).__name__})
+                return
             partition = message.value.partition
             offset = message.value.offset
 
