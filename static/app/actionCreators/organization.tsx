@@ -1,43 +1,37 @@
-// XXX(epurkhiser): Ensure the LatestContextStore is initialized before we set
-// the active org. Otherwise we will trigger an action that does nothing
-import 'sentry/stores/latestContextStore';
-
 import * as Sentry from '@sentry/react';
 
 import {addErrorMessage} from 'sentry/actionCreators/indicator';
 import {setActiveOrganization} from 'sentry/actionCreators/organizations';
-import type {ResponseMeta} from 'sentry/api';
+import type {ApiResult} from 'sentry/api';
 import {Client} from 'sentry/api';
 import OrganizationStore from 'sentry/stores/organizationStore';
-import PageFiltersStore from 'sentry/stores/pageFiltersStore';
 import ProjectsStore from 'sentry/stores/projectsStore';
 import TeamStore from 'sentry/stores/teamStore';
 import type {Organization, Team} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
-import {getPreloadedDataPromise} from 'sentry/utils/getPreloadedData';
+import FeatureFlagOverrides from 'sentry/utils/featureFlagOverrides';
+import {
+  addOrganizationFeaturesHandler,
+  buildSentryFeaturesHandler,
+} from 'sentry/utils/featureFlags';
 import parseLinkHeader from 'sentry/utils/parseLinkHeader';
+import type RequestError from 'sentry/utils/requestError/requestError';
 
-async function fetchOrg(
-  api: Client,
-  slug: string,
-  usePreload?: boolean
-): Promise<Organization> {
-  const [org] = await getPreloadedDataPromise(
-    'organization',
-    slug,
-    () =>
-      // This data should get preloaded in static/sentry/index.ejs
-      // If this url changes make sure to update the preload
-      api.requestPromise(`/organizations/${slug}/`, {
-        includeAllArgs: true,
-        query: {detailed: 0},
-      }),
-    usePreload
-  );
+async function fetchOrg(api: Client, slug: string): Promise<Organization> {
+  const [org] = await api.requestPromise(`/organizations/${slug}/`, {
+    includeAllArgs: true,
+    query: {detailed: 0, include_feature_flags: 1},
+  });
 
   if (!org) {
     throw new Error('retrieved organization is falsey');
   }
+
+  FeatureFlagOverrides.singleton().loadOrg(org);
+  addOrganizationFeaturesHandler({
+    organization: org,
+    handler: buildSentryFeaturesHandler('feature.organizations:'),
+  });
 
   OrganizationStore.onUpdate(org, {replace: true});
   setActiveOrganization(org);
@@ -52,44 +46,25 @@ async function fetchOrg(
 }
 
 async function fetchProjectsAndTeams(
-  slug: string,
-  usePreload?: boolean
-): Promise<
-  [
-    [Project[], string | undefined, XMLHttpRequest | ResponseMeta | undefined],
-    [Team[], string | undefined, XMLHttpRequest | ResponseMeta | undefined],
-  ]
-> {
+  slug: string
+): Promise<[ApiResult<Project[]>, ApiResult<Team[]>]> {
   // Create a new client so the request is not cancelled
   const uncancelableApi = new Client();
 
-  const projectsPromise = getPreloadedDataPromise(
-    'projects',
-    slug,
-    () =>
-      // This data should get preloaded in static/sentry/index.ejs
-      // If this url changes make sure to update the preload
-      uncancelableApi.requestPromise(`/organizations/${slug}/projects/`, {
-        includeAllArgs: true,
-        query: {
-          all_projects: 1,
-          collapse: ['latestDeploys', 'unusedFeatures'],
-        },
-      }),
-    usePreload
+  const projectsPromise = uncancelableApi.requestPromise(
+    `/organizations/${slug}/projects/`,
+    {
+      includeAllArgs: true,
+      query: {
+        all_projects: 1,
+        collapse: ['latestDeploys', 'unusedFeatures'],
+      },
+    }
   );
 
-  const teamsPromise = getPreloadedDataPromise(
-    'teams',
-    slug,
-    // This data should get preloaded in static/sentry/index.ejs
-    // If this url changes make sure to update the preload
-    () =>
-      uncancelableApi.requestPromise(`/organizations/${slug}/teams/`, {
-        includeAllArgs: true,
-      }),
-    usePreload
-  );
+  const teamsPromise = uncancelableApi.requestPromise(`/organizations/${slug}/teams/`, {
+    includeAllArgs: true,
+  });
 
   try {
     return await Promise.all([projectsPromise, teamsPromise]);
@@ -115,54 +90,46 @@ async function fetchProjectsAndTeams(
  *
  * @param api A reference to the api client
  * @param slug The organization slug
- * @param silent Should we silently update the organization (do not clear the
- *               current organization in the store)
- * @param usePreload Should the preloaded data be used if available?
  */
-export function fetchOrganizationDetails(
-  api: Client,
-  slug: string,
-  silent: boolean,
-  usePreload?: boolean
-) {
-  if (!silent) {
-    OrganizationStore.reset();
-    ProjectsStore.reset();
-    TeamStore.reset();
-    PageFiltersStore.onReset();
-  }
+export async function fetchOrganizationDetails(api: Client, slug: string): Promise<void> {
+  const getErrorMessage = (err: RequestError) => {
+    if (typeof err.responseJSON?.detail === 'string') {
+      return err.responseJSON?.detail;
+    }
+    if (typeof err.responseJSON?.detail?.message === 'string') {
+      return err.responseJSON?.detail.message;
+    }
+    return null;
+  };
 
   const loadOrganization = async () => {
+    let org: Organization | undefined = undefined;
     try {
-      await fetchOrg(api, slug, usePreload);
+      org = await fetchOrg(api, slug);
     } catch (err) {
       if (!err) {
-        return;
+        throw err;
       }
 
       OrganizationStore.onFetchOrgError(err);
 
       if (err.status === 403 || err.status === 401) {
-        const errMessage =
-          typeof err.responseJSON?.detail === 'string'
-            ? err.responseJSON?.detail
-            : typeof err.responseJSON?.detail?.message === 'string'
-              ? err.responseJSON?.detail.message
-              : null;
+        const errMessage = getErrorMessage(err);
 
         if (errMessage) {
           addErrorMessage(errMessage);
+          throw errMessage;
         }
 
-        return;
+        return undefined;
       }
-
       Sentry.captureException(err);
     }
+    return org;
   };
 
   const loadTeamsAndProjects = async () => {
-    const [[projects], [teams, , resp]] = await fetchProjectsAndTeams(slug, usePreload);
+    const [[projects], [teams, , resp]] = await fetchProjectsAndTeams(slug);
 
     ProjectsStore.loadInitialData(projects ?? []);
 
@@ -175,7 +142,8 @@ export function fetchOrganizationDetails(
     } else {
       TeamStore.loadInitialData(teams);
     }
+    return [projects, teams];
   };
 
-  return Promise.all([loadOrganization(), loadTeamsAndProjects()]);
+  await Promise.all([loadOrganization(), loadTeamsAndProjects()]);
 }

@@ -2,7 +2,7 @@ import uuid
 from unittest import mock
 from unittest.mock import ANY, patch
 
-import responses
+import orjson
 from django.core import mail
 from django.core.mail.message import EmailMultiAlternatives
 
@@ -14,8 +14,7 @@ from sentry.models.projectownership import ProjectOwnership
 from sentry.models.rule import Rule
 from sentry.tasks.digests import deliver_digest
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest, TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
-from sentry.testutils.helpers.slack import get_blocks_and_fallback_text
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.skips import requires_snuba
 from tests.sentry.issues.test_utils import OccurrenceTestMixin
 
@@ -44,7 +43,7 @@ class DigestNotificationTest(TestCase, OccurrenceTestMixin, PerformanceIssueTest
             event = self.store_event(
                 data={
                     "message": "oh no",
-                    "timestamp": iso_format(before_now(days=1)),
+                    "timestamp": before_now(days=1).isoformat(),
                     "fingerprint": [fingerprint],
                 },
                 project_id=self.project.id,
@@ -138,6 +137,8 @@ class DigestNotificationTest(TestCase, OccurrenceTestMixin, PerformanceIssueTest
                 "team_ids": ANY,
                 "user_ids": ANY,
                 "notification_uuid": ANY,
+                "number_of_rules": ANY,
+                "group_count": ANY,
             },
         )
 
@@ -154,7 +155,6 @@ class DigestNotificationTest(TestCase, OccurrenceTestMixin, PerformanceIssueTest
 
 
 class DigestSlackNotification(SlackActivityNotificationTest):
-    @responses.activate
     @mock.patch.object(sentry, "digests")
     def test_slack_digest_notification_block(self, digests):
         """
@@ -165,9 +165,9 @@ class DigestSlackNotification(SlackActivityNotificationTest):
         backend = RedisBackend()
         digests.backend.digest = backend.digest
         digests.enabled.return_value = True
-        timestamp_raw = before_now(days=1)
+        timestamp_raw = before_now(days=1).replace(microsecond=0)
         timestamp_secs = int(timestamp_raw.timestamp())
-        timestamp = iso_format(timestamp_raw)
+        timestamp = timestamp_raw.isoformat()
         key = f"slack:p:{self.project.id}:IssueOwners::AllMembers"
         rule = Rule.objects.create(project=self.project, label="my rule")
         event1 = self.store_event(
@@ -205,8 +205,9 @@ class DigestSlackNotification(SlackActivityNotificationTest):
         with self.tasks():
             deliver_digest(key)
 
-        assert len(responses.calls) >= 1
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        assert self.mock_post.call_count == 1
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         assert (
             fallback_text
             == f"<!date^{timestamp_secs}^2 issues detected {{date_pretty}} in| Digest Report for> <http://testserver/organizations/{self.organization.slug}/projects/{self.project.slug}/|{self.project.name}>"
@@ -215,18 +216,33 @@ class DigestSlackNotification(SlackActivityNotificationTest):
         assert blocks[0]["text"]["text"] == fallback_text
 
         assert event1.group
-        event1_alert_title = f":red_circle: <http://testserver/organizations/{self.organization.slug}/issues/{event1.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*{event1.group.title}*>"
+        emoji = "red_circle"
+        event1_alert_title = {
+            "url": f"http://testserver/organizations/{self.organization.slug}/issues/{event1.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue",
+            "text": f"{event1.group.title}",
+        }
 
         assert event2.group
-        event2_alert_title = f":red_circle: <http://testserver/organizations/{self.organization.slug}/issues/{event2.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*{event2.group.title}*>"
+        event2_alert_title = {
+            "url": f"http://testserver/organizations/{self.organization.slug}/issues/{event2.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue",
+            "text": f"{event2.group.title}",
+        }
 
         # digest order not definitive
         try:
-            assert blocks[1]["text"]["text"] == event1_alert_title
-            assert blocks[5]["text"]["text"] == event2_alert_title
+            assert blocks[1]["elements"][0]["elements"][-1]["text"] == event1_alert_title["text"]
+            assert blocks[1]["elements"][0]["elements"][-1]["url"] == event1_alert_title["url"]
+            assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+            assert blocks[5]["elements"][0]["elements"][-1]["text"] == event2_alert_title["text"]
+            assert blocks[5]["elements"][0]["elements"][-1]["url"] == event2_alert_title["url"]
+            assert blocks[5]["elements"][0]["elements"][0]["name"] == emoji
         except AssertionError:
-            assert blocks[1]["text"]["text"] == event2_alert_title
-            assert blocks[5]["text"]["text"] == event1_alert_title
+            assert blocks[1]["elements"][0]["elements"][-1]["text"] == event2_alert_title["text"]
+            assert blocks[1]["elements"][0]["elements"][-1]["url"] == event2_alert_title["url"]
+            assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+            assert blocks[5]["elements"][0]["elements"][-1]["text"] == event1_alert_title["text"]
+            assert blocks[5]["elements"][0]["elements"][-1]["url"] == event1_alert_title["url"]
+            assert blocks[5]["elements"][0]["elements"][0]["name"] == emoji
 
         assert (
             blocks[3]["elements"][0]["text"]

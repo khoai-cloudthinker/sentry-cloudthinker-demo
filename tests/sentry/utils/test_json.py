@@ -42,8 +42,8 @@ class JSONSerializationTest(TestCase):
         self.assertEqual(json.dumps(res), "null")
 
     def test_enum(self):
-        enum = Enum("foo", "a b c")
-        res = enum.a
+        EnumFoo = Enum("EnumFoo", "a b c")
+        res = EnumFoo.a
         self.assertEqual(json.dumps(res), "1")
 
     def test_translation(self):
@@ -89,42 +89,3 @@ class JSONHelpersTest(TestCase):
 
     def test_prune_empty_keys_none_input(self):
         assert json.prune_empty_keys(None) is None
-
-    def test_apply_key_filter_with_key_list(self):
-        dog_data = {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-            "bad_dogs": None,
-        }
-        keep_keys = ["dogs_are_great", "good_dogs"]
-
-        assert json.apply_key_filter(dog_data, keep_keys=keep_keys,) == {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-        }
-
-    def test_apply_key_filter_with_callback(self):
-        dog_data = {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-            "bad_dogs": None,
-        }
-        keep_keys = ["dogs_are_great", "good_dogs"]
-
-        assert json.apply_key_filter(dog_data, key_filter=lambda key: key in keep_keys,) == {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-        }
-
-    def test_apply_key_filter_no_filter(self):
-        dog_data = {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-            "bad_dogs": None,
-        }
-
-        assert json.apply_key_filter(dog_data,) == {
-            "dogs_are_great": True,
-            "good_dogs": "all",
-            "bad_dogs": None,
-        }

@@ -1,14 +1,8 @@
-import {useMemo} from 'react';
-import {type Theme, useTheme} from '@emotion/react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
-import Color from 'color';
-import type {
-  BarSeriesOption,
-  LegendComponentOption,
-  SeriesOption,
-  TooltipComponentOption,
-} from 'echarts';
+import type {BarSeriesOption, LegendComponentOption, SeriesOption} from 'echarts';
 
+import type {BaseChartProps} from 'sentry/components/charts/baseChart';
 import BaseChart from 'sentry/components/charts/baseChart';
 import Legend from 'sentry/components/charts/components/legend';
 import xAxis from 'sentry/components/charts/components/xAxis';
@@ -21,87 +15,39 @@ import {DATA_CATEGORY_INFO} from 'sentry/constants';
 import {IconWarning} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {DataCategoryInfo, IntervalPeriod, SelectValue} from 'sentry/types/core';
-import {parsePeriodToHours, statsPeriodToDays} from 'sentry/utils/dates';
-import {hasCustomMetrics} from 'sentry/utils/metrics/features';
-import commonTheme from 'sentry/utils/theme';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {DataCategory, IntervalPeriod, SelectValue} from 'sentry/types/core';
+import {parsePeriodToHours} from 'sentry/utils/duration/parsePeriodToHours';
+import {statsPeriodToDays} from 'sentry/utils/duration/statsPeriodToDays';
+import type {Theme} from 'sentry/utils/theme';
+import {isChonkTheme} from 'sentry/utils/theme/withChonk';
+import {formatUsageWithUnits} from 'sentry/views/organizationStats/utils';
 
-import {formatUsageWithUnits} from '../utils';
-
-import {getTooltipFormatter, getXAxisDates, getXAxisLabelInterval} from './utils';
-
-const GIGABYTE = 10 ** 9;
-
-const COLOR_ERRORS = Color(commonTheme.dataCategory.errors).lighten(0.25).string();
-const COLOR_TRANSACTIONS = Color(commonTheme.dataCategory.transactions)
-  .lighten(0.35)
-  .string();
-const COLOR_ATTACHMENTS = Color(commonTheme.dataCategory.attachments)
-  .lighten(0.65)
-  .string();
-
-const COLOR_DROPPED = commonTheme.red300;
-const COLOR_FILTERED = commonTheme.pink100;
+import {getTooltipFormatter, getXAxisDates, getXAxisLabelVisibility} from './utils';
 
 export type CategoryOption = {
   /**
    * Scale of y-axis with no usage data.
    */
   yAxisMinInterval: number;
-} & SelectValue<DataCategoryInfo['plural']>;
+} & SelectValue<DataCategory>;
 
-export const CHART_OPTIONS_DATACATEGORY: CategoryOption[] = [
-  {
-    label: DATA_CATEGORY_INFO.error.titleName,
-    value: DATA_CATEGORY_INFO.error.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.transaction.titleName,
-    value: DATA_CATEGORY_INFO.transaction.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.replay.titleName,
-    value: DATA_CATEGORY_INFO.replay.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.attachment.titleName,
-    value: DATA_CATEGORY_INFO.attachment.plural,
-    disabled: false,
-    yAxisMinInterval: 0.5 * GIGABYTE,
-  },
-  {
-    label: DATA_CATEGORY_INFO.profile.titleName,
-    value: DATA_CATEGORY_INFO.profile.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.monitor.titleName,
-    value: DATA_CATEGORY_INFO.monitor.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-  {
-    label: DATA_CATEGORY_INFO.metrics.titleName,
-    value: DATA_CATEGORY_INFO.metrics.plural,
-    disabled: false,
-    yAxisMinInterval: 100,
-  },
-];
+export const CHART_OPTIONS_DATACATEGORY = [
+  ...Object.values(DATA_CATEGORY_INFO)
+    .filter(categoryInfo => categoryInfo.statsInfo.showExternalStats)
+    .map(categoryInfo => ({
+      label: categoryInfo.titleName,
+      value: categoryInfo.plural,
+      disabled: false,
+      yAxisMinInterval: categoryInfo.statsInfo.yAxisMinInterval,
+    })),
+] satisfies CategoryOption[];
 
 export enum ChartDataTransform {
   CUMULATIVE = 'cumulative',
   PERIODIC = 'periodic',
 }
 
-export const CHART_OPTIONS_DATA_TRANSFORM: SelectValue<ChartDataTransform>[] = [
+export const CHART_OPTIONS_DATA_TRANSFORM: Array<SelectValue<ChartDataTransform>> = [
   {
     label: t('Cumulative'),
     value: ChartDataTransform.CUMULATIVE,
@@ -114,30 +60,25 @@ export const CHART_OPTIONS_DATA_TRANSFORM: SelectValue<ChartDataTransform>[] = [
   },
 ];
 
-const enum SeriesTypes {
+export const enum SeriesTypes {
   ACCEPTED = 'Accepted',
-  DROPPED = 'Dropped',
-  PROJECTED = 'Projected',
+  ACCEPTED_STORED = 'Accepted (stored)',
   FILTERED = 'Filtered',
+  RATE_LIMITED = 'Rate Limited',
+  INVALID = 'Invalid',
+  CLIENT_DISCARD = 'Client Discard',
+  PROJECTED = 'Projected',
 }
 
 export type UsageChartProps = {
-  dataCategory: DataCategoryInfo['plural'];
-
+  dataCategory: DataCategory;
   dataTransform: ChartDataTransform;
   usageDateEnd: string;
-
   usageDateStart: string;
   /**
    * Usage data to draw on chart
    */
   usageStats: ChartStats;
-
-  /**
-   * Override chart colors for each outcome
-   */
-  categoryColors?: string[];
-
   /**
    * Config for category dropdown options
    */
@@ -146,13 +87,11 @@ export type UsageChartProps = {
    * Additional data to draw on the chart alongside usage
    */
   chartSeries?: SeriesOption[];
-
   /**
    * Replace default tooltip
    */
-  chartTooltip?: TooltipComponentOption;
+  chartTooltip?: BaseChartProps['tooltip'];
   errors?: Record<string, Error>;
-
   /**
    * Modify the usageStats using the transformation method selected.
    * If the parent component will handle the data transformation, you should
@@ -162,15 +101,18 @@ export type UsageChartProps = {
     stats: Readonly<ChartStats>,
     transform: Readonly<ChartDataTransform>
   ) => ChartStats;
-
   isError?: boolean;
   isLoading?: boolean;
-
+  /**
+   * Selected map of each legend item.
+   * Default to be selected if item is not in the map
+   */
+  legendSelected?: Record<string, boolean>;
+  onLegendSelectChanged?: BaseChartProps['onLegendSelectChanged'];
   /**
    * Intervals between the x-axis values
    */
   usageDateInterval?: IntervalPeriod;
-
   /**
    * Display datetime in UTC
    */
@@ -188,9 +130,11 @@ const cumulativeTotalDataTransformation: UsageChartProps['handleDataTransformati
 ) => {
   const chartData: ChartStats = {
     accepted: [],
-    dropped: [],
-    projected: [],
     filtered: [],
+    rateLimited: [],
+    invalid: [],
+    clientDiscard: [],
+    projected: [],
     reserved: [],
     onDemand: [],
   };
@@ -199,7 +143,7 @@ const cumulativeTotalDataTransformation: UsageChartProps['handleDataTransformati
   Object.keys(stats).forEach(k => {
     let count = 0;
 
-    chartData[k] = stats[k].map((stat: any) => {
+    (chartData as any)[k] = (stats as any)[k].map((stat: any) => {
       const [x, y] = stat.value;
       count = isCumulative ? count + y : y;
 
@@ -222,10 +166,14 @@ const getUnitYaxisFormatter =
 
 export type ChartStats = {
   accepted: NonNullable<BarSeriesOption['data']>;
-  dropped: NonNullable<BarSeriesOption['data']>;
   projected: NonNullable<BarSeriesOption['data']>;
+  accepted_stored?: NonNullable<BarSeriesOption['data']>;
+  clientDiscard?: NonNullable<BarSeriesOption['data']>;
+  dropped?: NonNullable<BarSeriesOption['data']>;
   filtered?: NonNullable<BarSeriesOption['data']>;
+  invalid?: NonNullable<BarSeriesOption['data']>;
   onDemand?: NonNullable<BarSeriesOption['data']>;
+  rateLimited?: NonNullable<BarSeriesOption['data']>;
   reserved?: NonNullable<BarSeriesOption['data']>;
 };
 
@@ -257,8 +205,7 @@ function chartMetadata({
   chartLabel: React.ReactNode;
   tooltipValueFormatter: (val?: number) => string;
   xAxisData: string[];
-  xAxisLabelInterval: number;
-  xAxisTickInterval: number;
+  xAxisLabelVisibility: Record<number, boolean>;
   yAxisMinInterval: number;
 } {
   const selectDataCategory = categoryOptions.find(o => o.value === dataCategory);
@@ -275,7 +222,7 @@ function chartMetadata({
     const isProjected = k === SeriesTypes.PROJECTED;
 
     // Map the array and destructure elements to avoid side-effects
-    chartData[k] = chartData[k]?.map((stat: any) => {
+    (chartData as any)[k] = (chartData as any)[k]?.map((stat: any) => {
       return {
         ...stat,
         tooltip: {show: false},
@@ -290,11 +237,6 @@ function chartMetadata({
   if (dataPeriod < 0 || barPeriod < 0) {
     throw new Error('UsageChart: Unable to parse data time period');
   }
-
-  const {xAxisTickInterval, xAxisLabelInterval} = getXAxisLabelInterval(
-    dataPeriod,
-    dataPeriod / barPeriod
-  );
 
   const {label, yAxisMinInterval} = selectDataCategory;
 
@@ -312,30 +254,30 @@ function chartMetadata({
     usageDateInterval
   );
 
+  const {xAxisLabelVisibility} = getXAxisLabelVisibility(dataPeriod, xAxisDates);
+
   return {
     chartLabel: label,
     chartData,
     xAxisData: xAxisDates,
-    xAxisTickInterval,
-    xAxisLabelInterval,
+    xAxisLabelVisibility,
     yAxisMinInterval,
     tooltipValueFormatter: getTooltipFormatter(dataCategory),
   };
 }
 
-function chartColors(theme: Theme, dataCategory: UsageChartProps['dataCategory']) {
-  const COLOR_PROJECTED = theme.chartOther;
-
-  if (dataCategory === DATA_CATEGORY_INFO.error.plural) {
-    return [COLOR_ERRORS, COLOR_FILTERED, COLOR_DROPPED, COLOR_PROJECTED];
-  }
-
-  if (dataCategory === DATA_CATEGORY_INFO.attachment.plural) {
-    return [COLOR_ATTACHMENTS, COLOR_FILTERED, COLOR_DROPPED, COLOR_PROJECTED];
-  }
-
-  return [COLOR_TRANSACTIONS, COLOR_FILTERED, COLOR_DROPPED, COLOR_PROJECTED];
-}
+const outputChartColors = (theme: Theme) => {
+  return isChonkTheme(theme)
+    ? theme.chart.getColorPalette(5)
+    : ([
+        theme.chart.colors[5][0],
+        theme.chart.colors[5][2],
+        theme.chart.colors[5][3],
+        theme.chart.colors[5][4],
+        theme.chart.colors[5][5],
+        theme.chartOther, // Projected
+      ] as const);
+};
 
 function UsageChartBody({
   usageDateStart,
@@ -345,7 +287,6 @@ function UsageChartBody({
   dataTransform,
   chartSeries,
   chartTooltip,
-  categoryColors,
   isLoading,
   isError,
   errors,
@@ -354,18 +295,10 @@ function UsageChartBody({
   usageDateShowUtc = true,
   yAxisFormatter,
   handleDataTransformation = cumulativeTotalDataTransformation,
+  legendSelected,
+  onLegendSelectChanged,
 }: UsageChartProps) {
   const theme = useTheme();
-  const organization = useOrganization();
-
-  const filteredOptions = useMemo(() => {
-    return categoryOptions.filter(option => {
-      if (option.value !== DATA_CATEGORY_INFO.metrics.plural) {
-        return true;
-      }
-      return hasCustomMetrics(organization);
-    });
-  }, [organization, categoryOptions]);
 
   if (isLoading) {
     return (
@@ -393,11 +326,10 @@ function UsageChartBody({
     chartData,
     tooltipValueFormatter,
     xAxisData,
-    xAxisTickInterval,
-    xAxisLabelInterval,
     yAxisMinInterval,
+    xAxisLabelVisibility,
   } = chartMetadata({
-    categoryOptions: filteredOptions,
+    categoryOptions,
     dataCategory,
     handleDataTransformation: handleDataTransformation!,
     usageStats,
@@ -407,34 +339,31 @@ function UsageChartBody({
     usageDateInterval,
     usageDateShowUtc,
   });
+  function chartLegendData(): LegendComponentOption['data'] {
+    const legend: LegendComponentOption['data'] = [];
 
-  function chartLegendData() {
-    const legend: LegendComponentOption['data'] = [
-      ...(chartData.reserved && chartData.reserved.length > 0
-        ? []
-        : [
-            {
-              name: SeriesTypes.ACCEPTED,
-            },
-          ]),
-    ];
-
-    if (chartData.filtered && chartData.filtered.length > 0) {
-      legend.push({
-        name: SeriesTypes.FILTERED,
-      });
+    if (!chartData.reserved || chartData.reserved.length === 0) {
+      legend.push({name: SeriesTypes.ACCEPTED});
     }
 
-    if (chartData.dropped.length > 0) {
-      legend.push({
-        name: SeriesTypes.DROPPED,
-      });
+    if ((chartData.filtered ?? []).length > 0) {
+      legend.push({name: SeriesTypes.FILTERED});
+    }
+
+    if ((chartData.rateLimited ?? []).length > 0) {
+      legend.push({name: SeriesTypes.RATE_LIMITED});
+    }
+
+    if ((chartData.invalid ?? []).length > 0) {
+      legend.push({name: SeriesTypes.INVALID});
+    }
+
+    if ((chartData.clientDiscard ?? []).length > 0) {
+      legend.push({name: SeriesTypes.CLIENT_DISCARD});
     }
 
     if (chartData.projected.length > 0) {
-      legend.push({
-        name: SeriesTypes.PROJECTED,
-      });
+      legend.push({name: SeriesTypes.PROJECTED});
     }
 
     if (chartSeries) {
@@ -448,9 +377,7 @@ function UsageChartBody({
     return legend;
   }
 
-  const colors = categoryColors?.length
-    ? categoryColors
-    : chartColors(theme, dataCategory);
+  const colors = outputChartColors(theme);
 
   const series: SeriesOption[] = [
     barSeries({
@@ -460,6 +387,28 @@ function UsageChartBody({
       stack: 'usage',
       legendHoverLink: false,
     }),
+    ...(chartData.accepted_stored
+      ? [
+          barSeries({
+            name: SeriesTypes.ACCEPTED,
+            data: chartData.accepted_stored,
+            barMinHeight: 1,
+            barGap: '-100%',
+            z: 3,
+            silent: true,
+            tooltip: {show: false},
+            itemStyle: {
+              decal: {
+                color: theme.subText,
+                dashArrayX: [1, 0],
+                dashArrayY: [3, 5],
+                rotation: -Math.PI / 4,
+              },
+            },
+            legendHoverLink: false,
+          }),
+        ]
+      : []),
     barSeries({
       name: SeriesTypes.FILTERED,
       data: chartData.filtered,
@@ -468,8 +417,21 @@ function UsageChartBody({
       legendHoverLink: false,
     }),
     barSeries({
-      name: SeriesTypes.DROPPED,
-      data: chartData.dropped,
+      name: SeriesTypes.RATE_LIMITED,
+      data: chartData.rateLimited,
+      barMinHeight: 1,
+      stack: 'usage',
+      legendHoverLink: false,
+    }),
+    barSeries({
+      name: SeriesTypes.INVALID,
+      data: chartData.invalid,
+      stack: 'usage',
+      legendHoverLink: false,
+    }),
+    barSeries({
+      name: SeriesTypes.CLIENT_DISCARD,
+      data: chartData.clientDiscard,
       stack: 'usage',
       legendHoverLink: false,
     }),
@@ -487,6 +449,13 @@ function UsageChartBody({
   return (
     <BaseChart
       colors={colors}
+      options={{
+        aria: {
+          decal: {
+            show: true,
+          },
+        },
+      }}
       grid={{bottom: '3px', left: '3px', right: '10px', top: '40px'}}
       xAxis={xAxis({
         show: true,
@@ -494,11 +463,12 @@ function UsageChartBody({
         name: 'Date',
         data: xAxisData,
         axisTick: {
-          interval: xAxisTickInterval,
           alignWithLabel: true,
         },
         axisLabel: {
-          interval: xAxisLabelInterval,
+          interval: function (index: number) {
+            return xAxisLabelVisibility[index]!;
+          },
           formatter: (label: string) => label.slice(0, 6), // Limit label to 6 chars
         },
         theme,
@@ -522,12 +492,13 @@ function UsageChartBody({
               valueFormatter: tooltipValueFormatter,
             }
       }
-      onLegendSelectChanged={() => {}}
+      onLegendSelectChanged={onLegendSelectChanged}
       legend={Legend({
         right: 10,
         top: 5,
         data: chartLegendData(),
         theme,
+        selected: legendSelected,
       })}
     />
   );

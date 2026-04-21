@@ -6,10 +6,10 @@ from unittest.mock import MagicMock, patch
 
 import orjson
 from django.core.cache import cache
+from django.test import override_settings
 from urllib3 import HTTPResponse
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 
-from sentry import options
 from sentry.constants import PLACEHOLDER_EVENT_TITLES
 from sentry.event_manager import (
     SEER_ERROR_COUNT_KEY,
@@ -19,6 +19,7 @@ from sentry.event_manager import (
 )
 from sentry.models.group import Group
 from sentry.testutils.cases import TestCase
+from sentry.testutils.helpers import override_options
 from sentry.testutils.helpers.features import apply_feature_flag_on_cls
 from sentry.testutils.helpers.task_runner import TaskRunner
 from sentry.testutils.skips import requires_snuba
@@ -75,6 +76,22 @@ class TestGetEventSeverity(TestCase):
         assert reason == "ml"
         assert cache.get(SEER_ERROR_COUNT_KEY) == 0
 
+        with (
+            override_options({"seer.api.use-shared-secret": 1.0}),
+            override_settings(SEER_API_SHARED_SECRET="some-secret"),
+        ):
+            _get_severity_score(event)
+            mock_urlopen.assert_called_with(
+                "POST",
+                "/v0/issues/severity-score",
+                body=orjson.dumps(payload),
+                headers={
+                    "content-type": "application/json;charset=utf-8",
+                    "Authorization": "Rpcsignature rpc0:b14214093c3e7c633e68ac90b01087e710fe2f96c0544b232b9ec9bc6ca971f4",
+                },
+                timeout=0.2,
+            )
+
     @patch(
         "sentry.event_manager.severity_connection_pool.urlopen",
         return_value=HTTPResponse(body=orjson.dumps({"severity": 0.1231})),
@@ -126,9 +143,7 @@ class TestGetEventSeverity(TestCase):
             )
         )
         event = manager.save(self.project.id)
-        # `title` is a property with no setter, but it pulls from `metadata`, so it's equivalent
-        # to set it there. (We have to ignore mypy because `metadata` isn't supposed to be mutable.)
-        event.get_event_metadata()["title"] = "Dogs are great!"  # type: ignore[index]
+        event.data["metadata"]["title"] = "Dogs are great!"
 
         _get_severity_score(event)
 
@@ -307,6 +322,7 @@ class TestGetEventSeverity(TestCase):
 
 
 @apply_feature_flag_on_cls("projects:first-event-severity-calculation")
+@apply_feature_flag_on_cls("organizations:seer-based-priority")
 class TestEventManagerSeverity(TestCase):
     @patch("sentry.event_manager._get_severity_score", return_value=(0.1121, "ml"))
     def test_flag_on(self, mock_get_severity_score: MagicMock):
@@ -406,15 +422,15 @@ class TestEventManagerSeverity(TestCase):
 
     @patch("sentry.event_manager._get_severity_score")
     def test_killswitch_on(self, mock_get_severity_score: MagicMock):
-        options.set("issues.skip-seer-requests", [self.project.id])
-        event = EventManager(
-            make_event(
-                exception={"values": [{"type": "NopeError", "value": "Nopey McNopeface"}]},
-                platform="python",
-            )
-        ).save(self.project.id)
+        with override_options({"issues.severity.skip-seer-requests": [self.project.id]}):
+            event = EventManager(
+                make_event(
+                    exception={"values": [{"type": "NopeError", "value": "Nopey McNopeface"}]},
+                    platform="python",
+                )
+            ).save(self.project.id)
 
-        assert event.group
-        assert "severity" not in event.group.get_event_metadata()
-        assert cache.get(SEER_ERROR_COUNT_KEY) is None
-        assert mock_get_severity_score.call_count == 0
+            assert event.group
+            assert "severity" not in event.group.get_event_metadata()
+            assert cache.get(SEER_ERROR_COUNT_KEY) is None
+            assert mock_get_severity_score.call_count == 0

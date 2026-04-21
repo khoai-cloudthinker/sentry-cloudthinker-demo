@@ -1,5 +1,5 @@
+from django.http.request import HttpRequest
 from django.http.response import HttpResponseBase
-from rest_framework.request import Request
 
 from sentry.auth.providers.saml2.forms import URLMetadataForm
 from sentry.auth.providers.saml2.provider import Attributes, SAML2Provider
@@ -18,20 +18,21 @@ class WaitForCompletion(AuthView):
     This is simply an extra step to wait for them to complete that.
     """
 
-    def handle(self, request: Request, helper) -> HttpResponseBase:
+    def handle(self, request: HttpRequest, pipeline) -> HttpResponseBase:
         if "continue_setup" in request.POST:
-            return helper.next_step()
+            return pipeline.next_step()
 
         return self.respond("sentry_auth_rippling/wait-for-completion.html")
 
 
 class RipplingSAML2Provider(SAML2Provider):
     name = "Rippling"
+    key = "rippling"
 
-    def get_saml_setup_pipeline(self):
+    def get_saml_setup_pipeline(self) -> list[AuthView]:
         return [SelectIdP(), WaitForCompletion()]
 
-    def attribute_mapping(self):
+    def attribute_mapping(self) -> dict[str, str]:
         return {
             Attributes.IDENTIFIER: "user_id",
             Attributes.USER_EMAIL: "urn:oid:1.2.840.113549.1.9.1.1",

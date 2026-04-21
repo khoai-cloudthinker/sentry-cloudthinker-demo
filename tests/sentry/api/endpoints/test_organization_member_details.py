@@ -5,22 +5,24 @@ from django.db.models import F
 from django.test import override_settings
 from django.urls import reverse
 
+from sentry import audit_log
 from sentry.auth.authenticators.recovery_code import RecoveryCodeInterface
 from sentry.auth.authenticators.totp import TotpInterface
-from sentry.models.authenticator import Authenticator
 from sentry.models.authprovider import AuthProvider
-from sentry.models.options.user_option import UserOption
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import InviteStatus, OrganizationMember
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
 from sentry.roles import organization_roles
 from sentry.silo.base import SiloMode
+from sentry.testutils.asserts import assert_org_audit_log_exists
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import with_feature
 from sentry.testutils.helpers.options import override_options
 from sentry.testutils.hybrid_cloud import HybridCloudTestMixin
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode
+from sentry.users.models.authenticator import Authenticator
+from sentry.users.models.user_option import UserOption
 from tests.sentry.api.endpoints.test_organization_member_index import (
     mock_organization_roles_get_factory,
 )
@@ -140,9 +142,59 @@ class GetOrganizationMemberTest(OrganizationMemberTestBase):
         role_ids = [role["id"] for role in response.data["teamRoleList"]]
         assert role_ids == ["contributor", "admin"]
 
+    def test_does_not_include_secondary_emails(self):
+        # Create a user with multiple email addresses
+        user = self.create_user("primary@example.com", username="multi_email_user")
+        self.create_useremail(user, "secondary1@example.com")
+        self.create_useremail(user, "secondary2@example.com")
+
+        # Add user to organization
+        member = self.create_member(organization=self.organization, user=user, role="member")
+
+        response = self.get_success_response(self.organization.slug, member.id)
+
+        # Check that only primary email is present and no other email addresses are exposed
+        assert response.data["email"] == "primary@example.com"
+        assert "emails" not in response.data["user"]
+        assert "emails" not in response.data.get("serializedUser", {})
+
+    def test_does_not_serialize_placeholder_member(self):
+        invite = self.create_member_invite(organization=self.organization)
+        placeholder_om = invite.organization_member
+
+        response = self.get_error_response(self.organization.slug, placeholder_om.id)
+        assert response.data["detail"] == "The requested resource does not exist"
+
 
 class UpdateOrganizationMemberTest(OrganizationMemberTestBase, HybridCloudTestMixin):
     method = "put"
+
+    def setUp(self):
+        super().setUp()
+
+        self.curr_user = self.create_user("member@example.com")
+        self.curr_member = self.create_member(
+            organization=self.organization, role="member", user=self.curr_user
+        )
+        self.other_user = self.create_user("other@example.com")
+        self.other_member = self.create_member(
+            organization=self.organization, role="member", user=self.other_user
+        )
+
+        self.curr_invite = self.create_member(
+            organization=self.organization,
+            user=None,
+            email="member_invite@example.com",
+            role="member",
+            inviter_id=self.curr_user.id,
+        )
+        self.other_invite = self.create_member(
+            organization=self.organization,
+            user=None,
+            email="other_invite@example.com",
+            role="member",
+            inviter_id=self.other_user.id,
+        )
 
     def test_invalid_id(self):
         self.get_error_response(self.organization.slug, "trash", reinvite=1, status_code=404)
@@ -155,6 +207,139 @@ class UpdateOrganizationMemberTest(OrganizationMemberTestBase, HybridCloudTestMi
 
         self.get_success_response(self.organization.slug, member_om.id, reinvite=1)
         mock_send_invite_email.assert_called_once_with()
+
+    @patch("sentry.models.OrganizationMember.send_invite_email")
+    def test_member_reinvite_pending_member(self, mock_send_invite_email):
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug, self.curr_invite.id, reinvite=1, status_code=403
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+        response = self.get_error_response(
+            self.organization.slug, self.other_invite.id, reinvite=1, status_code=403
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+        assert not mock_send_invite_email.mock_calls
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        with outbox_runner():
+            self.get_success_response(self.organization.slug, self.curr_invite.id, reinvite=1)
+        mock_send_invite_email.assert_called_once_with()
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MEMBER_REINVITE"),
+        )
+        mock_send_invite_email.reset_mock()
+
+        response = self.get_error_response(
+            self.organization.slug, self.other_invite.id, reinvite=1, status_code=403
+        )
+        assert response.data.get("detail") == "You cannot modify invitations sent by someone else."
+        assert not mock_send_invite_email.mock_calls
+
+    @patch("sentry.models.OrganizationMember.send_invite_email")
+    def test_member_can_only_reinvite(self, mock_send_invite_email):
+        foo = self.create_team(organization=self.organization, name="Team Foo")
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug,
+            self.curr_invite.id,
+            teams=[foo.slug],
+            status_code=403,
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+        assert not mock_send_invite_email.mock_calls
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug,
+            self.curr_invite.id,
+            teams=[foo.slug],
+            status_code=403,
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+        assert not mock_send_invite_email.mock_calls
+
+    @patch("sentry.models.OrganizationMember.send_invite_email")
+    def test_member_cannot_reinvite_non_pending_members(self, mock_send_invite_email):
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug, self.other_member.id, reinvite=1, status_code=403
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug, self.other_member.id, reinvite=1, status_code=403
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+        assert not mock_send_invite_email.mock_calls
+
+    @patch("sentry.models.OrganizationMember.send_invite_email")
+    def test_cannot_reinvite_and_modify_member(self, mock_send_invite_email):
+        member_om = self.create_member(
+            organization=self.organization, email="foo@example.com", role="member"
+        )
+
+        response = self.get_error_response(
+            self.organization.slug, member_om.id, reinvite=1, role="manager", status_code=403
+        )
+        assert (
+            response.data.get("detail")
+            == "You cannot modify member details when resending an invitation. Separate requests are required."
+        )
+        assert not mock_send_invite_email.mock_calls
+
+    @patch("sentry.models.OrganizationMember.send_invite_email")
+    def test_member_details_not_modified_after_reinviting(self, mock_send_invite_email):
+        team = self.create_team(organization=self.organization, name="Moo Deng's Team")
+
+        member_om = self.create_member(
+            organization=self.organization,
+            email="foo@example.com",
+            role="member",
+            teams=[team],
+        )
+        teams = list(map(lambda team: team.slug, member_om.teams.all()))
+        roles = [t for t in member_om.get_team_roles()]
+        assert member_om.role == "member"
+        assert team.slug in teams
+        assert roles == [
+            {
+                "team": team.id,
+                "role": None,
+            }
+        ]
+        with outbox_runner():
+            self.get_success_response(self.organization.slug, member_om.id, reinvite=1)
+
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MEMBER_REINVITE"),
+        )
+
+        teams = list(map(lambda team: team.slug, member_om.teams.all()))
+        roles = [t for t in member_om.get_team_roles()]
+        assert member_om.role == "member"
+        assert team.slug in teams
+        assert roles == [
+            {
+                "team": team.id,
+                "role": None,
+            }
+        ]
 
     @patch("sentry.ratelimits.for_organization_member_invite")
     @patch("sentry.models.OrganizationMember.send_invite_email")
@@ -186,6 +371,26 @@ class UpdateOrganizationMemberTest(OrganizationMemberTestBase, HybridCloudTestMi
         member_om = OrganizationMember.objects.get(id=member_om.id)
         assert old_invite == member_om.get_invite_link()
         assert not mock_send_invite_email.mock_calls
+
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug, self.curr_invite.id, reinvite=1, regenerate=1, status_code=403
+        )
+        assert response.data.get("detail") == "You do not have permission to perform this action."
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        response = self.get_error_response(
+            self.organization.slug,
+            self.curr_invite.id,
+            reinvite=1,
+            regenerate=1,
+            status_code=400,
+        )
+        assert response.data.get("detail") == "You are missing the member:admin scope."
 
     @patch("sentry.models.OrganizationMember.send_invite_email")
     def test_admin_can_regenerate_pending_invite(self, mock_send_invite_email):
@@ -534,7 +739,7 @@ class UpdateOrganizationMemberTest(OrganizationMemberTestBase, HybridCloudTestMi
         response = self.client.put(
             reverse(self.endpoint, args=[self.organization.slug, member_om.id]),
             {"role": "manager"},
-            HTTP_AUTHORIZATION=f"Bearer {token}",
+            HTTP_AUTHORIZATION=f"Bearer {token.token}",
         )
 
         # The app token has no associated OrganizationMember and therefore no role.
@@ -658,9 +863,67 @@ class UpdateOrganizationMemberTest(OrganizationMemberTestBase, HybridCloudTestMi
             orgRole="manager",
         )
 
+    @patch("sentry.quotas.base.Quota.on_role_change")
+    def test_on_role_change_called_when_role_updated(self, mock_on_role_change):
+        member = self.create_user("baz@example.com")
+        member_om = self.create_member(
+            organization=self.organization, user=member, role="member", teams=[]
+        )
+
+        with outbox_runner():
+            self.get_success_response(self.organization.slug, member_om.id, role="manager")
+
+        mock_on_role_change.assert_called_once_with(
+            organization=self.organization,
+            organization_member=member_om,
+            previous_role="member",
+            new_role="manager",
+        )
+
+    @patch("sentry.quotas.base.Quota.on_role_change")
+    def test_on_role_change_not_called_when_role_unchanged(self, mock_on_role_change):
+        member = self.create_user("baz@example.com")
+        member_om = self.create_member(
+            organization=self.organization, user=member, role="member", teams=[]
+        )
+
+        # Update something else but keep role the same
+        self.get_success_response(self.organization.slug, member_om.id, teams=[])
+
+        mock_on_role_change.assert_not_called()
+
+    @patch("sentry.quotas.base.Quota.on_role_change")
+    def test_on_role_change_not_called_when_reinviting(self, mock_on_role_change):
+        member_om = self.create_member(
+            organization=self.organization, email="foo@example.com", role="member"
+        )
+
+        self.get_success_response(self.organization.slug, member_om.id, reinvite=1)
+
+        mock_on_role_change.assert_not_called()
+
+    def test_cannot_edit_placeholder_member(self):
+        invite = self.create_member_invite(organization=self.organization)
+        placeholder_om = invite.organization_member
+
+        response = self.get_error_response(self.organization.slug, placeholder_om.id, role="member")
+        assert response.data["detail"] == "The requested resource does not exist"
+
 
 class DeleteOrganizationMemberTest(OrganizationMemberTestBase):
     method = "delete"
+
+    def setUp(self):
+        super().setUp()
+
+        self.curr_user = self.create_user("member@example.com")
+        self.curr_member = self.create_member(
+            organization=self.organization, role="member", user=self.curr_user
+        )
+        self.other_user = self.create_user("other@example.com")
+        self.other_member = self.create_member(
+            organization=self.organization, role="member", user=self.other_user
+        )
 
     def test_simple(self):
         member = self.create_user("bar@example.com")
@@ -820,6 +1083,45 @@ class DeleteOrganizationMemberTest(OrganizationMemberTestBase):
 
         self.get_error_response(self.organization.slug, member_om.id, status_code=403)
 
+    def test_member_delete_pending_invite(self):
+        curr_invite = self.create_member(
+            organization=self.organization,
+            user=None,
+            email="member_invite@example.com",
+            role="member",
+            inviter_id=self.curr_user.id,
+        )
+        other_invite = self.create_member(
+            organization=self.organization,
+            user=None,
+            email="other_invite@example.com",
+            role="member",
+            inviter_id=self.other_user.id,
+        )
+
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        self.get_error_response(self.organization.slug, curr_invite.id, status_code=400)
+        self.get_error_response(self.organization.slug, curr_invite.id, status_code=400)
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        self.get_success_response(self.organization.slug, curr_invite.id)
+        self.get_error_response(self.organization.slug, other_invite.id, status_code=400)
+
+    def test_member_cannot_delete_members(self):
+        self.login_as(self.curr_user)
+
+        self.organization.flags.disable_member_invite = True
+        self.organization.save()
+        self.get_error_response(self.organization.slug, self.other_member.id, status_code=400)
+
+        self.organization.flags.disable_member_invite = False
+        self.organization.save()
+        self.get_error_response(self.organization.slug, self.other_member.id, status_code=400)
+
     @override_settings(SENTRY_SELF_HOSTED=False)
     @override_options({"superuser.read-write.ga-rollout": True})
     def test_cannot_delete_as_superuser_read(self):
@@ -850,6 +1152,75 @@ class DeleteOrganizationMemberTest(OrganizationMemberTestBase):
         )
 
         self.get_success_response(self.organization.slug, member_om.id)
+
+    def test_related_invitations_are_deleted(self):
+        manager_user = self.create_user("manager@localhost")
+        self.manager = self.create_member(
+            user=manager_user, organization=self.organization, role="manager"
+        )
+        self.login_as(user=manager_user)
+
+        assert not OrganizationMember.objects.filter(inviter_id=manager_user.id).exists()
+
+        # invite request
+        data = {"email": "foo@example.com", "role": "member", "teams": [self.team.slug]}
+        url = reverse(
+            "sentry-api-0-organization-invite-request-index", args=(self.organization.slug,)
+        )
+        self.client.post(url, data=data)
+
+        # pending invite
+        data = {"email": "bar@example.com", "role": "member", "teams": [self.team.slug]}
+        url = reverse("sentry-api-0-organization-member-index", args=(self.organization.slug,))
+        self.client.post(url, data=data)
+
+        assert OrganizationMember.objects.filter(inviter_id=manager_user.id).count() == 2
+
+        # manager leaves
+        self.get_success_response(self.organization.slug, self.manager.id)
+
+        assert not OrganizationMember.objects.filter(inviter_id=manager_user.id).exists()
+
+    def test_invitations_dont_get_deleted_on_invite_detetion(self):
+        # create manager
+        manager_user = self.create_user("manager@localhost")
+        self.manager = self.create_member(
+            user=manager_user, organization=self.organization, role="manager"
+        )
+        user = self.create_user("user@org.com")
+        # create approved member with token -- before the fix for inc-886 this member would get deleted
+        # because they look like a invite with a token
+        self.create_member(
+            user=user, organization=self.organization, role="member", token="x123x", inviter_id=None
+        )
+
+        self.login_as(user=manager_user)
+        # pending invite
+        data = {"email": "bar@example.com", "role": "member", "teams": [self.team.slug]}
+        url = reverse("sentry-api-0-organization-member-index", args=(self.organization.slug,))
+        self.client.post(url, data=data)
+
+        members_and_invites_count_before = OrganizationMember.objects.filter(
+            organization_id=self.organization.id
+        ).count()
+
+        invited_member = OrganizationMember.objects.get(inviter_id=manager_user.id)
+        # manager deletes the invite sent by them
+        self.get_success_response(self.organization.slug, invited_member.id)
+
+        members_and_invites_count_after = OrganizationMember.objects.filter(
+            organization_id=self.organization.id
+        ).count()
+        # only one is deleted which is the invite
+        assert members_and_invites_count_after == members_and_invites_count_before - 1
+        assert not OrganizationMember.objects.filter(inviter_id=manager_user.id).exists()
+
+    def test_cannot_delete_placeholder_member(self):
+        invite = self.create_member_invite(organization=self.organization)
+        placeholder_om = invite.organization_member
+
+        response = self.get_error_response(self.organization.slug, placeholder_om.id)
+        assert response.data["detail"] == "The requested resource does not exist"
 
 
 class ResetOrganizationMember2faTest(APITestCase):
@@ -1000,6 +1371,8 @@ class ResetOrganizationMember2faTest(APITestCase):
         # cannot regenerate recovery codes
         recovery = RecoveryCodeInterface()
         recovery.enroll(self.user)
+        assert recovery.authenticator, "authenticator should exist"
+
         path = reverse(
             "sentry-api-0-user-authenticator-details",
             args=[self.member.id, recovery.authenticator.id],

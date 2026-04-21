@@ -8,7 +8,7 @@ import type {CanvasView} from 'sentry/utils/profiling/canvasView';
 import type {FlamegraphCanvas} from 'sentry/utils/profiling/flamegraphCanvas';
 import type {FlamegraphChart} from 'sentry/utils/profiling/flamegraphChart';
 import type {FlamegraphChartRenderer} from 'sentry/utils/profiling/renderers/chartRenderer';
-import type {Rect} from 'sentry/utils/profiling/speedscope';
+import {formatTo, type ProfilingFormatterUnit} from 'sentry/utils/profiling/units/units';
 
 import {
   FlamegraphTooltipColorIndicator,
@@ -16,35 +16,32 @@ import {
   FlamegraphTooltipTimelineInfo,
 } from './flamegraphTooltip';
 
-export interface FlamegraphChartTooltipProps {
-  canvasBounds: Rect;
+interface FlamegraphChartTooltipProps {
   chart: FlamegraphChart;
   chartCanvas: FlamegraphCanvas;
   chartRenderer: FlamegraphChartRenderer;
   chartView: CanvasView<FlamegraphChart>;
   configSpaceCursor: vec2;
+  configViewUnit: ProfilingFormatterUnit;
 }
 
 export function FlamegraphChartTooltip({
-  canvasBounds,
   configSpaceCursor,
   chartCanvas,
   chart,
   chartRenderer,
   chartView,
-}: // chartRenderer,
-FlamegraphChartTooltipProps) {
+  configViewUnit,
+}: FlamegraphChartTooltipProps) {
   const series = useMemo(() => {
-    return chartRenderer.findHoveredSeries(configSpaceCursor, 6e7);
-  }, [chartRenderer, configSpaceCursor]);
+    return chartRenderer.findHoveredSeries(
+      configSpaceCursor,
+      formatTo(100, 'milliseconds', configViewUnit)
+    );
+  }, [chartRenderer, configSpaceCursor, configViewUnit]);
 
   return series.length > 0 ? (
-    <BoundTooltip
-      bounds={canvasBounds}
-      cursor={configSpaceCursor}
-      canvas={chartCanvas}
-      canvasView={chartView}
-    >
+    <BoundTooltip cursor={configSpaceCursor} canvas={chartCanvas} canvasView={chartView}>
       {series.map((p, i) => {
         return (
           <React.Fragment key={i}>
@@ -54,7 +51,7 @@ FlamegraphChartTooltipProps) {
               />
               {p.name}:&nbsp;
               <FlamegraphTooltipTimelineInfo>
-                {chart.tooltipFormatter(p.points[0].y)}
+                {chart.tooltipFormatter(p.points[0]!.y)}
               </FlamegraphTooltipTimelineInfo>
             </FlamegraphTooltipFrameMainInfo>
           </React.Fragment>

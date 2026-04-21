@@ -104,7 +104,7 @@ export const platforms: PlatformIntegration[] = [
   },
   {
     id: 'dotnet-maui',
-    name: 'Multi-platform App UI (MAUI)',
+    name: '.NET MAUI',
     type: 'framework',
     language: 'dotnet',
     link: 'https://docs.sentry.io/platforms/dotnet/guides/maui/',
@@ -180,6 +180,13 @@ export const platforms: PlatformIntegration[] = [
     language: 'go',
   },
   {
+    link: 'https://docs.sentry.io/platforms/go/guides/fiber/',
+    type: 'framework',
+    id: 'go-fiber',
+    name: 'Fiber',
+    language: 'go',
+  },
+  {
     link: 'https://docs.sentry.io/platforms/go/guides/gin/',
     type: 'framework',
     id: 'go-gin',
@@ -213,6 +220,13 @@ export const platforms: PlatformIntegration[] = [
     id: 'go-negroni',
     name: 'Negroni',
     language: 'go',
+  },
+  {
+    link: 'https://docs.sentry.io/platforms/godot/',
+    type: 'framework',
+    id: 'godot',
+    name: 'Godot',
+    language: 'godot',
   },
   {
     id: 'ionic',
@@ -313,6 +327,20 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/javascript/guides/remix/',
   },
   {
+    id: 'javascript-solid',
+    name: 'Solid',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/solid/',
+  },
+  {
+    id: 'javascript-solidstart',
+    name: 'SolidStart',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/solidstart/',
+  },
+  {
     id: 'javascript-svelte',
     name: 'Svelte',
     type: 'framework',
@@ -327,11 +355,25 @@ export const platforms: PlatformIntegration[] = [
     link: 'https://docs.sentry.io/platforms/javascript/guides/sveltekit/',
   },
   {
+    id: 'javascript-tanstackstart-react',
+    name: 'TanStack Start React',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/tanstackstart-react/',
+  },
+  {
     id: 'javascript-vue',
     name: 'Vue',
     type: 'framework',
     language: 'javascript',
     link: 'https://docs.sentry.io/platforms/javascript/guides/vue/',
+  },
+  {
+    id: 'javascript-nuxt',
+    name: 'Nuxt',
+    type: 'framework',
+    language: 'javascript',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/nuxt/',
   },
   {
     id: 'kotlin',
@@ -388,6 +430,20 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'node',
     link: 'https://docs.sentry.io/platforms/javascript/guides/azure-functions/',
+  },
+  {
+    id: 'node-cloudflare-pages',
+    name: 'Cloudflare Pages',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/cloudflare/',
+  },
+  {
+    id: 'node-cloudflare-workers',
+    name: 'Cloudflare Workers',
+    type: 'framework',
+    language: 'node',
+    link: 'https://docs.sentry.io/platforms/javascript/guides/cloudflare/',
   },
   {
     id: 'node-connect',
@@ -458,6 +514,13 @@ export const platforms: PlatformIntegration[] = [
     type: 'framework',
     language: 'php',
     link: 'https://docs.sentry.io/platforms/php/guides/symfony/',
+  },
+  {
+    id: 'powershell',
+    name: 'PowerShell',
+    type: 'language',
+    language: 'powershell',
+    link: 'https://docs.sentry.io/platforms/powershell/',
   },
   {
     id: 'python',

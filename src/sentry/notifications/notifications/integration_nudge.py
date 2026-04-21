@@ -6,14 +6,13 @@ from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from sentry.db.models import Model
+from sentry.integrations.types import ExternalProviders
 from sentry.notifications.notifications.base import BaseNotification
 from sentry.notifications.utils.actions import MessageAction
 from sentry.types.actor import Actor
-from sentry.types.integrations import ExternalProviders
 
 if TYPE_CHECKING:
     from sentry.models.organization import Organization
-    from sentry.models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +51,7 @@ class IntegrationNudgeNotification(BaseNotification):
     def __init__(
         self,
         organization: Organization,
-        recipient: User,
+        recipient: Actor,
         provider: ExternalProviders,
         seed: int | None = None,
     ) -> None:

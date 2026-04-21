@@ -1,7 +1,10 @@
 from uuid import uuid4
 
+from sentry.deletions.tasks.scheduled import run_scheduled_deletions
 from sentry.discover.models import DiscoverSavedQuery, DiscoverSavedQueryProject
+from sentry.incidents.grouptype import MetricIssue
 from sentry.incidents.models.alert_rule import AlertRule, AlertRuleStatus
+from sentry.integrations.models.external_issue import ExternalIssue
 from sentry.models.commit import Commit
 from sentry.models.commitauthor import CommitAuthor
 from sentry.models.dashboard import Dashboard
@@ -12,11 +15,11 @@ from sentry.models.dashboard_widget import (
 )
 from sentry.models.environment import Environment, EnvironmentProject
 from sentry.models.group import Group
-from sentry.models.integrations.external_issue import ExternalIssue
 from sentry.models.organization import Organization, OrganizationStatus
 from sentry.models.organizationmapping import OrganizationMapping
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.organizationmembermapping import OrganizationMemberMapping
+from sentry.models.project import Project
 from sentry.models.pullrequest import PullRequest
 from sentry.models.release import Release
 from sentry.models.releasecommit import ReleaseCommit
@@ -24,15 +27,16 @@ from sentry.models.releaseenvironment import ReleaseEnvironment
 from sentry.models.repository import Repository
 from sentry.silo.base import SiloMode
 from sentry.snuba.models import SnubaQuery
-from sentry.tasks.deletion.scheduled import run_scheduled_deletions
 from sentry.testutils.cases import TransactionTestCase
 from sentry.testutils.hybrid_cloud import HybridCloudTestMixin
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.types.actor import Actor
+from sentry.workflow_engine.models import DataCondition, DataConditionGroup, Detector, Workflow
+from tests.sentry.workflow_engine.test_base import BaseWorkflowTest
 
 
-class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin):
+class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin, BaseWorkflowTest):
     def test_simple(self):
         org_owner = self.create_user()
         org = self.create_organization(name="test", owner=org_owner)
@@ -98,7 +102,6 @@ class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin):
         widget_2_data_2 = DashboardWidgetQuery.objects.create(
             widget=widget_2, order=2, name="Outgoing data"
         )
-
         org.update(status=OrganizationStatus.PENDING_DELETION)
 
         self.ScheduledDeletion.schedule(instance=org, days=0)
@@ -255,7 +258,7 @@ class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin):
         other = self.create_organization(name="other", owner=self.user)
         other_project = self.create_project(organization=other, name="other project")
 
-        query = DiscoverSavedQuery.objects.create(organization=org, name="test query", query="{}")
+        query = DiscoverSavedQuery.objects.create(organization=org, name="test query", query={})
         # Make a cross-org project reference. This can happen when an account was
         # merged in the past and we didn't update the discover queries.
         query_project = DiscoverSavedQueryProject.objects.create(
@@ -317,6 +320,7 @@ class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin):
 
         alert_rule.refresh_from_db()
         assert AlertRule.objects.fetch_for_project(project).count() == 1
+        assert alert_rule.snuba_query.environment is not None
         assert alert_rule.snuba_query.environment.id != environment.id
         assert (
             alert_rule.snuba_query.environment.name
@@ -363,3 +367,30 @@ class DeleteOrganizationTest(TransactionTestCase, HybridCloudTestMixin):
             .exclude(environment=None)
             .exists()
         )
+
+    def test_workflow_engine_cleanup(self):
+        org = self.create_organization(name="test")
+        project = self.create_project(organization=org)
+
+        dcg = self.create_data_condition_group(organization=org)
+        dc = self.create_data_condition(condition_group=dcg)
+
+        detector = self.create_detector(
+            project_id=project.id,
+            name="Test Detector",
+            type=MetricIssue.slug,
+            workflow_condition_group=dcg,
+        )
+        workflow = self.create_workflow(organization=org, name="Test Workflow")
+
+        org.update(status=OrganizationStatus.PENDING_DELETION)
+        self.ScheduledDeletion.schedule(instance=org, days=0)
+
+        with self.tasks():
+            run_scheduled_deletions()
+
+        assert not Project.objects.filter(id=project.id).exists()
+        assert not Detector.objects.filter(id=detector.id).exists()
+        assert not DataConditionGroup.objects.filter(id=dcg.id).exists()
+        assert not DataCondition.objects.filter(id=dc.id).exists()
+        assert not Workflow.objects.filter(id=workflow.id).exists()

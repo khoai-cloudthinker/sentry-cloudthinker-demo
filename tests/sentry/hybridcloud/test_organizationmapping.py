@@ -1,18 +1,19 @@
 from django.db import router, transaction
 
+from sentry.hybridcloud.models.outbox import outbox_context
+from sentry.hybridcloud.services.organization_mapping import (
+    RpcOrganizationMappingUpdate,
+    organization_mapping_service,
+)
+from sentry.hybridcloud.services.organization_mapping.model import CustomerId
+from sentry.hybridcloud.services.organization_mapping.serial import (
+    update_organization_mapping_from_instance,
+)
 from sentry.models.organization import Organization, OrganizationStatus
 from sentry.models.organizationmapping import OrganizationMapping
 from sentry.models.organizationslugreservation import (
     OrganizationSlugReservation,
     OrganizationSlugReservationType,
-)
-from sentry.models.outbox import outbox_context
-from sentry.services.hybrid_cloud.organization_mapping import (
-    RpcOrganizationMappingUpdate,
-    organization_mapping_service,
-)
-from sentry.services.hybrid_cloud.organization_mapping.serial import (
-    update_organization_mapping_from_instance,
 )
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TransactionTestCase
@@ -46,6 +47,11 @@ def assert_matching_organization_mapping(
         )
         assert org_mapping.require_email_verification == bool(org.flags.require_email_verification)
         assert org_mapping.codecov_access == bool(org.flags.codecov_access)
+        assert org_mapping.disable_member_project_creation == bool(
+            org.flags.disable_member_project_creation
+        )
+        assert org_mapping.prevent_superuser_access == bool(org.flags.prevent_superuser_access)
+        assert org_mapping.disable_member_invite == bool(org.flags.disable_member_invite)
 
 
 @control_silo_test(regions=create_test_regions("us"), include_monolith_run=True)
@@ -69,6 +75,52 @@ class OrganizationMappingServiceControlProvisioningEnabledTest(TransactionTestCa
         )
 
         assert_matching_organization_mapping(org=self.organization)
+
+    def test_upsert__customer_id(self) -> None:
+        self.organization = self.create_organization(name="test name", slug="foobar", region="us")
+
+        fixture_org_mapping = OrganizationMapping.objects.get(organization_id=self.organization.id)
+        fixture_org_mapping.delete()
+
+        assert not OrganizationMapping.objects.filter(organization_id=self.organization.id).exists()
+
+        organization_mapping_service.upsert(
+            organization_id=self.organization.id,
+            update=RpcOrganizationMappingUpdate(
+                name=self.organization.name,
+                slug=self.organization.slug,
+                status=self.organization.status,
+                region_name="us",
+                customer_id=CustomerId(value="99"),
+            ),
+        )
+        assert_matching_organization_mapping(org=self.organization, customer_id="99")
+
+        # Deprecated tuple form
+        organization_mapping_service.upsert(
+            organization_id=self.organization.id,
+            update=RpcOrganizationMappingUpdate(
+                name=self.organization.name,
+                slug=self.organization.slug,
+                status=self.organization.status,
+                region_name="us",
+                customer_id=CustomerId(value="128"),
+            ),
+        )
+        assert_matching_organization_mapping(org=self.organization, customer_id="128")
+
+        # Deprecated none tuple
+        organization_mapping_service.upsert(
+            organization_id=self.organization.id,
+            update=RpcOrganizationMappingUpdate(
+                name=self.organization.name,
+                slug=self.organization.slug,
+                status=self.organization.status,
+                region_name="us",
+                customer_id=CustomerId(value=None),
+            ),
+        )
+        assert_matching_organization_mapping(org=self.organization, customer_id=None)
 
     def test_upsert__reject_duplicate_slug(self) -> None:
         self.organization = self.create_organization(slug="alreadytaken", region="us")

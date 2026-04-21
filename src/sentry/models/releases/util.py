@@ -4,6 +4,7 @@ import logging
 from collections import namedtuple
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Self
 
 from django.db import models
 from django.db.models import Case, F, Func, Q, Subquery, Value, When
@@ -11,10 +12,13 @@ from django.db.models.signals import pre_save
 from sentry_relay.exceptions import RelayError
 from sentry_relay.processing import parse_release
 
-from sentry.db.models import ArrayField, BaseQuerySet
+from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.exceptions import InvalidSearchQuery
 from sentry.models.releases.release_project import ReleaseProject
 from sentry.utils.numbers import validate_bigint
+
+if TYPE_CHECKING:
+    from sentry.models.release import Release  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +33,11 @@ class SemverVersion(
 class SemverFilter:
     operator: str
     version_parts: Sequence[int | str]
-    package: str | None = None
+    package: str | Sequence[str] | None = None
     negated: bool = False
 
 
-class ReleaseQuerySet(BaseQuerySet):
+class ReleaseQuerySet(BaseQuerySet["Release"]):
     def annotate_prerelease_column(self):
         """
         Adds a `prerelease_case` column to the queryset which is used to properly sort
@@ -46,7 +50,7 @@ class ReleaseQuerySet(BaseQuerySet):
             )
         )
 
-    def filter_to_semver(self):
+    def filter_to_semver(self) -> Self:
         """
         Filters the queryset to only include semver compatible rows
         """
@@ -59,7 +63,7 @@ class ReleaseQuerySet(BaseQuerySet):
         build: str,
         project_ids: Sequence[int] | None = None,
         negated: bool = False,
-    ) -> models.QuerySet:
+    ) -> Self:
         """
         Filters released by build. If the passed `build` is a numeric string, we'll filter on
         `build_number` and make use of the passed operator.
@@ -91,7 +95,7 @@ class ReleaseQuerySet(BaseQuerySet):
         organization_id: int,
         semver_filter: SemverFilter,
         project_ids: Sequence[int] | None = None,
-    ) -> models.QuerySet:
+    ) -> Self:
         """
         Filters releases based on a based `SemverFilter` instance.
         `SemverFilter.version_parts` can contain up to 6 components, which should map
@@ -107,7 +111,10 @@ class ReleaseQuerySet(BaseQuerySet):
         query_func = "exclude" if semver_filter.negated else "filter"
 
         if semver_filter.package:
-            qs = getattr(qs, query_func)(package=semver_filter.package)
+            if isinstance(semver_filter.package, str):
+                qs = getattr(qs, query_func)(package=semver_filter.package)
+            else:
+                qs = getattr(qs, query_func)(package__in=semver_filter.package)
         if project_ids:
             qs = qs.filter(
                 id__in=ReleaseProject.objects.filter(project_id__in=project_ids).values_list(
@@ -125,7 +132,9 @@ class ReleaseQuerySet(BaseQuerySet):
             )
             cols = self.model.SEMVER_COLS[: len(semver_filter.version_parts)]
             qs = qs.annotate(
-                semver=Func(*(F(col) for col in cols), function="ROW", output_field=ArrayField())
+                semver=Func(
+                    *(F(col) for col in cols), function="ROW", output_field=models.JSONField()
+                )
             )
             qs = getattr(qs, query_func)(**{f"semver__{semver_filter.operator}": filter_func})
         return qs
@@ -137,7 +146,7 @@ class ReleaseQuerySet(BaseQuerySet):
         value,
         project_ids: Sequence[int] | None = None,
         environments: list[str] | None = None,
-    ) -> models.QuerySet:
+    ) -> Self:
         from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment, ReleaseStages
         from sentry.search.events.filter import to_list
 
@@ -175,7 +184,7 @@ class ReleaseQuerySet(BaseQuerySet):
         qs = self.filter(id__in=Subquery(rpes.filter(query).values_list("release_id", flat=True)))
         return qs
 
-    def order_by_recent(self):
+    def order_by_recent(self) -> Self:
         return self.order_by("-date_added", "-id")
 
     @staticmethod

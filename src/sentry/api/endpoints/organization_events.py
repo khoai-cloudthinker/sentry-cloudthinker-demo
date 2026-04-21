@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Mapping
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, NotRequired, TypedDict
 
 import sentry_sdk
 from drf_spectacular.utils import OpenApiResponse, extend_schema
@@ -18,94 +19,42 @@ from sentry.apidocs import constants as api_constants
 from sentry.apidocs.examples.discover_performance_examples import DiscoverAndPerformanceExamples
 from sentry.apidocs.parameters import GlobalParams, OrganizationParams, VisibilityParams
 from sentry.apidocs.utils import inline_sentry_response_serializer
+from sentry.discover.models import DiscoverSavedQuery, DiscoverSavedQueryTypes
 from sentry.exceptions import InvalidParams
 from sentry.models.dashboard_widget import DashboardWidget, DashboardWidgetTypes
 from sentry.models.organization import Organization
-from sentry.snuba import discover, metrics_enhanced_performance, metrics_performance
+from sentry.search.eap.types import FieldsACL, SearchResolverConfig
+from sentry.snuba import (
+    discover,
+    errors,
+    metrics_enhanced_performance,
+    metrics_performance,
+    ourlogs,
+    spans_rpc,
+    transactions,
+)
 from sentry.snuba.metrics.extraction import MetricSpecType
-from sentry.snuba.referrer import Referrer
+from sentry.snuba.referrer import Referrer, is_valid_referrer
+from sentry.snuba.types import DatasetQuery
+from sentry.snuba.utils import dataset_split_decision_inferred_from_query, get_dataset
 from sentry.types.ratelimit import RateLimit, RateLimitCategory
 from sentry.utils.snuba import SnubaError
 
 logger = logging.getLogger(__name__)
 
 METRICS_ENHANCED_REFERRERS = {Referrer.API_PERFORMANCE_LANDING_TABLE.value}
-
-ALLOWED_EVENTS_REFERRERS = {
-    Referrer.API_ORGANIZATION_EVENTS.value,
-    Referrer.API_ORGANIZATION_EVENTS_V2.value,
-    Referrer.API_DASHBOARDS_TABLEWIDGET.value,
-    Referrer.API_DASHBOARDS_BIGNUMBERWIDGET.value,
-    Referrer.API_DISCOVER_TRANSACTIONS_LIST.value,
-    Referrer.API_DISCOVER_QUERY_TABLE.value,
-    Referrer.API_PERFORMANCE_VITALS_CARDS.value,
-    Referrer.API_PERFORMANCE_LANDING_TABLE.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SUMMARY.value,
-    Referrer.API_PERFORMANCE_TRANSACTION_SPANS.value,
-    Referrer.API_PERFORMANCE_STATUS_BREAKDOWN.value,
-    Referrer.API_PERFORMANCE_VITAL_DETAIL.value,
-    Referrer.API_PERFORMANCE_DURATIONPERCENTILECHART.value,
-    Referrer.API_PERFORMANCE_TRANSACTIONS_STATISTICAL_DETECTOR_ROOT_CAUSE_ANALYSIS.value,
-    Referrer.API_PROFILING_LANDING_TABLE.value,
-    Referrer.API_PROFILING_LANDING_FUNCTIONS_CARD.value,
-    Referrer.API_PROFILING_PROFILE_SUMMARY_TOTALS.value,
-    Referrer.API_PROFILING_PROFILE_SUMMARY_TABLE.value,
-    Referrer.API_PROFILING_PROFILE_SUMMARY_FUNCTIONS_TABLE.value,
-    Referrer.API_PROFILING_TRANSACTION_HOVERCARD_FUNCTIONS.value,
-    Referrer.API_PROFILING_TRANSACTION_HOVERCARD_LATEST.value,
-    Referrer.API_PROFILING_TRANSACTION_HOVERCARD_SLOWEST.value,
-    Referrer.API_PROFILING_SUSPECT_FUNCTIONS_LIST.value,
-    Referrer.API_PROFILING_SUSPECT_FUNCTIONS_TOTALS.value,
-    Referrer.API_PROFILING_SUSPECT_FUNCTIONS_TRANSACTIONS.value,
-    Referrer.API_REPLAY_DETAILS_PAGE.value,
-    Referrer.API_TRACE_VIEW_SPAN_DETAIL.value,
-    Referrer.API_TRACE_VIEW_ERRORS_VIEW.value,
-    Referrer.API_TRACE_VIEW_HOVER_CARD.value,
-    Referrer.API_ISSUES_ISSUE_EVENTS.value,
-    Referrer.API_STARFISH_ENDPOINT_LIST.value,
-    Referrer.API_STARFISH_GET_SPAN_ACTIONS.value,
-    Referrer.API_STARFISH_GET_SPAN_DOMAINS.value,
-    Referrer.API_STARFISH_GET_SPAN_OPERATIONS.value,
-    Referrer.API_STARFISH_SIDEBAR_SPAN_METRICS.value,
-    Referrer.API_STARFISH_SPAN_CATEGORY_BREAKDOWN.value,
-    Referrer.API_STARFISH_SPAN_LIST.value,
-    Referrer.API_STARFISH_SPAN_SUMMARY_P95.value,
-    Referrer.API_STARFISH_SPAN_SUMMARY_PAGE.value,
-    Referrer.API_STARFISH_SPAN_SUMMARY_PANEL.value,
-    Referrer.API_STARFISH_SPAN_SUMMARY_TRANSACTIONS.value,
-    Referrer.API_STARFISH_SPAN_TRANSACTION_METRICS.value,
-    Referrer.API_STARFISH_TOTAL_TIME.value,
-    Referrer.API_STARFISH_MOBILE_SCREEN_TABLE.value,
-    Referrer.API_STARFISH_MOBILE_SCREEN_BAR_CHART.value,
-    Referrer.API_STARFISH_MOBILE_RELEASE_SELECTOR.value,
-    Referrer.API_STARFISH_MOBILE_DEVICE_BREAKDOWN.value,
-    Referrer.API_STARFISH_MOBILE_EVENT_SAMPLES.value,
-    Referrer.API_STARFISH_MOBILE_PLATFORM_COMPATIBILITY.value,
-    Referrer.API_STARFISH_MOBILE_SCREEN_TOTALS.value,
-    Referrer.API_STARFISH_MOBILE_SPAN_TABLE.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_SCREEN_TABLE.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_BAR_CHART.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_SERIES.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_EVENT_SAMPLES.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_SPAN_TABLE.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_LOADED_LIBRARIES.value,
-    Referrer.API_STARFISH_MOBILE_STARTUP_TOTALS.value,
-    Referrer.API_PERFORMANCE_HTTP_LANDING_DOMAINS_LIST.value,
-    Referrer.API_PERFORMANCE_HTTP_DOMAIN_SUMMARY_METRICS_RIBBON.value,
-    Referrer.API_PERFORMANCE_HTTP_DOMAIN_SUMMARY_TRANSACTIONS_LIST.value,
-    Referrer.API_PERFORMANCE_HTTP_SAMPLES_PANEL_DURATION_SAMPLES.value,
-    Referrer.API_PERFORMANCE_HTTP_SAMPLES_PANEL_METRICS_RIBBON.value,
-    Referrer.API_PERFORMANCE_HTTP_SAMPLES_PANEL_RESPONSE_CODE_SAMPLES.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_BAR_CHART.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_EVENT_SAMPLES.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_SCREEN_TABLE.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_SPAN_TABLE.value,
-    Referrer.API_PERFORMANCE_MOBILE_UI_METRICS_RIBBON.value,
-    Referrer.API_PERFORMANCE_SPAN_SUMMARY_HEADER_DATA.value,
-    Referrer.API_PERFORMANCE_SPAN_SUMMARY_TABLE.value,
+SAVED_QUERY_DATASET_MAP = {
+    DiscoverSavedQueryTypes.TRANSACTION_LIKE: get_dataset("transactions"),
+    DiscoverSavedQueryTypes.ERROR_EVENTS: get_dataset("errors"),
 }
+# TODO: Adjust this once we make a decision in the DACI for global views restriction
+# Do not add more referrers to this list as it is a temporary solution
+GLOBAL_VIEW_ALLOWLIST = {Referrer.API_ISSUES_ISSUE_EVENTS.value}
 
-API_TOKEN_REFERRER = Referrer.API_AUTH_TOKEN_EVENTS.value
+
+class DiscoverDatasetSplitException(Exception):
+    pass
+
 
 LEGACY_RATE_LIMIT = dict(limit=30, window=1, concurrent_limit=15)
 # reduced limit will be the future default for all organizations not explicitly on increased limit
@@ -113,6 +62,19 @@ DEFAULT_REDUCED_RATE_LIMIT = dict(
     limit=1000, window=300, concurrent_limit=15  # 1000 requests per 5 minutes
 )
 DEFAULT_INCREASED_RATE_LIMIT = dict(limit=50, window=1, concurrent_limit=50)
+
+
+class EventsMeta(TypedDict):
+    fields: dict[str, str]
+    datasetReason: NotRequired[str]
+    isMetricsData: NotRequired[bool]
+    isMetricsExtractedData: NotRequired[bool]
+
+
+# Only used for api docs
+class EventsApiResponse(TypedDict):
+    data: list[dict[str, Any]]
+    meta: EventsMeta
 
 
 def rate_limit_events(
@@ -194,8 +156,7 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
 
     enforce_rate_limit = True
 
-    def rate_limits(*args, **kwargs) -> dict[str, dict[RateLimitCategory, RateLimit]]:
-        return rate_limit_events(*args, **kwargs)
+    rate_limits = rate_limit_events
 
     def get_features(self, organization: Organization, request: Request) -> Mapping[str, bool]:
         feature_names = [
@@ -216,11 +177,13 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
             actor=request.user,
         )
 
-        all_features = (
-            batch_features.get(f"organization:{organization.id}", {})
-            if batch_features is not None
-            else {}
-        )
+        all_features: dict[str, bool] = {}
+
+        if batch_features is not None:
+            for feature_name, result in batch_features.get(
+                f"organization:{organization.id}", {}
+            ).items():
+                all_features[feature_name] = bool(result)
 
         for feature_name in feature_names:
             if feature_name not in all_features:
@@ -246,7 +209,7 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
         ],
         responses={
             200: inline_sentry_response_serializer(
-                "OrganizationEventsResponseDict", discover.EventsResponse
+                "OrganizationEventsResponseDict", EventsApiResponse
             ),
             400: OpenApiResponse(description="Invalid Query"),
             404: api_constants.RESPONSE_NOT_FOUND,
@@ -275,8 +238,19 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
         if not self.has_feature(organization, request):
             return Response(status=404)
 
+        referrer = request.GET.get("referrer")
+
         try:
-            snuba_params, params = self.get_snuba_dataclass(request, organization)
+            snuba_params = self.get_snuba_params(
+                request,
+                organization,
+                # This is only temporary until we come to a decision on global views
+                # checking for referrer for an allowlist is a brittle check since referrer
+                # can easily be set by the caller
+                check_global_views=not (
+                    referrer in GLOBAL_VIEW_ALLOWLIST and bool(organization.flags.allow_joinleave)
+                ),
+            )
         except NoProjects:
             return Response(
                 {
@@ -289,9 +263,7 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
                 }
             )
         except InvalidParams as err:
-            raise ParseError(err)
-
-        referrer = request.GET.get("referrer")
+            raise ParseError(detail=str(err))
 
         batch_features = self.get_features(organization, request)
 
@@ -318,6 +290,8 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
             or batch_features.get("organizations:on-demand-metrics-extraction-widgets", False)
         ) and use_on_demand_metrics
 
+        save_discover_dataset_decision = True
+
         dataset = self.get_dataset(request)
         metrics_enhanced = dataset in {metrics_performance, metrics_enhanced_performance}
 
@@ -326,15 +300,25 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
 
         # Force the referrer to "api.auth-token.events" for events requests authorized through a bearer token
         if request.auth:
-            referrer = API_TOKEN_REFERRER
-        elif referrer not in ALLOWED_EVENTS_REFERRERS:
+            referrer = Referrer.API_AUTH_TOKEN_EVENTS.value
+        elif referrer is None or not referrer:
+            referrer = Referrer.API_ORGANIZATION_EVENTS.value
+        elif not is_valid_referrer(referrer):
             referrer = Referrer.API_ORGANIZATION_EVENTS.value
 
-        def _data_fn(scopedDataset, offset, limit, query) -> dict[str, Any]:
-            return scopedDataset.query(
+        use_aggregate_conditions = request.GET.get("allowAggregateConditions", "1") == "1"
+        debug = request.user.is_superuser and "debug" in request.GET
+
+        def _data_fn(
+            dataset_query: DatasetQuery,
+            offset: int,
+            limit: int,
+            query: str | None,
+        ):
+            query_source = self.get_request_source(request)
+            return dataset_query(
                 selected_columns=self.get_field_list(organization, request),
-                query=query,
-                params=params,
+                query=query or "",
                 snuba_params=snuba_params,
                 equations=self.get_equation_list(organization, request),
                 orderby=self.get_orderby(request),
@@ -343,66 +327,57 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
                 referrer=referrer,
                 auto_fields=True,
                 auto_aggregations=True,
-                use_aggregate_conditions=True,
                 allow_metric_aggregates=allow_metric_aggregates,
+                use_aggregate_conditions=use_aggregate_conditions,
                 transform_alias_to_input_format=True,
                 # Whether the flag is enabled or not, regardless of the referrer
                 has_metrics=use_metrics,
                 use_metrics_layer=batch_features.get("organizations:use-metrics-layer", False),
                 on_demand_metrics_enabled=on_demand_metrics_enabled,
                 on_demand_metrics_type=on_demand_metrics_type,
+                fallback_to_transactions=True,
+                query_source=query_source,
+                debug=debug,
             )
 
-        def data_fn_factory(scopedDataset):
-            """
-            This factory closes over query and dataset in order to make an additional request to the errors dataset
-            in the case that this request is from a dashboard widget and we're trying to split their discover dataset.
+        @sentry_sdk.tracing.trace
+        def _dashboards_data_fn(
+            scoped_dataset_query: DatasetQuery,
+            offset: int,
+            limit: int,
+            scoped_query: str | None,
+            dashboard_widget_id: str,
+        ):
+            try:
+                widget = DashboardWidget.objects.get(id=dashboard_widget_id)
+                does_widget_have_split = widget.discover_widget_split is not None
 
-            This should be removed once the discover dataset is completely split in dashboards.
-            """
-            scoped_query = request.GET.get("query")
-            dashboard_widget_id = request.GET.get("dashboardWidgetId", None)
+                if does_widget_have_split:
+                    dataset_query: DatasetQuery
 
-            def fn(offset, limit) -> dict[str, Any]:
-                if not (metrics_enhanced and dashboard_widget_id):
-                    return _data_fn(scopedDataset, offset, limit, scoped_query)
+                    # This is essentially cached behaviour and we skip the check
+                    if widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS:
+                        dataset_query = errors.query
+                    elif widget.discover_widget_split == DashboardWidgetTypes.TRANSACTION_LIKE:
+                        # We can't add event.type:transaction for now because of on-demand.
+                        dataset_query = scoped_dataset_query
+                    else:
+                        dataset_query = discover.query
 
-                try:
-                    widget = DashboardWidget.objects.get(id=dashboard_widget_id)
-                    does_widget_have_split = widget.discover_widget_split is not None
-                    has_override_feature = features.has(
-                        "organizations:performance-discover-widget-split-override-save",
-                        organization,
-                        actor=request.user,
-                    )
+                    return _data_fn(dataset_query, offset, limit, scoped_query)
 
-                    if does_widget_have_split and not has_override_feature:
-                        # This is essentially cached behaviour and we skip the check
-                        split_query = scoped_query
-                        if widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS:
-                            split_dataset = discover
-                            split_query = f"({scoped_query}) AND !event.type:transaction"
-                        elif widget.discover_widget_split == DashboardWidgetTypes.TRANSACTION_LIKE:
-                            # We can't add event.type:transaction for now because of on-demand.
-                            split_dataset = scopedDataset
-                        else:
-                            split_dataset = discover
-
-                        return _data_fn(split_dataset, offset, limit, split_query)
-
+                with handle_query_errors():
                     try:
-                        error_results = _data_fn(
-                            discover, offset, limit, f"({scoped_query}) AND !event.type:transaction"
-                        )
+                        error_results = _data_fn(errors.query, offset, limit, scoped_query)
                         # Widget has not split the discover dataset yet, so we need to check if there are errors etc.
                         has_errors = len(error_results["data"]) > 0
                     except SnubaError:
                         has_errors = False
                         error_results = None
 
-                    original_results = _data_fn(scopedDataset, offset, limit, scoped_query)
-                    if original_results.get("data"):
-                        dataset_meta = original_results.get("data").get("meta", {})
+                    original_results = _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+                    if original_results.get("data") is not None:
+                        dataset_meta = original_results.get("meta", {})
                     else:
                         dataset_meta = (
                             list(original_results.values())[0].get("data").get("meta", {})
@@ -417,30 +392,207 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
                     if has_errors and has_other_data and not using_metrics:
                         # In the case that the original request was not using the metrics dataset, we cannot be certain that other data is solely transactions.
                         sentry_sdk.set_tag("third_split_query", True)
-                        transactions_only_query = f"({scoped_query}) AND event.type:transaction"
                         transaction_results = _data_fn(
-                            discover, offset, limit, transactions_only_query
+                            transactions.query, offset, limit, scoped_query
                         )
                         has_transactions = len(transaction_results["data"]) > 0
 
-                    decision = self.save_split_decision(widget, has_errors, has_transactions)
+                    decision = self.save_split_decision(
+                        widget, has_errors, has_transactions, organization, request.user
+                    )
 
                     if decision == DashboardWidgetTypes.DISCOVER:
-                        return _data_fn(discover, offset, limit, scoped_query)
+                        return _data_fn(discover.query, offset, limit, scoped_query)
                     elif decision == DashboardWidgetTypes.TRANSACTION_LIKE:
+                        original_results["meta"]["discoverSplitDecision"] = (
+                            DashboardWidgetTypes.get_type_name(
+                                DashboardWidgetTypes.TRANSACTION_LIKE
+                            )
+                        )
                         return original_results
                     elif decision == DashboardWidgetTypes.ERROR_EVENTS and error_results:
+                        error_results["meta"]["discoverSplitDecision"] = (
+                            DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.ERROR_EVENTS)
+                        )
                         return error_results
                     else:
                         return original_results
-                except Exception as e:
-                    # Swallow the exception if it was due to the discover split, and try again one more time.
-                    sentry_sdk.capture_exception(e)
-                    return _data_fn(scopedDataset, offset, limit, scoped_query)
+            except Exception as e:
+                # Swallow the exception if it was due to the discover split, and try again one more time.
+                if isinstance(e, ParseError):
+                    return _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+
+                sentry_sdk.capture_exception(e)
+                return _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+
+        @sentry_sdk.tracing.trace
+        def _discover_data_fn(
+            scoped_dataset_query: DatasetQuery,
+            offset: int,
+            limit: int,
+            scoped_query: str | None,
+            discover_saved_query_id: str,
+        ):
+            try:
+                discover_query = DiscoverSavedQuery.objects.get(
+                    id=discover_saved_query_id, organization=organization
+                )
+                does_widget_have_split = (
+                    discover_query.dataset is not DiscoverSavedQueryTypes.DISCOVER
+                )
+                if does_widget_have_split:
+                    with handle_query_errors():
+                        return _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+
+                dataset_inferred_from_query = dataset_split_decision_inferred_from_query(
+                    self.get_field_list(organization, request),
+                    scoped_query,
+                )
+                has_errors = False
+                has_transactions = False
+
+                # See if we can infer which dataset based on selected columns and query string.
+                with handle_query_errors():
+                    if (
+                        dataset := SAVED_QUERY_DATASET_MAP.get(dataset_inferred_from_query)
+                    ) is not None:
+                        result = _data_fn(
+                            dataset.query,
+                            offset,
+                            limit,
+                            scoped_query,
+                        )
+                        result["meta"]["discoverSplitDecision"] = (
+                            DiscoverSavedQueryTypes.get_type_name(dataset_inferred_from_query)
+                        )
+
+                        self.save_discover_saved_query_split_decision(
+                            discover_query,
+                            dataset_inferred_from_query,
+                            has_errors,
+                            has_transactions,
+                        )
+
+                        return result
+
+                    # Unable to infer based on selected fields and query string, so run both queries.
+                    else:
+                        map = {}
+                        with ThreadPoolExecutor(max_workers=3) as exe:
+                            futures = {
+                                exe.submit(
+                                    _data_fn, dataset_query, offset, limit, scoped_query
+                                ): dataset_name
+                                for dataset_name, dataset_query in [
+                                    ("errors", errors.query),
+                                    ("transactions", transactions.query),
+                                ]
+                            }
+
+                            for future in as_completed(futures):
+                                dataset_ = futures[future]
+                                try:
+                                    result = future.result()
+                                    map[dataset_] = result
+                                except SnubaError:
+                                    pass
+
+                        try:
+                            error_results = map["errors"]
+                            error_results["meta"]["discoverSplitDecision"] = (
+                                DiscoverSavedQueryTypes.get_type_name(
+                                    DiscoverSavedQueryTypes.ERROR_EVENTS
+                                )
+                            )
+                            has_errors = len(error_results["data"]) > 0
+                        except KeyError:
+                            error_results = None
+
+                        try:
+                            transaction_results = map["transactions"]
+                            transaction_results["meta"]["discoverSplitDecision"] = (
+                                DiscoverSavedQueryTypes.get_type_name(
+                                    DiscoverSavedQueryTypes.TRANSACTION_LIKE
+                                )
+                            )
+                            has_transactions = len(transaction_results["data"]) > 0
+                        except KeyError:
+                            transaction_results = None
+
+                        decision = self.save_discover_saved_query_split_decision(
+                            discover_query,
+                            dataset_inferred_from_query,
+                            has_errors,
+                            has_transactions,
+                        )
+
+                        if (
+                            decision == DiscoverSavedQueryTypes.TRANSACTION_LIKE
+                            and transaction_results
+                        ):
+                            return transaction_results
+                        elif error_results:
+                            return error_results
+                        else:
+                            raise DiscoverDatasetSplitException
+
+            except Exception as e:
+                # Swallow the exception if it was due to the discover split, and try again one more time.
+                if isinstance(e, ParseError):
+                    return _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+
+                sentry_sdk.capture_exception(e)
+                return _data_fn(scoped_dataset_query, offset, limit, scoped_query)
+
+        def data_fn_factory(scoped_dataset):
+            """
+            This factory closes over query and dataset in order to make an additional request to the errors dataset
+            in the case that this request is from a dashboard widget or a discover query and we're trying to split
+            their discover dataset.
+
+            This should be removed once the discover dataset is completely split in dashboards and discover.
+            """
+            scoped_query = request.GET.get("query")
+            dashboard_widget_id = request.GET.get("dashboardWidgetId", None)
+            discover_saved_query_id = request.GET.get("discoverSavedQueryId", None)
+
+            def fn(offset, limit):
+                if scoped_dataset == spans_rpc:
+                    return spans_rpc.run_table_query(
+                        params=snuba_params,
+                        query_string=scoped_query or "",
+                        selected_columns=self.get_field_list(organization, request),
+                        equations=self.get_equation_list(organization, request),
+                        orderby=self.get_orderby(request),
+                        offset=offset,
+                        limit=limit,
+                        referrer=referrer,
+                        debug=debug,
+                        config=SearchResolverConfig(
+                            auto_fields=True,
+                            use_aggregate_conditions=use_aggregate_conditions,
+                            fields_acl=FieldsACL(functions={"time_spent_percentage"}),
+                        ),
+                        sampling_mode=snuba_params.sampling_mode,
+                    )
+
+                if save_discover_dataset_decision and discover_saved_query_id:
+                    return _discover_data_fn(
+                        scoped_dataset.query, offset, limit, scoped_query, discover_saved_query_id
+                    )
+
+                if not (metrics_enhanced and dashboard_widget_id):
+                    return _data_fn(scoped_dataset.query, offset, limit, scoped_query)
+
+                return _dashboards_data_fn(
+                    scoped_dataset.query, offset, limit, scoped_query, dashboard_widget_id
+                )
 
             return fn
 
         data_fn = data_fn_factory(dataset)
+
+        max_per_page = 1000 if dataset == ourlogs else None
 
         with handle_query_errors():
             # Don't include cursor headers if the client won't be using them
@@ -449,7 +601,7 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
                     self.handle_results_with_meta(
                         request,
                         organization,
-                        params["project_id"],
+                        snuba_params.project_ids,
                         data_fn(0, self.get_per_page(request)),
                         standard_meta=True,
                         dataset=dataset,
@@ -462,9 +614,10 @@ class OrganizationEventsEndpoint(OrganizationEventsV2EndpointBase):
                     on_results=lambda results: self.handle_results_with_meta(
                         request,
                         organization,
-                        params["project_id"],
+                        snuba_params.project_ids,
                         results,
                         standard_meta=True,
                         dataset=dataset,
                     ),
+                    max_per_page=max_per_page,
                 )

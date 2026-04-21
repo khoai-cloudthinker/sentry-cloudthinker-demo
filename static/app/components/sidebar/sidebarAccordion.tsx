@@ -2,8 +2,6 @@ import {
   Children,
   cloneElement,
   isValidElement,
-  type ReactElement,
-  type ReactNode,
   useCallback,
   useContext,
   useRef,
@@ -11,25 +9,35 @@ import {
 import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
-import {Chevron} from 'sentry/components/chevron';
+import {Button} from 'sentry/components/core/button';
 import {Overlay} from 'sentry/components/overlay';
+import {
+  SIDEBAR_COLLAPSED_WIDTH,
+  SIDEBAR_MOBILE_HEIGHT,
+} from 'sentry/components/sidebar/constants';
 import {ExpandedContext} from 'sentry/components/sidebar/expandedContextProvider';
+import {IconChevron} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
+import {isChonkTheme} from 'sentry/utils/theme/withChonk';
 import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
 import useMedia from 'sentry/utils/useMedia';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import useOnClickOutside from 'sentry/utils/useOnClickOutside';
-import useRouter from 'sentry/utils/useRouter';
 
 import type {SidebarItemProps} from './sidebarItem';
 import SidebarItem, {isItemActive} from './sidebarItem';
 
 type SidebarAccordionProps = SidebarItemProps & {
   children?: React.ReactNode;
+  initiallyExpanded?: boolean;
 };
 
-function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
+function SidebarAccordion({
+  children,
+  initiallyExpanded,
+  ...itemProps
+}: SidebarAccordionProps) {
   const {id, collapsed: sidebarCollapsed} = itemProps;
 
   const accordionRef = useRef<HTMLDivElement>(null);
@@ -39,10 +47,10 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
     useContext(ExpandedContext);
   const theme = useTheme();
   const horizontal = useMedia(`(max-width: ${theme.breakpoints.medium})`);
-  const router = useRouter();
+  const navigate = useNavigate();
   const [expanded, setExpanded] = useLocalStorageState(
     `sidebar-accordion-${id}:expanded`,
-    true
+    initiallyExpanded ?? true
   );
 
   useOnClickOutside(floatingAccordionRef, e => {
@@ -57,12 +65,13 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
   const isOpenInFloatingSidebar = expandedItemId === mainItemId;
 
   const isActive = isItemActive(itemProps);
+  const hasMainLink = Boolean(itemProps.to);
 
-  const childSidebarItems = findChildElementsInTree(children, 'SidebarItem');
+  const childSidebarItems = findChildElementsInTree(children, SidebarItem.displayName);
 
   const hasActiveChildren = Children.toArray(childSidebarItems).some(child => {
     if (isValidElement(child)) {
-      return isItemActive(child.props);
+      return isItemActive(child.props as SidebarItemProps);
     }
 
     return false;
@@ -84,6 +93,9 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
   ) => {
     if ((!horizontal && !sidebarCollapsed) || !children) {
       setExpandedItemId(null);
+      if (!hasMainLink) {
+        setExpanded(!expanded);
+      }
       return;
     }
 
@@ -100,7 +112,7 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
     e: React.MouseEvent<HTMLAnchorElement>
   ) => void = () => {
     if (itemProps.to) {
-      router.push(itemProps.to);
+      navigate(itemProps.to);
       setExpandedItemId(null);
     }
   };
@@ -132,7 +144,11 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
                 aria-label={expanded ? t('Collapse') : t('Expand')}
                 sidebarCollapsed={sidebarCollapsed}
               >
-                <Chevron direction={expanded ? 'up' : 'down'} role="presentation" />
+                <IconChevron
+                  direction={expanded ? 'up' : 'down'}
+                  role="presentation"
+                  size="sm"
+                />
               </SidebarAccordionExpandButton>
             }
           />
@@ -166,7 +182,7 @@ function SidebarAccordion({children, ...itemProps}: SidebarAccordionProps) {
 
 export {SidebarAccordion};
 
-const renderChildrenWithProps = (children: ReactNode): ReactNode => {
+const renderChildrenWithProps = (children: React.ReactNode): React.ReactNode => {
   const propsToAdd: Partial<SidebarItemProps> = {
     isNested: true,
   };
@@ -175,9 +191,11 @@ const renderChildrenWithProps = (children: ReactNode): ReactNode => {
     if (!isValidElement(child)) {
       return child;
     }
-    return cloneElement(child as ReactElement<any>, {
+    return cloneElement(child as React.ReactElement<any>, {
       ...propsToAdd,
-      children: renderChildrenWithProps((child as ReactElement<any>).props.children),
+      children: renderChildrenWithProps(
+        (child as React.ReactElement<any>).props.children
+      ),
     });
   });
 };
@@ -185,7 +203,7 @@ const renderChildrenWithProps = (children: ReactNode): ReactNode => {
 function findChildElementsInTree(
   children: React.ReactNode,
   componentName: string,
-  found: Array<React.ReactNode> = []
+  found: React.ReactNode[] = []
 ): React.ReactNode {
   Children.toArray(children).forEach(child => {
     if (!isValidElement(child)) {
@@ -196,7 +214,7 @@ function findChildElementsInTree(
       typeof child.type === 'string'
         ? child.type
         : 'displayName' in child.type
-          ? (child.type.displayName as string) // `.displayName` is added by `babel-plugin-add-react-displayname` in production builds
+          ? (child.type.displayName as string) // `.displayName` is added manually
           : child.type.name; // `.name` is available in development builds
 
     if (currentComponentName === componentName) {
@@ -204,8 +222,8 @@ function findChildElementsInTree(
       return;
     }
 
-    if (child?.props?.children) {
-      findChildElementsInTree(child.props.children, componentName, found);
+    if ((child?.props as any)?.children) {
+      findChildElementsInTree((child.props as any).children, componentName, found);
       return;
     }
 
@@ -216,7 +234,7 @@ function findChildElementsInTree(
 }
 
 const StyledOverlay = styled(Overlay)<{
-  accordionRef: React.RefObject<HTMLDivElement>;
+  accordionRef: React.RefObject<HTMLDivElement | null>;
   horizontal: boolean;
 }>`
   position: absolute;
@@ -224,10 +242,9 @@ const StyledOverlay = styled(Overlay)<{
   padding: ${space(0.5)};
   top: ${p =>
     p.horizontal
-      ? p.theme.sidebar.mobileHeight
+      ? SIDEBAR_MOBILE_HEIGHT
       : p.accordionRef.current?.getBoundingClientRect().top};
-  left: ${p =>
-    p.horizontal ? 0 : `calc(${p.theme.sidebar.collapsedWidth} + ${space(1)})`};
+  left: ${p => (p.horizontal ? 0 : `calc(${SIDEBAR_COLLAPSED_WIDTH} + ${space(1)})`)};
 `;
 
 const SidebarAccordionWrapper = styled('div')`
@@ -259,7 +276,7 @@ const SidebarAccordionExpandButton = styled(Button)<{sidebarCollapsed?: boolean}
   &:hover,
   a:hover &,
   a[active] & {
-    color: ${p => p.theme.white};
+    color: ${p => (isChonkTheme(p.theme) ? p.theme.colors.blue400 : p.theme.white)};
   }
 
   ${p => p.sidebarCollapsed && `display: none;`}

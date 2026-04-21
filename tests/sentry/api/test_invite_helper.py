@@ -3,7 +3,7 @@ from django.http import HttpRequest
 
 from sentry.api.invite_helper import ApiInviteHelper
 from sentry.models.organizationmember import OrganizationMember
-from sentry.services.hybrid_cloud.organization import organization_service
+from sentry.organizations.services.organization import organization_service
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
 from sentry.testutils.silo import assume_test_silo_mode
@@ -42,7 +42,7 @@ class ApiInviteHelperTest(TestCase):
 
         helper = ApiInviteHelper(self.request, invite_context, None)
         with assume_test_silo_mode(SiloMode.CONTROL):
-            helper.accept_invite()
+            helper.accept_invite(self.user)
 
         om.refresh_from_db()
         return om
@@ -67,7 +67,7 @@ class ApiInviteHelperTest(TestCase):
         invite_context.invite_organization_member_id = None
         helper = ApiInviteHelper(self.request, invite_context, None)
         with assume_test_silo_mode(SiloMode.CONTROL):
-            helper.accept_invite()
+            helper.accept_invite(self.user)
         om.refresh_from_db()
         assert om.email is None
         assert om.user_id == self.user.id
@@ -76,7 +76,7 @@ class ApiInviteHelperTest(TestCase):
         invite_context.invite_organization_member_id = member_id
         helper = ApiInviteHelper(self.request, invite_context, None)
         with assume_test_silo_mode(SiloMode.CONTROL):
-            helper.accept_invite()
+            helper.accept_invite(self.user)
         with pytest.raises(OrganizationMember.DoesNotExist):
             OrganizationMember.objects.get(id=self.member.id)
 

@@ -1,21 +1,24 @@
 from __future__ import annotations
 
+import urllib.parse
 from typing import Any
 
 import pytest
 from django.conf import settings
 from django.core.cache import cache
 from django.test import override_settings
+from django.urls import get_resolver
 
 from sentry import options
-from sentry.app import env
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
 from sentry.models.organization import Organization
 from sentry.models.organizationmapping import OrganizationMapping
-from sentry.services.hybrid_cloud.organization import organization_service
+from sentry.organizations.services.organization import organization_service
 from sentry.silo.base import SiloMode
 from sentry.testutils.factories import Factories
+from sentry.testutils.helpers.features import Feature
+from sentry.testutils.helpers.options import override_options
 from sentry.testutils.pytest.fixtures import django_db_all
 from sentry.testutils.region import get_test_env_directory
 from sentry.testutils.requests import (
@@ -59,17 +62,17 @@ def none_request() -> None:
     return None
 
 
-@pytest.fixture(autouse=True)
-def clear_env_request():
-    env.clear()
-    yield
-    env.clear()
-
-
 multiregion_client_config_test = control_silo_test(
     regions=create_test_regions("us", "eu", "acme", single_tenants=["acme"]),
     include_monolith_run=True,
 )
+
+
+@no_silo_test
+@django_db_all
+def test_client_config_default():
+    cfg = get_client_config()
+    assert cfg["sentryMode"] == "SELF_HOSTED"
 
 
 @multiregion_client_config_test
@@ -127,6 +130,28 @@ def test_client_config_deleted_user():
 
 @no_silo_test
 @django_db_all
+def test_client_config_features():
+    request, user = make_user_request_from_org()
+    request.user = user
+    result = get_client_config(request)
+
+    assert "features" in result
+    assert "organizations:create" in result["features"]
+    assert "system:multi-region" not in result["features"]
+
+    with (
+        override_options({"auth.allow-registration": True}),
+        Feature({"auth:register": True, "system:multi-region": True}),
+    ):
+        result = get_client_config(request)
+
+        assert "features" in result
+        assert "system:multi-region" in result["features"]
+        assert "auth:register" in result["features"]
+
+
+@no_silo_test
+@django_db_all
 def test_client_config_default_region_data():
     request, user = make_user_request_from_org()
     request.user = user
@@ -146,7 +171,7 @@ def test_client_config_default_region_data():
 @no_silo_test
 @django_db_all
 def test_client_config_empty_region_data():
-    region_directory = region.load_from_config(())
+    region_directory = region.load_from_config([])
 
     # Usually, we would want to use other testutils functions rather than calling
     # `swap_state` directly. We make an exception here in order to test the default
@@ -318,3 +343,37 @@ def test_client_config_links_with_priority_org():
         assert result["links"]
         assert result["links"]["regionUrl"] == "http://us.testserver"
         assert result["links"]["organizationUrl"] == f"http://{org.slug}.testserver"
+
+
+@django_db_all
+def test_project_key_default():
+    organization = Factories.create_organization(name="test-org")
+    project = Factories.create_project(organization=organization)
+    project_key = Factories.create_project_key(project)
+    assert project_key.dsn_public
+
+    with override_settings(SENTRY_PROJECT=project.id):
+        assert get_client_config()["dsn"] == project_key.dsn_public
+
+
+@no_silo_test
+@django_db_all
+def test_client_config_no_preload_data_if_accept_invitation_view():
+    request, user = make_user_request_from_org()
+    request.user = user
+
+    member = Factories.create_member(
+        user=None,
+        email=user.email,
+        organization=Factories.create_organization(name="test-org"),
+        role="owner",
+    )
+    invite_url = member.get_invite_link()
+    invite_path = urllib.parse.urlparse(invite_url).path
+    resolver = get_resolver()
+    request.path = invite_path
+    request.resolver_match = resolver.resolve(invite_path)
+
+    client_config = get_client_config(request)
+
+    assert client_config["shouldPreloadData"] is False

@@ -2,13 +2,13 @@ import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
 
 import {CodeSnippet} from 'sentry/components/codeSnippet';
+import {SegmentedControl} from 'sentry/components/core/segmentedControl';
 import ErrorBoundary from 'sentry/components/errorBoundary';
 import {EventDataSection} from 'sentry/components/events/eventDataSection';
 import getTransformedData from 'sentry/components/events/interfaces/request/getTransformedData';
 import {GraphQlRequestBody} from 'sentry/components/events/interfaces/request/graphQlRequestBody';
 import {getCurlCommand, getFullUrl} from 'sentry/components/events/interfaces/utils';
 import ExternalLink from 'sentry/components/links/externalLink';
-import {SegmentedControl} from 'sentry/components/segmentedControl';
 import {
   type StructedEventDataConfig,
   StructuredData,
@@ -17,15 +17,14 @@ import Truncate from 'sentry/components/truncate';
 import {IconOpen} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
+import {type EntryRequest, EntryType, type EventTransaction} from 'sentry/types/event';
+import type {Meta} from 'sentry/types/group';
+import {defined} from 'sentry/utils';
+import {isUrl} from 'sentry/utils/string/isUrl';
 import {
-  type EntryRequest,
-  EntryType,
-  type EventTransaction,
-  type Meta,
-} from 'sentry/types';
-import {defined, isUrl} from 'sentry/utils';
-
-import {type SectionCardKeyValueList, TraceDrawerComponents} from '../../styles';
+  type SectionCardKeyValueList,
+  TraceDrawerComponents,
+} from 'sentry/views/performance/newTraceDetails/traceDrawer/details/styles';
 
 type View = 'formatted' | 'curl';
 
@@ -113,6 +112,7 @@ export function Request({event}: {event: EventTransaction}) {
             <TraceDrawerComponents.SectionCard
               items={getRequestSectionItems(data.query, meta?.query)}
               title={t('Query String')}
+              sortAlphabetically
             />
           ) : null}
           {defined(data.fragment) ? (
@@ -138,18 +138,21 @@ export function Request({event}: {event: EventTransaction}) {
             <TraceDrawerComponents.SectionCard
               items={getRequestSectionItems(data.cookies, meta)}
               title={t('Cookies')}
+              sortAlphabetically
             />
           ) : null}
           {defined(data.headers) ? (
             <TraceDrawerComponents.SectionCard
               items={getRequestSectionItems(data.headers, meta)}
               title={t('Headers')}
+              sortAlphabetically
             />
           ) : null}
           {defined(data.env) ? (
             <TraceDrawerComponents.SectionCard
               items={getRequestSectionItems(data.env, meta)}
               title={t('Environment')}
+              sortAlphabetically
             />
           ) : null}
         </TraceDrawerComponents.SectionCardGroup>
@@ -204,10 +207,10 @@ function RequestBodySection({
                   withAnnotatedText={false}
                   meta={metaData}
                   maxDefaultDepth={2}
-                  depth={0}
                 />
               ),
-              subject: null,
+              subject: t('Body'),
+              subjectNode: null,
             },
           ]}
           title={t('Body')}
@@ -247,12 +250,12 @@ function RequestBodySection({
                   value={bodyData}
                   meta={metaData}
                   withAnnotatedText
-                  depth={0}
                   config={config}
                   maxDefaultDepth={2}
                 />
               ),
-              subject: null,
+              subject: t('Body'),
+              subjectNode: null,
             },
           ]}
           title={t('Body')}
@@ -285,7 +288,7 @@ const Monospace = styled('span')`
 const Path = styled('span')`
   color: ${p => p.theme.textColor};
   text-transform: none;
-  font-weight: normal;
+  font-weight: ${p => p.theme.fontWeightNormal};
 
   & strong {
     margin-right: ${space(0.5)};

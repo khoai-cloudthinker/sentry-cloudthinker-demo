@@ -3,22 +3,21 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.db import OperationalError
 from django.utils import timezone
-from rest_framework.exceptions import APIException
+from rest_framework.exceptions import APIException, Throttled
 from sentry_sdk import Scope
 
 from sentry.api.utils import (
     MAX_STATS_PERIOD,
-    customer_domain_path,
+    clamp_date_range,
     get_date_range_from_params,
     handle_query_errors,
-    id_or_slug_path_params_enabled,
     print_and_capture_handler_exception,
 )
 from sentry.exceptions import IncompatibleMetricsQuery, InvalidParams, InvalidSearchQuery
-from sentry.testutils.cases import APITestCase, TestCase
+from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers.datetime import freeze_time
-from sentry.testutils.helpers.options import override_options
 from sentry.utils.snuba import (
     DatasetSelectionError,
     QueryConnectionFailed,
@@ -166,73 +165,16 @@ class PrintAndCaptureHandlerExceptionTest(APITestCase):
             assert capture_exception_scope_kwarg._tags == expected_scope_tags
 
 
-def test_customer_domain_path():
-    scenarios = [
-        # Input, expected
-        ["/settings/", "/settings/"],
-        # Organization settings views.
-        ["/settings/acme/", "/settings/organization/"],
-        ["/settings/organization", "/settings/organization/"],
-        ["/settings/sentry/members/", "/settings/members/"],
-        ["/settings/sentry/members/3/", "/settings/members/3/"],
-        ["/settings/sentry/teams/peeps/", "/settings/teams/peeps/"],
-        ["/settings/sentry/billing/receipts/", "/settings/billing/receipts/"],
-        [
-            "/settings/acme/developer-settings/release-bot/",
-            "/settings/developer-settings/release-bot/",
-        ],
-        # Account settings should stay the same
-        ["/settings/account/", "/settings/account/"],
-        ["/settings/account/security/", "/settings/account/security/"],
-        ["/settings/account/details/", "/settings/account/details/"],
-        ["/join-request/acme", "/join-request/"],
-        ["/join-request/acme/", "/join-request/"],
-        ["/onboarding/acme/", "/onboarding/"],
-        ["/onboarding/acme/project/", "/onboarding/project/"],
-        ["/organizations/new/", "/organizations/new/"],
-        ["/organizations/albertos-apples/issues/", "/issues/"],
-        ["/organizations/albertos-apples/issues/?_q=all#hash", "/issues/?_q=all#hash"],
-        ["/acme/project-slug/getting-started/", "/getting-started/project-slug/"],
-        [
-            "/acme/project-slug/getting-started/python",
-            "/getting-started/project-slug/python",
-        ],
-        ["/settings/projects/python/filters/", "/settings/projects/python/filters/"],
-        ["/settings/projects/onboarding/abc123/", "/settings/projects/onboarding/abc123/"],
-        [
-            "/settings/projects/join-request/abc123/",
-            "/settings/projects/join-request/abc123/",
-        ],
-        [
-            "/settings/projects/python/filters/discarded/",
-            "/settings/projects/python/filters/discarded/",
-        ],
-        [
-            "/settings/projects/getting-started/abc123/",
-            "/settings/projects/getting-started/abc123/",
-        ],
-        ["/settings/teams/peeps/", "/settings/teams/peeps/"],
-        ["/settings/billing/checkout/?_q=all#hash", "/settings/billing/checkout/?_q=all#hash"],
-        [
-            "/settings/billing/bundle-checkout/?_q=all#hash",
-            "/settings/billing/bundle-checkout/?_q=all#hash",
-        ],
-    ]
-    for input_path, expected in scenarios:
-        assert expected == customer_domain_path(input_path)
-
-
 class FooBarError(Exception):
     pass
 
 
-class HandleQueryErrorsTest:
+class HandleQueryErrorsTest(APITestCase):
     @patch("sentry.api.utils.ParseError")
     def test_handle_query_errors(self, mock_parse_error):
         exceptions = [
             DatasetSelectionError,
             IncompatibleMetricsQuery,
-            InvalidParams,
             InvalidSearchQuery,
             QueryConnectionFailed,
             QueryExecutionError,
@@ -256,29 +198,72 @@ class HandleQueryErrorsTest:
             except Exception as e:
                 assert isinstance(e, (FooBarError, APIException))
 
+    def test_handle_postgres_timeout(self):
+        class TimeoutError(OperationalError):
+            def __str__(self):
+                return "canceling statement due to statement timeout"
 
-class IdOrSlugPathParamsEnabledTest(TestCase):
-    def test_no_options_enabled(self):
-        assert not id_or_slug_path_params_enabled("TestEndpoint.convert_args")
+        try:
+            with handle_query_errors():
+                raise TimeoutError()
+        except Exception as e:
+            assert isinstance(e, Throttled)
+            assert (
+                str(e) == "Query timeout. Please try with a smaller date range or fewer conditions."
+            )
 
-    @override_options({"api.id-or-slug-enabled": True})
-    def test_ga_option_enabled(self):
-        assert id_or_slug_path_params_enabled(convert_args_class="TestEndpoint.convert_args")
+    def test_handle_postgres_user_cancel(self):
+        class UserCancelError(OperationalError):
+            def __str__(self):
+                return "canceling statement due to user request"
 
-    @override_options({"api.id-or-slug-enabled-ea-endpoints": ["TestEndpoint.convert_args"]})
-    def test_ea_endpoint_option_enabled(self):
-        assert not id_or_slug_path_params_enabled(convert_args_class="NotTestEndpoint.convert_args")
-        assert id_or_slug_path_params_enabled(convert_args_class="TestEndpoint.convert_args")
+        try:
+            with handle_query_errors():
+                raise UserCancelError()
+        except Exception as e:
+            assert isinstance(e, UserCancelError)  # Should propagate original error
 
-    @override_options({"api.id-or-slug-enabled-ea-org": ["sentry"]})
-    def test_ea_org_option_enabled(self):
-        assert not id_or_slug_path_params_enabled("NotTestEndpoint.convert_args", "not-sentry")
-        assert not id_or_slug_path_params_enabled("NotTestEndpoint.convert_args", "sentry")
+    @patch("sentry.api.utils.ParseError")
+    def test_handle_other_operational_error(self, mock_parse_error):
+        class OtherError(OperationalError):
+            pass
 
-    @override_options({"api.id-or-slug-enabled-ea-org": ["sentry"]})
-    @override_options({"api.id-or-slug-enabled-ea-endpoints": ["TestEndpoint.convert_args"]})
-    def test_ea_org_and_endpoint_option_enabled(self):
-        assert not id_or_slug_path_params_enabled("NotTestEndpoint.convert_args", "not-sentry")
-        assert not id_or_slug_path_params_enabled("NotTestEndpoint.convert_args", "sentry")
-        assert not id_or_slug_path_params_enabled("TestEndpoint.convert_args", "not-sentry")
-        assert id_or_slug_path_params_enabled("TestEndpoint.convert_args", "sentry")
+        try:
+            with handle_query_errors():
+                raise OtherError()
+        except Exception as e:
+            assert isinstance(e, OtherError)  # Should propagate original error
+            mock_parse_error.assert_not_called()
+
+
+class ClampDateRangeTest(unittest.TestCase):
+    def test_no_clamp_if_range_under_max(self):
+        start = datetime.datetime(2024, 1, 1)
+        end = datetime.datetime(2024, 1, 2)
+        max_timedelta = datetime.timedelta(days=7)
+
+        assert clamp_date_range((start, end), max_timedelta) == (start, end)
+
+    def test_no_clamp_for_negative_range(self):
+        start = datetime.datetime(2024, 1, 1)
+        end = datetime.datetime(2023, 1, 2)
+        max_timedelta = datetime.timedelta(hours=1)
+
+        assert clamp_date_range((start, end), max_timedelta) == (start, end)
+
+    def test_clamps_even_to_zero(self):
+        start = datetime.datetime(2024, 1, 1)
+        end = datetime.datetime(2024, 1, 2)
+        max_timedelta = datetime.timedelta(0)
+
+        assert clamp_date_range((start, end), max_timedelta) == (end, end)
+
+    def test_clamps_to_end(self):
+        start = datetime.datetime(2024, 1, 1)
+        end = datetime.datetime(2024, 1, 14)
+        max_timedelta = datetime.timedelta(days=1)
+
+        assert clamp_date_range((start, end), max_timedelta) == (
+            datetime.datetime(2024, 1, 13),
+            end,
+        )

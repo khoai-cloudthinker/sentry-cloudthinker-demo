@@ -3,25 +3,28 @@ import styled from '@emotion/styled';
 
 import emptyStateImg from 'sentry-images/spot/replays-empty-state.svg';
 
-import Accordion from 'sentry/components/accordion/accordion';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import HookOrDefault from 'sentry/components/hookOrDefault';
 import ExternalLink from 'sentry/components/links/externalLink';
-import {useProjectCreationAccess} from 'sentry/components/projects/useProjectCreationAccess';
 import QuestionTooltip from 'sentry/components/questionTooltip';
+import Accordion from 'sentry/components/replays/accordion';
 import ReplayUnsupportedAlert from 'sentry/components/replays/alerts/replayUnsupportedAlert';
-import {Tooltip} from 'sentry/components/tooltip';
-import {mobile, replayPlatforms} from 'sentry/data/platformCategories';
+import {replayPlatforms} from 'sentry/data/platformCategories';
 import {t, tct} from 'sentry/locale';
 import PreferencesStore from 'sentry/stores/preferencesStore';
 import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import {space} from 'sentry/styles/space';
 import {useReplayOnboardingSidebarPanel} from 'sentry/utils/replays/hooks/useReplayOnboarding';
+import {useCanCreateProject} from 'sentry/utils/useCanCreateProject';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
 import useProjects from 'sentry/utils/useProjects';
 import {HeaderContainer, WidgetContainer} from 'sentry/views/profiling/landing/styles';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
+import useAllMobileProj from 'sentry/views/replays/detail/useAllMobileProj';
 import ReplayPanel from 'sentry/views/replays/list/replayPanel';
 
 type Breakpoints = {
@@ -46,12 +49,9 @@ export default function ReplayOnboardingPanel() {
   const pageFilters = usePageFilters();
   const projects = useProjects();
   const organization = useOrganization();
-  const {canCreateProject} = useProjectCreationAccess({organization});
-  const hasMobileReplays = organization.features.includes('session-replay-mobile-player');
+  const canUserCreateProject = useCanCreateProject();
 
-  const supportedPlatforms = hasMobileReplays
-    ? replayPlatforms.concat(mobile)
-    : replayPlatforms;
+  const supportedPlatforms = replayPlatforms;
 
   const selectedProjects = projects.projects.filter(p =>
     pageFilters.selection.projects.includes(Number(p.id))
@@ -74,7 +74,7 @@ export default function ReplayOnboardingPanel() {
   // disable "setup" if the current selected pageFilters are not supported
   const primaryActionDisabled =
     primaryAction === 'create'
-      ? !canCreateProject
+      ? !canUserCreateProject
       : allSelectedProjectsUnsupported && hasSelectedProjects;
 
   const breakpoints = preferences.collapsed
@@ -95,13 +95,12 @@ export default function ReplayOnboardingPanel() {
     <Fragment>
       <OnboardingAlertHook>
         {hasSelectedProjects && allSelectedProjectsUnsupported && (
-          <ReplayUnsupportedAlert projectSlug={selectedProjects[0].slug} />
+          <ReplayUnsupportedAlert projectSlug={selectedProjects[0]!.slug} />
         )}
       </OnboardingAlertHook>
       <ReplayPanel image={<HeroImage src={emptyStateImg} breakpoints={breakpoints} />}>
         <OnboardingCTAHook organization={organization}>
           <SetupReplaysCTA
-            orgSlug={organization.slug}
             primaryAction={primaryAction}
             disabled={primaryActionDisabled}
           />
@@ -112,7 +111,6 @@ export default function ReplayOnboardingPanel() {
 }
 
 interface SetupReplaysCTAProps {
-  orgSlug: string;
   primaryAction: 'setup' | 'create';
   disabled?: boolean;
 }
@@ -120,26 +118,23 @@ interface SetupReplaysCTAProps {
 export function SetupReplaysCTA({
   disabled,
   primaryAction = 'setup',
-  orgSlug,
 }: SetupReplaysCTAProps) {
   const {activateSidebar} = useReplayOnboardingSidebarPanel();
   const [expanded, setExpanded] = useState(-1);
+  const {allMobileProj} = useAllMobileProj({});
+  const organization = useOrganization();
+
   const FAQ = [
     {
-      header: () => (
+      header: (
         <QuestionContent>{t('Can I use Session Replay with my app?')}</QuestionContent>
       ),
-      content: () => (
+      content: (
         <AnswerContent>
           <div>
             {t(
-              'Session Replay supports all browser-based applications and certain native mobile platforms, such as iOS and Android. Our native Android and iOS SDKs are currently in alpha. Features are still in progress and may have some bugs. We recognize the irony.'
+              'Session Replay supports all browser-based applications and certain native mobile platforms, such as Android, iOS, and React Native.'
             )}
-          </div>
-          <div>
-            {tct('To access Session Replay for mobile, join our [link:waitlist].', {
-              link: <ExternalLink href="https://sentry.io/lp/mobile-replay-beta/" />,
-            })}
           </div>
           <div>
             {t(
@@ -160,19 +155,33 @@ export function SetupReplaysCTA({
       ),
     },
     {
-      header: () => (
-        <QuestionContent>{t('What’s the performance overhead?')}</QuestionContent>
-      ),
-      content: () => (
+      header: <QuestionContent>{t('What’s the performance overhead?')}</QuestionContent>,
+      content: (
         <AnswerContent>
           <div>
             {t(
-              'Session Replay adds a small amount of performance overhead to your web application. For most web apps, the performance overhead of our client SDK will be imperceptible to end-users. For example, the Sentry site has Replay enabled and we have not seen any significant slowdowns.'
+              'Session Replay adds a small amount of performance overhead to your web or mobile application. For most applications, the performance overhead of our client SDK will be imperceptible to end-users. For example, the Sentry site has Replay enabled and we have not seen any significant slowdowns.'
             )}
           </div>
           <div>
             {t(
-              'The performance overhead generally scales linearly with the DOM complexity of your application. The more DOM state changes that occur in the application lifecycle, the more events that are captured, transmitted, etc.'
+              'For web, the performance overhead generally scales linearly with the DOM complexity of your application. The more DOM state changes that occur in the application lifecycle, the more events that are captured, transmitted, etc.'
+            )}
+          </div>
+          <div>
+            {tct(
+              'With early customers of Mobile Replay, the overhead was not noticeable by end-users, but depending on your application complexity, you may discover the recording overhead may negatively impact your mobile application performance. If you do, please let us know on GitHub: [android:Android], [ios:iOS], and [rn:React Native].',
+              {
+                android: (
+                  <ExternalLink href="https://github.com/getsentry/sentry-java/issues/new/choose" />
+                ),
+                ios: (
+                  <ExternalLink href="https://github.com/getsentry/sentry-cocoa/issues/new/choose" />
+                ),
+                rn: (
+                  <ExternalLink href="https://github.com/getsentry/sentry-react-native/issues/new/choose" />
+                ),
+              }
             )}
           </div>
           <div>
@@ -180,7 +189,7 @@ export function SetupReplaysCTA({
               'To learn more about how we’ve optimized our SDK, please visit [link:our docs].',
               {
                 link: (
-                  <ExternalLink href="https://docs.sentry.io/product/session-replay/performance-overhead/" />
+                  <ExternalLink href="https://docs.sentry.io/product/explore/session-replay/performance-overhead/" />
                 ),
               }
             )}
@@ -189,10 +198,8 @@ export function SetupReplaysCTA({
       ),
     },
     {
-      header: () => (
-        <QuestionContent>{t('How do you protect user data?')}</QuestionContent>
-      ),
-      content: () => (
+      header: <QuestionContent>{t('How do you protect user data?')}</QuestionContent>,
+      content: (
         <AnswerContent>
           <div>
             {t(
@@ -227,7 +234,8 @@ export function SetupReplaysCTA({
         >
           <Button
             data-test-id="setup-replays-btn"
-            onClick={activateSidebar}
+            type="button"
+            onClick={() => activateSidebar()}
             priority="primary"
             disabled={disabled}
           >
@@ -246,14 +254,17 @@ export function SetupReplaysCTA({
         }
         disabled={!disabled}
       >
-        <Button
+        <LinkButton
           data-test-id="create-project-btn"
-          to={`/organizations/${orgSlug}/projects/new/`}
+          to={makeProjectsPathname({
+            path: '/new/',
+            organization,
+          })}
           priority="primary"
           disabled={disabled}
         >
           {t('Create Project')}
-        </Button>
+        </LinkButton>
       </Tooltip>
     );
   }
@@ -268,12 +279,16 @@ export function SetupReplaysCTA({
       </p>
       <ButtonList gap={1}>
         {renderCTA()}
-        <Button
-          href="https://docs.sentry.io/product/session-replay/getting-started/"
+        <LinkButton
+          href={
+            allMobileProj
+              ? 'https://docs.sentry.io/product/explore/session-replay/mobile/'
+              : 'https://docs.sentry.io/product/explore/session-replay/'
+          }
           external
         >
           {t('Read Docs')}
-        </Button>
+        </LinkButton>
       </ButtonList>
       <StyledWidgetContainer>
         <StyledHeaderContainer>
@@ -288,12 +303,7 @@ export function SetupReplaysCTA({
             })}
           />
         </StyledHeaderContainer>
-        <Accordion
-          items={FAQ}
-          expandedIndex={expanded}
-          setExpandedIndex={setExpanded}
-          buttonOnLeft
-        />
+        <Accordion items={FAQ} expandedIndex={expanded} setExpandedIndex={setExpanded} />
       </StyledWidgetContainer>
     </CenteredContent>
   );
@@ -350,14 +360,14 @@ const AnswerContent = styled('div')`
 `;
 
 const QuestionContent = styled('div')`
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
   cursor: pointer;
 `;
 
 const StyledHeaderContainer = styled(HeaderContainer)`
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
   font-size: ${p => p.theme.fontSizeLarge};
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
   display: flex;
   gap: ${space(0.5)};
   align-items: center;

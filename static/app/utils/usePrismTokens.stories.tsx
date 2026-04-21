@@ -1,10 +1,8 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import ObjectInspector from 'sentry/components/objectInspector';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import SizingWindow from 'sentry/components/stories/sizingWindow';
-import storyBook from 'sentry/stories/storyBook';
+import StructuredEventData from 'sentry/components/structuredEventData';
+import * as Storybook from 'sentry/stories';
 import {space} from 'sentry/styles/space';
 import type {SyntaxHighlightLine} from 'sentry/utils/usePrismTokens';
 import {usePrismTokens} from 'sentry/utils/usePrismTokens';
@@ -13,6 +11,12 @@ const JS_CODE = `function foo() {
   // Returns 'bar'
   return 'bar';
 }`;
+
+const config = {
+  isString: (v: any) => {
+    return typeof v === 'string';
+  },
+};
 
 function TestComponent({
   languange,
@@ -43,7 +47,7 @@ function TestComponent({
   );
 }
 
-export default storyBook('usePrismTokens', story => {
+export default Storybook.story('usePrismTokens', story => {
   story('Default', () => {
     const lines = usePrismTokens({code: JS_CODE, language: 'js'});
 
@@ -70,13 +74,11 @@ export default storyBook('usePrismTokens', story => {
           <tr>
             <th>Output</th>
             <td>
-              <ObjectInspector
+              <StructuredEventData
                 data={lines}
-                expandLevel={2}
-                theme={{
-                  TREENODE_FONT_SIZE: '0.7rem',
-                  ARROW_FONT_SIZE: '0.5rem',
-                }}
+                forceDefaultExpand
+                maxDefaultDepth={2}
+                config={config}
               />
             </td>
           </tr>
@@ -94,12 +96,12 @@ export default storyBook('usePrismTokens', story => {
           The <code>usePrismTokens</code> hook is meant to be used for code blocks which
           require custom UI or behavior, such as customizing line numbers of highlighting
           parts of the code. If this is not required, use the{' '}
-          <JSXNode name="CodeSnippet" /> component or{' '}
+          <Storybook.JSXNode name="CodeSnippet" /> component or{' '}
           <code>Prism.highlightElement()</code>.
         </p>
-        <SizingWindow display="block">
+        <Storybook.SizingWindow display="block">
           <TestComponent languange="js" lines={lines} />
-        </SizingWindow>
+        </Storybook.SizingWindow>
       </Fragment>
     );
   });

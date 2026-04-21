@@ -27,7 +27,7 @@ describe('SentryAppExternalIssueActions', () => {
   });
   // unable to use the selectByValue here so remove the select option
   component.schema.create.required_fields.pop();
-  const install = SentryAppInstallationFixture({});
+  const install = SentryAppInstallationFixture();
   const submitUrl = `/sentry-app-installations/${install.uuid}/external-issue-actions/`;
   const externalIssue = PlatformExternalIssueFixture({
     issueId: group.id,
@@ -38,6 +38,10 @@ describe('SentryAppExternalIssueActions', () => {
     MockApiClient.addMockResponse({
       url: `/sentry-apps/${sentryApp.slug}/interaction/`,
       method: 'POST',
+    });
+    MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/issues/1/external-issues/`,
+      body: [],
     });
   });
 
@@ -172,7 +176,7 @@ describe('SentryAppExternalIssueActions', () => {
     );
   });
 
-  it('renders with an external issue linked', () => {
+  it('renders with an external issue linked', async () => {
     render(
       <SentryAppExternalIssueActions
         event={EventFixture()}
@@ -183,11 +187,16 @@ describe('SentryAppExternalIssueActions', () => {
         externalIssue={externalIssue}
       />
     );
+    renderGlobalModal();
 
     // Renders a link to the external issue
     const link = screen.getByRole('link', {name: externalIssue.displayName});
     expect(link).toBeInTheDocument();
     expect(link).toHaveAttribute('href', externalIssue.webUrl);
+
+    // Clicking the link does not open the modal
+    await userEvent.click(link);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     // Renders the remove issue button
     expect(screen.getByLabelText('Remove')).toBeInTheDocument();

@@ -8,7 +8,7 @@ from django.core.cache import cache
 from django.db.models import ProtectedError
 from django.utils import timezone
 
-from sentry.issues.grouptype import FeedbackGroup, ProfileFileIOGroupType
+from sentry.issues.grouptype import FeedbackGroup, ProfileFileIOGroupType, ReplayHydrationErrorType
 from sentry.models.group import Group, GroupStatus, get_group_with_redirect
 from sentry.models.groupredirect import GroupRedirect
 from sentry.models.grouprelease import GroupRelease
@@ -16,7 +16,7 @@ from sentry.models.groupsnooze import GroupSnooze
 from sentry.models.release import Release, _get_cache_key
 from sentry.replays.testutils import mock_replay
 from sentry.testutils.cases import ReplaysSnubaTestCase, SnubaTestCase, TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.skips import requires_snuba
 from sentry.types.group import GroupSubStatus
@@ -28,7 +28,7 @@ pytestmark = requires_snuba
 class GroupTest(TestCase, SnubaTestCase):
     def setUp(self):
         super().setUp()
-        self.min_ago = iso_format(before_now(minutes=1))
+        self.min_ago = before_now(minutes=1).isoformat()
 
     def test_is_resolved(self):
         group = self.create_group(status=GroupStatus.RESOLVED)
@@ -221,9 +221,9 @@ class GroupTest(TestCase, SnubaTestCase):
                 "http://testserver/organizations/org2/issues/42/?environment=dev",
             ),
             (
-                "\u00F6rg3",
+                "\u00f6rg3",
                 86,
-                {"env\u00EDronment": "d\u00E9v"},
+                {"env\u00edronment": "d\u00e9v"},
                 "http://testserver/organizations/org3/issues/86/?env%C3%ADronment=d%C3%A9v",
             ),
         ]:
@@ -254,7 +254,7 @@ class GroupTest(TestCase, SnubaTestCase):
         url = f"http://testserver/organizations/{project.organization.slug}/issues/{group.id}/events/{event.event_id}/"
         assert url == group.get_absolute_url(event_id=event.event_id)
 
-    @with_feature("organizations:customer-domains")
+    @with_feature("system:multi-region")
     def test_get_absolute_url_customer_domains(self):
         project = self.create_project()
         event = self.store_event(
@@ -312,8 +312,12 @@ class GroupTest(TestCase, SnubaTestCase):
 
         assert group2.get_last_release() is None
 
-    def test_group_substatus_defaults(self):
-        assert self.create_group(status=GroupStatus.UNRESOLVED).substatus is GroupSubStatus.ONGOING
+    @patch("sentry.models.group.logger.error")
+    def test_group_substatus_defaults(self, mock_logger):
+        group = self.create_group(status=GroupStatus.UNRESOLVED)
+        assert group.substatus is None
+        assert mock_logger.call_count == 1
+
         for nullable_status in (
             GroupStatus.IGNORED,
             GroupStatus.MUTED,
@@ -337,19 +341,6 @@ class GroupTest(TestCase, SnubaTestCase):
             group = self.create_group(status=status, substatus=substatus)
             assert group.substatus is substatus
 
-    @patch("sentry.models.group.logger")
-    def test_group_invalid_substatus(self, logger):
-        status_substatus_pairs = [
-            (GroupStatus.UNRESOLVED, GroupSubStatus.UNTIL_ESCALATING),
-            (GroupStatus.IGNORED, GroupSubStatus.ONGOING),
-            (GroupStatus.IGNORED, GroupSubStatus.ESCALATING),
-        ]
-
-        for status, substatus in status_substatus_pairs:
-            self.create_group(status=status, substatus=substatus)
-
-        assert logger.error.call_count == len(status_substatus_pairs)
-
 
 class GroupIsOverResolveAgeTest(TestCase):
     def test_simple(self):
@@ -360,13 +351,36 @@ class GroupIsOverResolveAgeTest(TestCase):
         group.last_seen = timezone.now()
         assert group.is_over_resolve_age() is False
 
+    def test_respects_enable_auto_resolve_flag(self):
+        # Create a group and make it old enough to auto-resolve
+        group = self.group
+        group.last_seen = timezone.now() - timedelta(hours=2)
+        group.project.update_option("sentry:resolve_age", 1)  # 1 hour
+
+        # Test with a group type that has auto-resolve enabled
+        group.type = ReplayHydrationErrorType.type_id
+        group.save()
+
+        # Verify it would be auto-resolved
+        assert group.is_over_resolve_age() is True
+        assert group.get_status() == GroupStatus.RESOLVED
+
+        # Test with a group type that has auto-resolve disabled
+        group.type = FeedbackGroup.type_id
+        group.status = GroupStatus.UNRESOLVED  # Reset status
+        group.save()
+
+        # Verify it would NOT be auto-resolved, even though is_over_resolve_age is True
+        assert group.is_over_resolve_age() is True
+        assert group.get_status() == GroupStatus.UNRESOLVED
+
 
 class GroupGetLatestEventTest(TestCase, OccurrenceTestMixin):
     def setUp(self):
         super().setUp()
-        self.min_ago = iso_format(before_now(minutes=1))
-        self.two_min_ago = iso_format(before_now(minutes=2))
-        self.just_over_one_min_ago = iso_format(before_now(seconds=61))
+        self.min_ago = before_now(minutes=1).isoformat()
+        self.two_min_ago = before_now(minutes=2).isoformat()
+        self.just_over_one_min_ago = before_now(seconds=61).isoformat()
 
     def test_get_latest_event_no_events(self):
         project = self.create_project()
@@ -383,9 +397,10 @@ class GroupGetLatestEventTest(TestCase, OccurrenceTestMixin):
             project_id=self.project.id,
         )
 
-        group = Group.objects.first()
+        group = Group.objects.get()
 
         group_event = group.get_latest_event()
+        assert group_event is not None
 
         assert group_event.event_id == "b" * 32
         assert group_event.occurrence is None
@@ -403,9 +418,10 @@ class GroupGetLatestEventTest(TestCase, OccurrenceTestMixin):
             data={"event_id": "b" * 32, "fingerprint": ["group-1"], "timestamp": self.min_ago},
             project_id=self.project.id,
         )
-        group = Group.objects.first()
+        group = Group.objects.get()
 
         group_event = group.get_latest_event()
+        assert group_event is not None
 
         assert group_event.event_id == "b" * 32
         assert group_event.occurrence is None
@@ -421,10 +437,11 @@ class GroupGetLatestEventTest(TestCase, OccurrenceTestMixin):
             },
         )
 
-        group = Group.objects.first()
+        group = Group.objects.get()
         group.update(type=ProfileFileIOGroupType.type_id)
 
         group_event = group.get_latest_event()
+        assert group_event is not None
         assert group_event.event_id == event_id
         self.assert_occurrences_identical(group_event.occurrence, occurrence)
 
@@ -439,7 +456,7 @@ class GroupReplaysCacheTest(SnubaTestCase, ReplaysSnubaTestCase):
                 "message": "Hello world",
                 "level": "error",
                 "contexts": {"replay": {"replay_id": replay1_id}},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -451,7 +468,7 @@ class GroupReplaysCacheTest(SnubaTestCase, ReplaysSnubaTestCase):
                 replay1_id,
             )
         )
-        group = Group.objects.first()
+        group = Group.objects.get()
         assert group.has_replays() is True
 
         # test caching
@@ -468,7 +485,7 @@ class GroupReplaysCacheTest(SnubaTestCase, ReplaysSnubaTestCase):
 
     def test_no_replay_project(self):
         event = self.store_event(
-            data={"fingerprint": ["group1"], "timestamp": iso_format(before_now(minutes=1))},
+            data={"fingerprint": ["group1"], "timestamp": before_now(minutes=1).isoformat()},
             project_id=self.project.id,
         )
         group = event.group
@@ -479,7 +496,7 @@ class GroupReplaysCacheTest(SnubaTestCase, ReplaysSnubaTestCase):
         self.project.save()
 
         event = self.store_event(
-            data={"fingerprint": ["group1"], "timestamp": iso_format(before_now(minutes=1))},
+            data={"fingerprint": ["group1"], "timestamp": before_now(minutes=1).isoformat()},
             project_id=self.project.id,
         )
 

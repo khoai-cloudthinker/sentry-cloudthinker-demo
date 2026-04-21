@@ -2,12 +2,11 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-import sentry_sdk
 from rest_framework.request import Request
 from rest_framework.response import Response
 from snuba_sdk import Column, Condition, Function, Op
 
-from sentry import eventstore
+from sentry import eventstore, features
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
 from sentry.api.bases import OrganizationEventsEndpointBase
@@ -16,16 +15,19 @@ from sentry.api.serializers import serialize
 from sentry.api.serializers.models.event import SqlFormatEventSerializer
 from sentry.api.utils import handle_query_errors
 from sentry.constants import ObjectStatus
+from sentry.middleware import is_frontend_request
 from sentry.models.project import Project
-from sentry.search.events.builder import SpansMetricsQueryBuilder
+from sentry.search.events.builder.spans_metrics import SpansMetricsQueryBuilder
 from sentry.search.events.types import QueryBuilderConfig
 from sentry.snuba.dataset import Dataset
+from sentry.snuba.query_sources import QuerySource
 from sentry.snuba.referrer import Referrer
+from sentry.utils.sdk import set_span_attribute
 
 VALID_AVERAGE_COLUMNS = {"span.self_time", "span.duration"}
 
 
-def add_comparison_to_event(event, average_columns):
+def add_comparison_to_event(event, average_columns, request: Request):
     if "spans" not in event.data:
         return
     group_to_span_map = defaultdict(list)
@@ -37,7 +39,7 @@ def add_comparison_to_event(event, average_columns):
             group_to_span_map[group].append(span)
 
     # Nothing to add comparisons to
-    sentry_sdk.set_measurement("query.groups", len(group_to_span_map))
+    set_span_attribute("query.groups", len(group_to_span_map))
     if len(group_to_span_map) == 0:
         return
 
@@ -68,9 +70,14 @@ def add_comparison_to_event(event, average_columns):
             ]
         )
         result = builder.process_results(
-            builder.run_query(Referrer.API_PERFORMANCE_ORG_EVENT_AVERAGE_SPAN.value)
+            builder.run_query(
+                referrer=Referrer.API_PERFORMANCE_ORG_EVENT_AVERAGE_SPAN.value,
+                query_source=(
+                    QuerySource.FRONTEND if is_frontend_request(request) else QuerySource.API
+                ),
+            )
         )
-        sentry_sdk.set_measurement("query.groups_found", len(result["data"]))
+        set_span_attribute("query.groups_found", len(result["data"]))
         for row in result["data"]:
             group = row["span.group"]
             for span in group_to_span_map[group]:
@@ -136,8 +143,11 @@ class OrganizationEventDetailsEndpoint(OrganizationEventsEndpointBase):
         if (
             all(col in VALID_AVERAGE_COLUMNS for col in average_columns)
             and len(average_columns) > 0
+            and features.has(
+                "organizations:insights-initial-modules", organization, actor=request.user
+            )
         ):
-            add_comparison_to_event(event, average_columns)
+            add_comparison_to_event(event=event, average_columns=average_columns, request=request)
 
         # TODO: Remove `for_group` check once performance issues are moved to the issue platform
         if hasattr(event, "for_group") and event.group:

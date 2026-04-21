@@ -3,7 +3,7 @@ import logging
 from django import forms
 
 import sentry
-from sentry.integrations import FeatureDescription, IntegrationFeatures
+from sentry.integrations.base import FeatureDescription, IntegrationFeatures
 from sentry.plugins.bases import notify
 from sentry.utils import json
 from sentry_plugins.base import CorePluginMixin
@@ -70,11 +70,8 @@ class OpsGeniePlugin(CorePluginMixin, notify.NotificationPlugin):
 
     logger = logging.getLogger("sentry.plugins.opsgenie")
 
-    def is_configured(self, project):
+    def is_configured(self, project) -> bool:
         return all(self.get_option(k, project) for k in ("api_key", "alert_url"))
-
-    def get_form_initial(self, project=None):
-        return {"alert_url": "https://api.opsgenie.com/v2/alerts"}
 
     @staticmethod
     def build_payload(group, event, triggering_rules):
@@ -90,13 +87,14 @@ class OpsGeniePlugin(CorePluginMixin, notify.NotificationPlugin):
                 "Logger": group.logger,
                 "Level": group.get_level_display(),
                 "URL": group.get_absolute_url(),
+                # TODO(ecosystem): We need to eventually change the key on this
                 "Triggering Rules": json.dumps(triggering_rules),
             },
             "entity": group.culprit,
             "tags": [f'{str(x).replace(",", "")}:{str(y).replace(",", "")}' for x, y in event.tags],
         }
 
-    def notify_users(self, group, event, fail_silently=False, triggering_rules=None, **kwargs):
+    def notify_users(self, group, event, triggering_rules) -> None:
         if not self.is_configured(group.project):
             return
 

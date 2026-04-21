@@ -5,10 +5,10 @@ from rest_framework import status
 from rest_framework.exceptions import ErrorDetail
 
 from sentry.api.endpoints.project_performance_issue_settings import SETTINGS_PROJECT_OPTION_KEY
+from sentry.performance_issues.performance_detection import get_merged_settings
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import override_options
 from sentry.testutils.helpers.features import with_feature
-from sentry.utils.performance_issues.performance_detection import get_merged_settings
 
 
 class ProjectPerformanceIssueSettingsTest(APITestCase):
@@ -72,6 +72,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
             {
                 "performance.issues.slow_db_query.duration_threshold": 1000,
                 "performance.issues.n_plus_one_db.duration_threshold": 100,
+                "performance.issues.n_plus_one_db.count_threshold": 10,
                 "performance.issues.render_blocking_assets.fcp_ratio_threshold": 0.80,
                 "performance.issues.large_http_payload.size_threshold": 2000,
                 "performance.issues.db_on_main_thread.total_spans_duration_threshold": 33,
@@ -90,6 +91,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
             # System and project defaults
             assert response.data["slow_db_query_duration_threshold"] == 1000
             assert response.data["n_plus_one_db_duration_threshold"] == 100
+            assert response.data["n_plus_one_db_count"] == 10
             assert response.data["render_blocking_fcp_ratio"] == 0.8
             assert response.data["large_http_payload_size_threshold"] == 2000
             assert response.data["db_on_main_thread_duration_threshold"] == 33
@@ -102,6 +104,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
 
             get_value.return_value = {
                 "n_plus_one_db_duration_threshold": 10000,
+                "n_plus_one_db_count": 50,
                 "slow_db_query_duration_threshold": 5000,
                 "render_blocking_fcp_ratio": 0.8,
                 "uncompressed_asset_duration_threshold": 500,
@@ -121,6 +124,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
             # Updated project settings
             assert response.data["slow_db_query_duration_threshold"] == 5000
             assert response.data["n_plus_one_db_duration_threshold"] == 10000
+            assert response.data["n_plus_one_db_count"] == 50
             assert response.data["render_blocking_fcp_ratio"] == 0.8
             assert response.data["uncompressed_asset_duration_threshold"] == 500
             assert response.data["uncompressed_asset_size_threshold"] == 300000
@@ -145,7 +149,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
         response = self.get_error_response(
             self.project.organization.slug,
             self.project.slug,
-            n_plus_one_db_queries_detection_enabled=False,
+            transaction_duration_regression_detection_enabled=False,
             method="put",
             status_code=status.HTTP_403_FORBIDDEN,
         )
@@ -183,7 +187,7 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
         self.get_error_response(
             self.project.organization.slug,
             self.project.slug,
-            n_plus_one_db_queries_detection_enabled=False,
+            function_duration_regression_detection_enabled=False,
             method="put",
             status_code=status.HTTP_403_FORBIDDEN,
         )
@@ -194,18 +198,18 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
         response = self.get_success_response(
             self.project.organization.slug,
             self.project.slug,
-            n_plus_one_db_queries_detection_enabled=False,
+            function_duration_regression_detection_enabled=False,
             method="put",
             status_code=status.HTTP_200_OK,
         )
 
-        assert not response.data["n_plus_one_db_queries_detection_enabled"]
+        assert not response.data["function_duration_regression_detection_enabled"]
 
         get_response = self.get_success_response(
             self.project.organization.slug, self.project.slug, format="json"
         )
 
-        assert not get_response.data["n_plus_one_db_queries_detection_enabled"]
+        assert not get_response.data["function_duration_regression_detection_enabled"]
 
     @with_feature("organizations:performance-view")
     def test_put_update_non_super_user_option(self):
@@ -279,6 +283,36 @@ class ProjectPerformanceIssueSettingsTest(APITestCase):
         )
 
         assert response.data == {"detail": "Invalid settings option"}
+
+    @with_feature("organizations:performance-view")
+    def test_project_admins_can_manage_detectors(self):
+        self.login_as(user=self.user, superuser=False)
+        response = self.get_success_response(
+            self.project.organization.slug,
+            self.project.slug,
+            n_plus_one_db_queries_detection_enabled=False,
+            method="put",
+            status_code=status.HTTP_200_OK,
+        )
+
+        assert not response.data["n_plus_one_db_queries_detection_enabled"]
+
+    @with_feature("organizations:performance-view")
+    def test_project_members_cannot_manage_detectors(self):
+        user = self.create_user("member@localhost")
+        self.create_member(
+            organization=self.project.organization,
+            user=user,
+            role="member",
+        )
+        self.login_as(user=user)
+        self.get_error_response(
+            self.project.organization.slug,
+            self.project.slug,
+            n_plus_one_db_queries_detection_enabled=False,
+            method="put",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
 
     @patch("sentry.api.base.create_audit_entry")
     @with_feature("organizations:performance-view")

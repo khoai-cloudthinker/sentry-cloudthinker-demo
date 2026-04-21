@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import logging
-from typing import Any, cast
 
 from django.http import HttpRequest, HttpResponse
 
 from sentry.auth.providers.oauth2 import OAuth2Login
-from sentry.auth.view import AuthView, ConfigureView
+from sentry.auth.services.auth.model import RpcAuthProvider
+from sentry.auth.view import AuthView
+from sentry.organizations.services.organization.model import RpcOrganization
+from sentry.plugins.base.response import DeferredResponse
 
 from .client import FlyClient
 from .constants import AUTHORIZE_URL, ERR_NO_ORG_ACCESS, SCOPE
@@ -16,23 +20,23 @@ class FlyOAuth2Login(OAuth2Login):
     authorize_url = AUTHORIZE_URL
     scope = SCOPE
 
-    def __init__(self, client_id):
+    def __init__(self, client_id: str) -> None:
         super().__init__(client_id=client_id)
 
 
 class FetchUser(AuthView):
-    def __init__(self, org=None, *args, **kwargs):
+    def __init__(self, org=None, *args, **kwargs) -> None:
         """
         NOTE: org/args are configured via provider `build_config` method and provided at SSO time
         """
         self.org = org
         super().__init__(*args, **kwargs)
 
-    def handle(self, request: HttpRequest, helper) -> HttpResponse:  # type: ignore[explicit-override]
-        with FlyClient(helper.fetch_state("data")["access_token"]) as client:
+    def handle(self, request: HttpRequest, pipeline) -> HttpResponse:
+        with FlyClient(pipeline.fetch_state("data")["access_token"]) as client:
             """
             Utilize the access token to make final request to token introspection endpoint
-            helper.fetch_state -> base pipeline _fetch_state
+            pipeline.fetch_state -> base pipeline _fetch_state
 
             Validate whether the authenticated user is authorized to access the configured SSO org
             """
@@ -43,14 +47,14 @@ class FetchUser(AuthView):
                     logger.warning(
                         "SSO attempt no org access", extra={"org": self.org, "user_orgs": user_orgs}
                     )
-                    return helper.error(ERR_NO_ORG_ACCESS)
+                    return pipeline.error(ERR_NO_ORG_ACCESS)
 
-            helper.bind_state("user", info)
+            pipeline.bind_state("user", info)
 
-            return helper.next_step()
+            return pipeline.next_step()
 
 
-class FlyConfigureView(ConfigureView):
-    # This is the View for configuring your Fly OAuth set up
-    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:  # type: ignore[explicit-override, override]
-        return cast(HttpResponse, self.render("sentry_auth_fly/configure.html"))
+def fly_configure_view(
+    request: HttpRequest, org: RpcOrganization, auth_provider: RpcAuthProvider
+) -> DeferredResponse:
+    return DeferredResponse("sentry_auth_fly/configure.html")

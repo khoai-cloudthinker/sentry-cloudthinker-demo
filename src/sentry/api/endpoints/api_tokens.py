@@ -4,7 +4,6 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from rest_framework import serializers
 from rest_framework.fields import CharField
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
@@ -13,18 +12,46 @@ from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.authentication import SessionNoAuthTokenAuthentication
 from sentry.api.base import Endpoint, control_silo_endpoint
-from sentry.api.fields import MultipleChoiceField
+from sentry.api.exceptions import ResourceDoesNotExist
+from sentry.api.permissions import SentryIsAuthenticated
 from sentry.api.serializers import serialize
 from sentry.auth.elevated_mode import has_elevated_mode
+from sentry.hybridcloud.models.outbox import outbox_context
 from sentry.models.apitoken import ApiToken
-from sentry.models.outbox import outbox_context
 from sentry.security.utils import capture_security_activity
 from sentry.types.token import AuthTokenType
+
+ALLOWED_FIELDS = ["name", "tokenId"]
 
 
 class ApiTokenSerializer(serializers.Serializer):
     name = CharField(max_length=255, allow_blank=True, required=False)
-    scopes = MultipleChoiceField(required=True, choices=settings.SENTRY_SCOPES)
+    scopes = serializers.MultipleChoiceField(required=True, choices=list(settings.SENTRY_SCOPES))
+
+
+def get_appropriate_user_id(request: Request) -> int:
+    """
+    Gets the user id to use for the request, based on what the current state of the request is.
+    If the request is made by a superuser, then they are allowed to act on behalf of other user's data.
+    Therefore, when GET or DELETE endpoints are invoked by the superuser, we may utilize a provided user_id.
+
+    The user_id to use comes from the GET or BODY parameter based on the request type.
+    For GET endpoints, the GET dict is used.
+    For all others, the DATA dict is used.
+    """
+    assert request.user.is_authenticated
+
+    # Get the user id for the user that made the current request as a baseline default
+    user_id = request.user.id
+    if has_elevated_mode(request):
+        datastore = request.GET if request.GET else request.data
+        # If a userId override is not found, use the id for the user who made the request
+        try:
+            user_id = int(datastore.get("userId", user_id))
+        except ValueError:
+            raise ResourceDoesNotExist(detail="Invalid user ID")
+
+    return user_id
 
 
 @control_silo_endpoint
@@ -36,31 +63,12 @@ class ApiTokensEndpoint(Endpoint):
         "POST": ApiPublishStatus.PRIVATE,
     }
     authentication_classes = (SessionNoAuthTokenAuthentication,)
-    permission_classes = (IsAuthenticated,)
-
-    @classmethod
-    def _get_appropriate_user_id(cls, request: Request) -> str:
-        """
-        Gets the user id to use for the request, based on what the current state of the request is.
-        If the request is made by a superuser, then they are allowed to act on behalf of other user's data.
-        Therefore, when GET or DELETE endpoints are invoked by the superuser, we may utilize a provided user_id.
-
-        The user_id to use comes from the GET or BODY parameter based on the request type.
-        For GET endpoints, the GET dict is used.
-        For all others, the DATA dict is used.
-        """
-        # Get the user id for the user that made the current request as a baseline default
-        user_id = request.user.id
-        if has_elevated_mode(request):
-            datastore = request.GET if request.GET else request.data
-            # If a userId override is not found, use the id for the user who made the request
-            user_id = datastore.get("userId", user_id)
-
-        return user_id
+    permission_classes = (SentryIsAuthenticated,)
 
     @method_decorator(never_cache)
     def get(self, request: Request) -> Response:
-        user_id = self._get_appropriate_user_id(request=request)
+
+        user_id = get_appropriate_user_id(request=request)
 
         token_list = list(
             ApiToken.objects.filter(application__isnull=True, user_id=user_id).select_related(
@@ -100,7 +108,9 @@ class ApiTokensEndpoint(Endpoint):
 
     @method_decorator(never_cache)
     def delete(self, request: Request):
-        user_id = self._get_appropriate_user_id(request=request)
+
+        user_id = get_appropriate_user_id(request=request)
+
         token_id = request.data.get("tokenId", None)
         # Account for token_id being 0, which can be considered valid
         if token_id is None:

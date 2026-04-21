@@ -1,11 +1,11 @@
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
+import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
 import {Breadcrumbs} from 'sentry/components/breadcrumbs';
 
 describe('Breadcrumbs', () => {
-  const routerContext = RouterContextFixture();
+  const router = RouterFixture();
 
   afterEach(() => {
     jest.resetAllMocks();
@@ -29,12 +29,17 @@ describe('Breadcrumbs', () => {
           },
         ]}
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
   }
 
   it('returns null when 0 crumbs', () => {
-    const empty = render(<Breadcrumbs crumbs={[]} />);
+    const empty = render(<Breadcrumbs crumbs={[]} />, {
+      deprecatedRouterMocks: true,
+    });
 
     expect(empty.container).toBeEmptyDOMElement();
   });
@@ -46,15 +51,15 @@ describe('Breadcrumbs', () => {
   it('generates correct links', async () => {
     createWrapper();
     await userEvent.click(screen.getByText('Test 1'));
-    expect(routerContext.context.router.push).toHaveBeenCalledWith('/test1');
+    expect(router.push).toHaveBeenCalledWith('/test1');
     await userEvent.click(screen.getByText('Test 2'));
-    expect(routerContext.context.router.push).toHaveBeenCalledWith('/test2');
+    expect(router.push).toHaveBeenCalledWith('/test2');
   });
 
   it('does not make links where no `to` is provided', async () => {
     createWrapper();
     await userEvent.click(screen.getByText('Test 3'));
-    expect(routerContext.context.router.push).not.toHaveBeenCalled();
+    expect(router.push).not.toHaveBeenCalled();
   });
 
   it('renders a crumb dropdown', async () => {
@@ -81,7 +86,10 @@ describe('Breadcrumbs', () => {
           },
         ]}
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
     await userEvent.hover(screen.getByText('dropdown crumb'));
 

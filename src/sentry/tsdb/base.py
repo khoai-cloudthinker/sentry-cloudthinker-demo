@@ -1,7 +1,7 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeVar
 
 from django.conf import settings
 from django.utils import timezone
@@ -12,6 +12,10 @@ from sentry.utils.services import Service
 ONE_MINUTE = 60
 ONE_HOUR = ONE_MINUTE * 60
 ONE_DAY = ONE_HOUR * 24
+
+TSDBKey = TypeVar("TSDBKey", str, int)
+TSDBItem = TypeVar("TSDBItem", str, int)
+SnubaCondition = tuple[str, str, Any]
 
 
 class IncrMultiOptions(TypedDict):
@@ -112,13 +116,10 @@ class BaseTSDB(Service):
         [
             "get_range",
             "get_sums",
+            "get_timeseries_sums",
             "get_distinct_counts_series",
             "get_distinct_counts_totals",
-            "get_distinct_counts_union",
-            "get_most_frequent",
-            "get_most_frequent_series",
             "get_frequency_series",
-            "get_frequency_totals",
         ]
     )
 
@@ -207,7 +208,7 @@ class BaseTSDB(Service):
         epoch = int(timestamp.timestamp())
         return epoch - (epoch % seconds)
 
-    def normalize_ts_to_epoch(self, epoch: int, seconds: int) -> int:
+    def normalize_ts_to_epoch(self, epoch: float, seconds: int) -> float:
         """
         Given a ``epoch`` normalize to an epoch rollup.
         """
@@ -273,7 +274,7 @@ class BaseTSDB(Service):
             series.append(self.normalize_to_epoch(timestamp, rollup))
             timestamp = timestamp - timedelta(seconds=rollup)
 
-        return rollup, sorted(series)
+        return rollup, series[::-1]
 
     def get_active_series(
         self,
@@ -333,7 +334,7 @@ class BaseTSDB(Service):
     def incr(
         self,
         model: TSDBModel,
-        key: int,
+        key: TSDBKey,
         timestamp: datetime | None = None,
         count: int = 1,
         environment_id: int | None = None,
@@ -347,12 +348,11 @@ class BaseTSDB(Service):
 
     def incr_multi(
         self,
-        items: list[tuple[TSDBModel, int] | tuple[TSDBModel, int, IncrMultiOptions]],
+        items: Sequence[tuple[TSDBModel, TSDBKey] | tuple[TSDBModel, TSDBKey, IncrMultiOptions]],
         timestamp: datetime | None = None,
         count: int = 1,
         environment_id: int | None = None,
     ) -> None:
-
         """
         Increment project ID=1 and group ID=5:
 
@@ -413,16 +413,18 @@ class BaseTSDB(Service):
     def get_range(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[TSDBKey],
         start: datetime,
         end: datetime,
         rollup: int | None = None,
-        environment_ids: list[int] | None = None,
+        environment_ids: Sequence[int] | None = None,
+        conditions=None,
         use_cache: bool = False,
         jitter_value: int | None = None,
         tenant_ids: dict[str, str | int] | None = None,
         referrer_suffix: str | None = None,
-    ) -> dict[int, list[tuple[float, int]]]:
+        group_on_time: bool = True,
+    ) -> dict[TSDBKey, list[tuple[int, int]]]:
         """
         To get a range of data for group ID=[1, 2, 3]:
 
@@ -435,10 +437,10 @@ class BaseTSDB(Service):
         """
         raise NotImplementedError
 
-    def get_sums(
+    def get_timeseries_sums(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[TSDBKey],
         start: datetime,
         end: datetime,
         rollup: int | None = None,
@@ -447,7 +449,9 @@ class BaseTSDB(Service):
         jitter_value: int | None = None,
         tenant_ids: dict[str, str | int] | None = None,
         referrer_suffix: str | None = None,
-    ) -> dict[int, int]:
+        conditions: list[SnubaCondition] | None = None,
+        group_on_time: bool = True,
+    ) -> dict[TSDBKey, int]:
         range_set = self.get_range(
             model,
             keys,
@@ -459,9 +463,59 @@ class BaseTSDB(Service):
             jitter_value=jitter_value,
             tenant_ids=tenant_ids,
             referrer_suffix=referrer_suffix,
+            conditions=conditions,
         )
         sum_set = {key: sum(p for _, p in points) for (key, points) in range_set.items()}
         return sum_set
+
+    def get_sums_data(
+        self,
+        model: TSDBModel,
+        keys: Sequence[TSDBKey],
+        start: datetime,
+        end: datetime,
+        rollup: int | None = None,
+        environment_ids: Sequence[int] | None = None,
+        conditions=None,
+        use_cache: bool = False,
+        jitter_value: int | None = None,
+        tenant_ids: dict[str, str | int] | None = None,
+        referrer_suffix: str | None = None,
+        group_on_time: bool = True,
+    ) -> Mapping[TSDBKey, int]:
+
+        raise NotImplementedError
+
+    def get_sums(
+        self,
+        model: TSDBModel,
+        keys: Sequence[TSDBKey],
+        start: datetime,
+        end: datetime,
+        rollup: int | None = None,
+        environment_id: int | None = None,
+        use_cache: bool = False,
+        jitter_value: int | None = None,
+        tenant_ids: dict[str, str | int] | None = None,
+        referrer_suffix: str | None = None,
+        conditions: list[SnubaCondition] | None = None,
+        group_on_time: bool = False,
+    ) -> Mapping[TSDBKey, int]:
+        result: Mapping[TSDBKey, int] = self.get_sums_data(
+            model,
+            keys,
+            start,
+            end,
+            rollup,
+            [environment_id] if environment_id is not None else None,
+            group_on_time=group_on_time,
+            conditions=conditions,
+            use_cache=use_cache,
+            jitter_value=jitter_value,
+            tenant_ids=tenant_ids,
+            referrer_suffix=referrer_suffix,
+        )
+        return result
 
     def _add_jitter_to_series(
         self, series: list[int], start: datetime, rollup: int, jitter_value: int | None
@@ -474,19 +528,18 @@ class BaseTSDB(Service):
         return series
 
     def rollup(
-        self, values: dict[int, list[tuple[int, int]]], rollup: int
-    ) -> dict[int, list[list[float]]]:
+        self, values: Mapping[TSDBKey, Sequence[tuple[float, int]]], rollup: int
+    ) -> dict[TSDBKey, list[list[float]]]:
         """
         Given a set of values (as returned from ``get_range``), roll them up
         using the ``rollup`` time (in seconds).
         """
-        normalize_ts_to_epoch = self.normalize_ts_to_epoch
-        result: dict[int, list[list[float]]] = {}
+        result: dict[TSDBKey, list[list[float]]] = {}
         for key, points in values.items():
             result[key] = []
             last_new_ts = None
             for ts, count in points:
-                new_ts = normalize_ts_to_epoch(ts, rollup)
+                new_ts = self.normalize_ts_to_epoch(ts, rollup)
                 if new_ts == last_new_ts:
                     result[key][-1][1] += count
                 else:
@@ -522,7 +575,7 @@ class BaseTSDB(Service):
     def get_distinct_counts_series(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[int],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
@@ -537,7 +590,7 @@ class BaseTSDB(Service):
     def get_distinct_counts_totals(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[TSDBKey],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
@@ -546,25 +599,11 @@ class BaseTSDB(Service):
         jitter_value: int | None = None,
         tenant_ids: dict[str, int | str] | None = None,
         referrer_suffix: str | None = None,
-    ) -> dict[int, Any]:
+        conditions: list[SnubaCondition] | None = None,
+        group_on_time: bool = False,
+    ) -> Mapping[TSDBKey, int]:
         """
-        Count distinct items during a time range.
-        """
-        raise NotImplementedError
-
-    def get_distinct_counts_union(
-        self,
-        model: TSDBModel,
-        keys: list[int] | None,
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> int:
-        """
-        Count the total number of distinct items across multiple counters
-        during a time range.
+        Count distinct items during a time range with optional conditions
         """
         raise NotImplementedError
 
@@ -598,7 +637,7 @@ class BaseTSDB(Service):
 
     def record_frequency_multi(
         self,
-        requests: Iterable[tuple[TSDBModel, dict[str, dict[str, int | float]]]],
+        requests: Sequence[tuple[TSDBModel, Mapping[str, Mapping[str, int | float]]]],
         timestamp: datetime | None = None,
         environment_id: int | None = None,
     ) -> None:
@@ -610,62 +649,16 @@ class BaseTSDB(Service):
         """
         raise NotImplementedError
 
-    def get_most_frequent(
-        self,
-        model: TSDBModel,
-        keys: Iterable[str],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        limit: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, list[tuple[str, float]]]:
-        """
-        Retrieve the most frequently seen items in a frequency table.
-
-        Results are returned as a mapping, where the key is the key requested
-        and the value is a list of ``(member, score)`` tuples, ordered by the
-        highest (most frequent) to lowest (least frequent) score. The maximum
-        number of items returned is ``index capacity * rollup intervals`` if no
-        ``limit`` is provided.
-        """
-        raise NotImplementedError
-
-    def get_most_frequent_series(
-        self,
-        model: TSDBModel,
-        keys: Iterable[str],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        limit: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, Iterable[dict[str, float]]]:
-        """
-        Retrieve the most frequently seen items in a frequency table for each
-        interval in a series. (This is in contrast with ``get_most_frequent``,
-        which returns the most frequent items seen over the entire requested
-        range.)
-
-        Results are returned as a mapping, where the key is the key requested
-        and the value is a list of ``(timestamp, {item: score, ...})`` pairs
-        over the series. The maximum number of items returned for each interval
-        is the index capacity if no ``limit`` is provided.
-        """
-        raise NotImplementedError
-
     def get_frequency_series(
         self,
         model: TSDBModel,
-        items: dict[str, Iterable[str]],
+        items: Mapping[TSDBKey, Sequence[TSDBItem]],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
         environment_id: int | None = None,
         tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, list[tuple[float, dict[str, float]]]]:
+    ) -> dict[TSDBKey, list[tuple[float, dict[TSDBItem, float]]]]:
         """
         Retrieve the frequency of known items in a table over time.
 
@@ -679,37 +672,14 @@ class BaseTSDB(Service):
         """
         raise NotImplementedError
 
-    def get_frequency_totals(
-        self,
-        model: TSDBModel,
-        items: dict[str, Iterable[str]],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, dict[str, float]]:
-        """
-        Retrieve the total frequency of known items in a table over time.
-
-        The items requested should be passed as a mapping, where the key is the
-        metric key, and the value is a sequence of members to retrieve scores
-        for.
-
-        Results are returned as a mapping, where the key is the key requested
-        and the value is a mapping of ``{item: score, ...}`` containing the
-        total score of items over the interval.
-        """
-        raise NotImplementedError
-
     def merge_frequencies(
         self,
         model: TSDBModel,
         destination: str,
-        sources: list[str],
+        sources: Sequence[TSDBKey],
         timestamp: datetime | None = None,
         environment_ids: Iterable[int] | None = None,
-    ):
+    ) -> None:
         """
         Transfer all frequency tables from the source keys to the destination
         key.

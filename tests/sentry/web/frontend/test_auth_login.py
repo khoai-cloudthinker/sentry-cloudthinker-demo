@@ -16,14 +16,16 @@ from sentry.auth.authenticators.totp import TotpInterface
 from sentry.models.authprovider import AuthProvider
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
-from sentry.models.user import User
+from sentry.newsletter.dummy import DummyNewsletter
 from sentry.receivers import create_default_projects
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
+from sentry.testutils.helpers import override_options
 from sentry.testutils.helpers.datetime import freeze_time
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.hybrid_cloud import HybridCloudTestMixin
 from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
+from sentry.users.models.user import User
 from sentry.utils import json
 
 
@@ -158,7 +160,7 @@ class AuthLoginTest(TestCase, HybridCloudTestMixin):
                 ("/organizations/baz/issues/", 302),
             ]
 
-    @with_feature("organizations:customer-domains")
+    @with_feature("system:multi-region")
     def test_login_valid_credentials_with_org_and_customer_domains(self):
         org = self.create_organization(owner=self.user)
         # load it once for test cookie
@@ -174,6 +176,25 @@ class AuthLoginTest(TestCase, HybridCloudTestMixin):
             (f"http://{org.slug}.testserver/auth/login/", 302),
             (f"http://{org.slug}.testserver/issues/", 302),
         ]
+
+    @with_feature("system:multi-region")
+    def test_redirect_to_login_with_org_and_customer_domains(self):
+        org = self.create_organization(owner=self.user)
+        self.create_project(organization=org, name="project")
+        # load it once for test cookie
+        self.client.get(self.path)
+
+        project_path = reverse("project-details", kwargs={"project_slug": "project"})
+        resp = self.client.get(project_path, HTTP_HOST=f"{org.slug}.testserver")
+
+        assert resp.status_code == 302
+        # redirect to auth org login page by parsing customer domain
+        redirect_url = getattr(resp, "url", None)
+        assert redirect_url == reverse("sentry-auth-organization", args=[org.slug])
+
+        # get redirect
+        resp = self.client.get(redirect_url, HTTP_HOST=f"{org.slug}.testserver")
+        assert resp.status_code == 200
 
     def test_registration_disabled(self):
         with self.feature({"auth:register": False}), self.allow_registration():
@@ -429,6 +450,101 @@ class AuthLoginTest(TestCase, HybridCloudTestMixin):
         assert resp.status_code == 200
         assert b"The password is too similar to the username." in resp.content
 
+    @override_options({"demo-mode.enabled": True, "demo-mode.users": [1]})
+    def test_login_demo_mode(self):
+        demo_user = self.create_user(
+            is_staff=False,
+            email="readonly@example.com",
+            password="foo",
+            id=1,
+        )
+        self.client.get(self.path)
+
+        resp = self.client.post(
+            self.path,
+            # login with any password
+            {"username": demo_user.username, "password": "bar", "op": "login"},
+            follow=True,
+        )
+
+        assert resp.status_code == 200
+        # successful login redirects to organizations/new
+        assert resp.redirect_chain == [(reverse("sentry-login"), 302), ("/organizations/new/", 302)]
+
+    @override_options({"demo-mode.enabled": False, "demo-mode.users": [1]})
+    def test_login_demo_mode_disabled(self):
+        demo_user = self.create_user(
+            is_staff=False,
+            id=1,
+            email="readonly@example.com",
+            password="foo",
+        )
+        self.client.get(self.path)
+
+        resp = self.client.post(
+            self.path,
+            # login with any password
+            {"username": demo_user.username, "password": "bar", "op": "login"},
+            follow=True,
+        )
+
+        assert resp.status_code == 200
+        assert resp.redirect_chain == []
+        assert "Please enter a correct username and password" in resp.content.decode()
+
+    @override_options({"demo-mode.enabled": True, "demo-mode.users": []})
+    def test_login_demo_mode_not_demo_user(self):
+        demo_user = self.create_user(
+            is_staff=False,
+            id=1,
+            email="readonly@example.com",
+            password="foo",
+        )
+        self.client.get(self.path)
+
+        resp = self.client.post(
+            self.path,
+            # login with any password
+            {"username": demo_user.username, "password": "bar", "op": "login"},
+            follow=True,
+        )
+
+        assert resp.status_code == 200
+        assert resp.redirect_chain == []
+        assert "Please enter a correct username and password" in resp.content.decode()
+
+    @override_options(
+        {
+            "demo-mode.enabled": True,
+            "demo-mode.users": [1],
+            "demo-mode.orgs": [1],
+        }
+    )
+    def test_login_demo_mode_with_org(self):
+        demo_user = self.create_user(
+            is_staff=False,
+            id=1,
+            email="readonly@example.com",
+            password="foo",
+        )
+        demo_org = self.create_organization(owner=demo_user, id=1)
+
+        self.client.get(self.path)
+
+        resp = self.client.post(
+            self.path,
+            # login with any password
+            {"username": demo_user.username, "password": "bar", "op": "login"},
+            follow=True,
+        )
+
+        assert resp.status_code == 200
+        # successful login redirects to demo orgs issue stream
+        assert resp.redirect_chain == [
+            (reverse("sentry-login"), 302),
+            (f"/organizations/{demo_org.slug}/issues/", 302),
+        ]
+
 
 @pytest.mark.skipif(
     settings.SENTRY_NEWSLETTER != "sentry.newsletter.dummy.DummyNewsletter",
@@ -440,14 +556,10 @@ class AuthLoginNewsletterTest(TestCase):
     def path(self):
         return reverse("sentry-login")
 
-    def setUp(self):
-        super().setUp()
-
-        def disable_newsletter():
-            newsletter.backend.disable()
-
-        self.addCleanup(disable_newsletter)
-        newsletter.backend.enable()
+    @pytest.fixture(autouse=True)
+    def enable_newsletter(self):
+        with newsletter.backend.test_only__downcast_to(DummyNewsletter).enable():
+            yield
 
     def test_registration_requires_subscribe_choice_with_newsletter(self):
         with self.feature("auth:register"), self.options({"auth.allow-registration": True}):
@@ -511,9 +623,6 @@ class AuthLoginNewsletterTest(TestCase):
 
 
 @control_silo_test
-@override_settings(
-    SENTRY_USE_CUSTOMER_DOMAINS=True,
-)
 class AuthLoginCustomerDomainTest(TestCase):
     @cached_property
     def path(self):
@@ -567,7 +676,7 @@ class AuthLoginCustomerDomainTest(TestCase):
             resp = self.client.post(
                 self.path,
                 {"username": self.user.username, "password": "admin", "op": "login"},
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
 
@@ -597,7 +706,7 @@ class AuthLoginCustomerDomainTest(TestCase):
             ]
 
     def test_login_valid_credentials_invalid_customer_domain(self):
-        with self.disable_registration():
+        with self.feature("system:multi-region"), self.disable_registration():
             self.create_organization(name="albertos-apples", owner=self.user)
 
             # load it once for test cookie
@@ -605,15 +714,12 @@ class AuthLoginCustomerDomainTest(TestCase):
             resp = self.client.post(
                 self.path,
                 {"username": self.user.username, "password": "admin", "op": "login"},
-                # This should preferably be HTTP_HOST.
-                # Using SERVER_NAME until https://code.djangoproject.com/ticket/32106 is fixed.
-                SERVER_NAME="invalid.testserver",
+                HTTP_POST="invalid.testserver",
                 follow=True,
             )
 
             assert resp.status_code == 200
             assert resp.redirect_chain == [
-                ("http://invalid.testserver/auth/login/", 302),
                 ("http://albertos-apples.testserver/auth/login/", 302),
                 ("http://albertos-apples.testserver/issues/", 302),
             ]
@@ -630,9 +736,7 @@ class AuthLoginCustomerDomainTest(TestCase):
             resp = self.client.post(
                 self.path,
                 {"username": non_staff_user.username, "password": "admin", "op": "login"},
-                # This should preferably be HTTP_HOST.
-                # Using SERVER_NAME until https://code.djangoproject.com/ticket/32106 is fixed.
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
             assert resp.status_code == 200
@@ -675,7 +779,7 @@ class AuthLoginCustomerDomainTest(TestCase):
             resp = self.client.post(
                 self.path,
                 {"username": user.username, "password": "admin", "op": "login"},
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
 
@@ -694,7 +798,7 @@ class AuthLoginCustomerDomainTest(TestCase):
             resp = self.client.post(
                 self.path,
                 {"username": user.username, "password": "admin", "op": "login"},
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
 
@@ -719,7 +823,7 @@ class AuthLoginCustomerDomainTest(TestCase):
                     "op": "sso",
                     "organization": "foobar",
                 },
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
             assert resp.status_code == 200
@@ -741,7 +845,7 @@ class AuthLoginCustomerDomainTest(TestCase):
                     "op": "sso",
                     "organization": "albertos-apples",
                 },
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
             assert resp.status_code == 200
@@ -766,7 +870,7 @@ class AuthLoginCustomerDomainTest(TestCase):
                     "op": "sso",
                     "organization": "albertos-apples",
                 },
-                SERVER_NAME="albertos-apples.testserver",
+                HTTP_HOST="albertos-apples.testserver",
                 follow=True,
             )
             assert resp.status_code == 200

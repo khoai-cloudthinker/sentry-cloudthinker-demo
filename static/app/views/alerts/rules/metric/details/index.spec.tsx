@@ -43,13 +43,20 @@ describe('MetricAlertDetails', () => {
   });
 
   it('renders', async () => {
-    const {routerContext, organization, routerProps} = initializeOrg();
+    const {organization, routerProps} = initializeOrg();
     const incident = IncidentFixture();
     const rule = MetricRuleFixture({
       projects: [project.slug],
       latestIncident: incident,
     });
-
+    const promptResponse = {
+      dismissed_ts: undefined,
+      snoozed_ts: undefined,
+    };
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/prompts-activity/`,
+      body: promptResponse,
+    });
     MockApiClient.addMockResponse({
       url: `/organizations/org-slug/alert-rules/${rule.id}/`,
       body: rule,
@@ -65,10 +72,12 @@ describe('MetricAlertDetails', () => {
         {...routerProps}
         params={{ruleId: rule.id}}
       />,
-      {context: routerContext, organization}
+      {
+        organization,
+      }
     );
 
-    expect(await screen.findAllByText(rule.name)).toHaveLength(2);
+    expect(await screen.findByText(rule.name)).toBeInTheDocument();
     expect(screen.getByText('Change alert status to Resolved')).toBeInTheDocument();
     expect(screen.getByText(`#${incident.identifier}`)).toBeInTheDocument();
     // Related issues
@@ -84,10 +93,17 @@ describe('MetricAlertDetails', () => {
   });
 
   it('renders selected incident', async () => {
-    const {routerContext, organization, router, routerProps} = initializeOrg();
+    const {organization, router, routerProps} = initializeOrg();
     const rule = MetricRuleFixture({projects: [project.slug]});
     const incident = IncidentFixture();
-
+    const promptResponse = {
+      dismissed_ts: undefined,
+      snoozed_ts: undefined,
+    };
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/prompts-activity/`,
+      body: promptResponse,
+    });
     MockApiClient.addMockResponse({
       url: `/organizations/org-slug/alert-rules/${rule.id}/`,
       body: rule,
@@ -113,10 +129,12 @@ describe('MetricAlertDetails', () => {
         location={{...router.location, query: {alert: incident.id}}}
         params={{ruleId: rule.id}}
       />,
-      {context: routerContext, organization}
+      {
+        organization,
+      }
     );
 
-    expect(await screen.findAllByText(rule.name)).toHaveLength(2);
+    expect(await screen.findByText(rule.name)).toBeInTheDocument();
     // Related issues
     expect(screen.getByTestId('group')).toBeInTheDocument();
     expect(trackAnalytics).toHaveBeenCalledWith(
@@ -131,13 +149,12 @@ describe('MetricAlertDetails', () => {
   });
 
   it('renders mute button for metric alert', async () => {
-    const {routerContext, organization, routerProps} = initializeOrg();
+    const {organization, routerProps} = initializeOrg();
     const incident = IncidentFixture();
     const rule = MetricRuleFixture({
       projects: [project.slug],
       latestIncident: incident,
     });
-
     MockApiClient.addMockResponse({
       url: `/organizations/org-slug/alert-rules/${rule.id}/`,
       body: rule,
@@ -146,7 +163,14 @@ describe('MetricAlertDetails', () => {
       url: `/organizations/org-slug/incidents/`,
       body: [incident],
     });
-
+    const promptResponse = {
+      dismissed_ts: undefined,
+      snoozed_ts: undefined,
+    };
+    MockApiClient.addMockResponse({
+      url: `/organizations/${organization.slug}/prompts-activity/`,
+      body: promptResponse,
+    });
     const postRequest = MockApiClient.addMockResponse({
       url: `/projects/${organization.slug}/${project.slug}/alert-rules/${rule.id}/snooze/`,
       method: 'POST',
@@ -162,7 +186,9 @@ describe('MetricAlertDetails', () => {
         organization={organization}
         params={{ruleId: rule.id}}
       />,
-      {context: routerContext, organization}
+      {
+        organization,
+      }
     );
 
     expect(await screen.findByText('Mute for me')).toBeInTheDocument();
@@ -177,8 +203,8 @@ describe('MetricAlertDetails', () => {
   });
 
   it('renders open in discover button with dataset=errors for is:unresolved query', async () => {
-    const {routerContext, organization, routerProps} = initializeOrg({
-      organization: {features: ['discover-basic', 'metric-alert-ignore-archived']},
+    const {organization, routerProps} = initializeOrg({
+      organization: {features: ['discover-basic']},
     });
     const rule = MetricRuleFixture({
       projects: [project.slug],
@@ -205,13 +231,16 @@ describe('MetricAlertDetails', () => {
         {...routerProps}
         params={{ruleId: rule.id}}
       />,
-      {context: routerContext, organization}
+      {
+        organization,
+      }
     );
 
-    expect(await screen.findAllByText(rule.name)).toHaveLength(2);
-    expect(screen.getByRole('button', {name: 'Open in Discover'})).toHaveAttribute(
-      'href',
-      expect.stringContaining('dataset=errors')
-    );
+    expect(await screen.findByText(rule.name)).toBeInTheDocument();
+
+    const button = screen.getByRole('button', {name: 'Open in Discover'});
+    expect(button).toBeInTheDocument();
+    expect(button).toBeEnabled();
+    expect(button).toHaveAttribute('href', expect.stringContaining('dataset=errors'));
   });
 });

@@ -60,8 +60,7 @@ class LogStateCallable(Protocol):
 
     """
 
-    def __call__(self, state: DynamicSamplingLogState, *args, **kwargs) -> Any:
-        ...
+    def __call__(self, state: DynamicSamplingLogState, *args, **kwargs) -> Any: ...
 
     __name__: str
 
@@ -95,11 +94,9 @@ class ContextIterator(Protocol):
     An iterator that also can return its current state ( used for logging)
     """
 
-    def __iter__(self):
-        ...
+    def __iter__(self): ...
 
-    def __next__(self):
-        ...
+    def __next__(self): ...
 
     def get_current_state(self) -> DynamicSamplingLogState:
         """
@@ -666,7 +663,7 @@ def compute_sliding_window_sample_rate(
         state.num_iterations += 1
         context.set_function_state(func_name, state)
     if extrapolated_volume is None:
-        with sentry_sdk.push_scope() as scope:
+        with sentry_sdk.isolation_scope() as scope:
             scope.set_extra("org_id", org_id)
             scope.set_extra("window_size", window_size)
             sentry_sdk.capture_message("The volume of the current month can't be extrapolated.")

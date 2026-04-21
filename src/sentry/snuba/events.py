@@ -601,20 +601,20 @@ class Columns(Enum):
         alias="app.in_foreground",
     )
     OS_DISTRIBUTION_NAME = Column(
-        group_name="events.contexts[os.distribution.name]",
-        event_name="contexts[os.distribution.name]",
-        transaction_name="contexts[os.distribution.name]",
-        discover_name="contexts[os.distribution.name]",
-        issue_platform_name="contexts[os.distribution.name]",
-        alias="os.distribution.name",
+        group_name="events.contexts[os.distribution_name]",
+        event_name="contexts[os.distribution_name]",
+        transaction_name="contexts[os.distribution_name]",
+        discover_name="contexts[os.distribution_name]",
+        issue_platform_name="contexts[os.distribution_name]",
+        alias="os.distribution_name",
     )
     OS_DISTRIBUTION_VERSION = Column(
-        group_name="events.contexts[os.distribution.version]",
-        event_name="contexts[os.distribution.version]",
-        transaction_name="contexts[os.distribution.version]",
-        discover_name="contexts[os.distribution.version]",
-        issue_platform_name="contexts[os.distribution.version]",
-        alias="os.distribution.version",
+        group_name="events.contexts[os.distribution_version]",
+        event_name="contexts[os.distribution_version]",
+        transaction_name="contexts[os.distribution_version]",
+        discover_name="contexts[os.distribution_version]",
+        issue_platform_name="contexts[os.distribution_version]",
+        alias="os.distribution_version",
     )
     # Transactions specific columns
     TRANSACTION_OP = Column(
@@ -631,6 +631,14 @@ class Columns(Enum):
         discover_name="duration",
         issue_platform_name="transaction_duration",
         alias="transaction.duration",
+    )
+    # span.duration is here to help migrate the frontend to EAP
+    SPAN_DURATION = Column(
+        group_name=None,
+        event_name=None,
+        transaction_name="duration",
+        discover_name="duration",
+        alias="span.duration",
     )
     TRANSACTION_STATUS = Column(
         group_name=None,
@@ -720,6 +728,14 @@ class Columns(Enum):
         discover_name="contexts[trace.parent_span_id]",
         alias="trace.parent_span",
     )
+    TRACE_CLIENT_SAMPLE_RATE = Column(
+        group_name="events.contexts[trace.client_sample_rate]",
+        event_name="contexts[trace.client_sample_rate]",
+        transaction_name="contexts[trace.client_sample_rate]",
+        discover_name="contexts[trace.client_sample_rate]",
+        issue_platform_name="contexts[trace.client_sample_rate]",
+        alias="trace.client_sample_rate",
+    )
 
     # Reprocessing context
     REPROCESSING_ORIGINAL_GROUP_ID = Column(
@@ -728,14 +744,6 @@ class Columns(Enum):
         transaction_name="contexts[reprocessing.original_issue_id]",
         discover_name="contexts[reprocessing.original_issue_id]",
         alias="reprocessing.original_issue_id",
-    )
-    TRACE_SAMPLE_RATE = Column(
-        group_name="events.contexts[trace.client_sample_rate]",
-        event_name="contexts[trace.client_sample_rate]",
-        transaction_name="contexts[trace.client_sample_rate]",
-        discover_name="contexts[trace.client_sample_rate]",
-        issue_platform_name="contexts[trace.client_sample_rate]",
-        alias="trace.client_sample_rate",
     )
 
     APP_START_TYPE = Column(
@@ -746,6 +754,7 @@ class Columns(Enum):
         alias="app_start_type",
     )
 
+    # For transaction profiles
     PROFILE_ID = Column(
         group_name=None,
         event_name=None,
@@ -753,6 +762,24 @@ class Columns(Enum):
         discover_name="profile_id",
         issue_platform_name="profile_id",
         alias="profile.id",
+    )
+
+    # For continuous profiles
+    PROFILER_ID = Column(
+        group_name=None,
+        event_name=None,
+        transaction_name="profiler_id",
+        discover_name="profiler_id",
+        issue_platform_name=None,  # TODO: This doesn't exist yet
+        alias="profiler.id",
+    )
+    THREAD_ID = Column(
+        group_name=None,
+        event_name=None,
+        transaction_name="contexts[trace.thread_id]",
+        discover_name="contexts[trace.thread_id]",
+        issue_platform_name=None,
+        alias="thread.id",
     )
 
     REPLAY_ID = Column(
@@ -792,4 +819,47 @@ class Columns(Enum):
         discover_name=None,
         issue_platform_name=None,
         alias="num_processing_errors",
+    )
+
+    SYMBOLICATED_IN_APP = Column(
+        group_name="events.symbolicated_in_app",
+        event_name="symbolicated_in_app",
+        transaction_name=None,
+        discover_name="symbolicated_in_app",
+        issue_platform_name=None,
+        alias="symbolicated_in_app",
+    )
+
+    OTA_UPDATES_CHANNEL = Column(
+        group_name="events.contexts[ota_updates.channel]",
+        event_name="contexts[ota_updates.channel]",
+        transaction_name="contexts[ota_updates.channel]",
+        discover_name="contexts[ota_updates.channel]",
+        issue_platform_name="contexts[ota_updates.channel]",
+        alias="ota_updates.channel",
+    )
+
+    OTA_UPDATES_RUNTIME_VERSION = Column(
+        group_name="events.contexts[ota_updates.runtime_version]",
+        event_name="contexts[ota_updates.runtime_version]",
+        transaction_name="contexts[ota_updates.runtime_version]",
+        discover_name="contexts[ota_updates.runtime_version]",
+        alias="ota_updates.runtime_version",
+    )
+
+    OTA_UPDATES_UPDATE_ID = Column(
+        group_name="events.contexts[ota_updates.update_id]",
+        event_name="contexts[ota_updates.update_id]",
+        transaction_name="contexts[ota_updates.update_id]",
+        discover_name="contexts[ota_updates.update_id]",
+        alias="ota_updates.update_id",
+    )
+
+    TIMESTAMP_MS = Column(
+        group_name="events.timestamp_ms",
+        event_name="timestamp_ms",
+        transaction_name=None,
+        discover_name="timestamp_ms",
+        issue_platform_name=None,
+        alias="timestamp_ms",
     )

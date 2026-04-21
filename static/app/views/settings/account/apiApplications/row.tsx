@@ -6,13 +6,14 @@ import {
   addLoadingMessage,
   clearIndicators,
 } from 'sentry/actionCreators/indicator';
-import {Button} from 'sentry/components/button';
+import ConfirmDelete from 'sentry/components/confirmDelete';
+import {Button} from 'sentry/components/core/button';
 import Link from 'sentry/components/links/link';
 import PanelItem from 'sentry/components/panels/panelItem';
 import {IconDelete} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {ApiApplication} from 'sentry/types';
+import type {ApiApplication} from 'sentry/types/user';
 import getDynamicText from 'sentry/utils/getDynamicText';
 import useApi from 'sentry/utils/useApi';
 
@@ -58,13 +59,17 @@ function Row({app, onRemove}: Props) {
         </ClientId>
       </ApplicationNameWrapper>
 
-      <Button
-        aria-label={t('Remove')}
-        onClick={handleRemove}
-        disabled={isLoading}
-        size="sm"
-        icon={<IconDelete size="sm" />}
-      />
+      <ConfirmDelete
+        message={t(
+          'Removing this API Application will break existing usages of the application!'
+        )}
+        confirmInput={app.name}
+        onConfirm={handleRemove}
+      >
+        <Button disabled={isLoading} size="sm" icon={<IconDelete />}>
+          {t('Remove')}
+        </Button>
+      </ConfirmDelete>
     </StyledPanelItem>
   );
 }

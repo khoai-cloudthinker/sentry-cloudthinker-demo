@@ -1,21 +1,18 @@
 import type {Theme} from '@emotion/react';
-import {type eventWithTime, Replayer} from '@sentry-internal/rrweb';
+import {Replayer} from '@sentry-internal/rrweb';
 
-import {
-  VideoReplayer,
-  type VideoReplayerConfig,
-} from 'sentry/components/replays/videoReplayer';
-import type {ClipWindow, VideoEvent} from 'sentry/utils/replays/types';
-
-type RootElem = HTMLDivElement | null;
+import type {VideoReplayerConfig} from 'sentry/components/replays/videoReplayer';
+import {VideoReplayer} from 'sentry/components/replays/videoReplayer';
+import type {ClipWindow, RecordingFrame, VideoEvent} from 'sentry/utils/replays/types';
 
 interface VideoReplayerWithInteractionsOptions {
   durationMs: number;
-  events: eventWithTime[];
+  eventsWithSnapshots: RecordingFrame[];
   onBuffer: (isBuffering: boolean) => void;
   onFinished: () => void;
   onLoaded: (event: any) => void;
-  root: RootElem;
+  root: HTMLDivElement;
+  speed: number;
   start: number;
   theme: Theme;
   videoApiPrefix: string;
@@ -28,16 +25,13 @@ interface VideoReplayerWithInteractionsOptions {
  * We need both instances in order to render the video playback alongside gestures.
  */
 export class VideoReplayerWithInteractions {
-  public config: VideoReplayerConfig = {
-    skipInactive: false,
-    speed: 1.0,
-  };
+  public config: VideoReplayerConfig;
   private videoReplayer: VideoReplayer;
   private replayer: Replayer;
 
   constructor({
     videoEvents,
-    events,
+    eventsWithSnapshots,
     root,
     start,
     videoApiPrefix,
@@ -47,7 +41,13 @@ export class VideoReplayerWithInteractions {
     clipWindow,
     durationMs,
     theme,
+    speed,
   }: VideoReplayerWithInteractionsOptions) {
+    this.config = {
+      skipInactive: false,
+      speed,
+    };
+
     this.videoReplayer = new VideoReplayer(videoEvents, {
       videoApiPrefix,
       root,
@@ -57,52 +57,11 @@ export class VideoReplayerWithInteractions {
       onBuffer,
       clipWindow,
       durationMs,
+      config: this.config,
     });
-
-    root?.classList.add('video-replayer');
-
-    const eventsWithSnapshots: eventWithTime[] = [];
-    events.forEach(e => {
-      eventsWithSnapshots.push(e);
-      if (e.type === 4) {
-        // Create a mock full snapshot event, in order to render rrweb gestures properly
-        // Need to add one for every meta event we see
-        // The hardcoded data.node.id here should match the ID of the data being sent
-        // in the `positions` arrays
-        const fullSnapshotEvent = {
-          type: 2,
-          data: {
-            node: {
-              type: 0,
-              childNodes: [
-                {
-                  type: 1,
-                  name: 'html',
-                  publicId: '',
-                  systemId: '',
-                },
-                {
-                  type: 2,
-                  tagName: 'html',
-                  attributes: {
-                    lang: 'en',
-                  },
-                  childNodes: [],
-                },
-              ],
-              id: 0,
-            },
-          },
-          timestamp: e.timestamp,
-        };
-        eventsWithSnapshots.push(fullSnapshotEvent);
-      }
-    });
-
-    const hasGestures = events?.some(e => e.type === 3);
 
     this.replayer = new Replayer(eventsWithSnapshots, {
-      root: root as Element,
+      root,
       blockClass: 'sentry-block',
       mouseTail: {
         duration: 0.75 * 1000,
@@ -115,11 +74,10 @@ export class VideoReplayerWithInteractions {
       speed: this.config.speed,
     });
 
-    if (!hasGestures) {
-      // If the replay has no gestures, we should hide the mouse
-      // @ts-expect-error private
-      this.replayer.mouse.classList.remove('replayer-mouse');
-    }
+    this.setConfig({
+      skipInactive: false,
+      speed,
+    });
   }
 
   public destroy() {

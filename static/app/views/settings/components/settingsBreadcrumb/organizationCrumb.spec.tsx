@@ -3,18 +3,18 @@ import {OrganizationFixture} from 'sentry-fixture/organization';
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
+import ConfigStore from 'sentry/stores/configStore';
 import OrganizationsStore from 'sentry/stores/organizationsStore';
 import type {Config} from 'sentry/types/system';
-import {browserHistory} from 'sentry/utils/browserHistory';
 
 import {OrganizationCrumb} from './organizationCrumb';
-import type {RouteWithName} from './types';
+import type {RouteWithName, SettingsBreadcrumbProps} from './types';
 
 jest.unmock('sentry/utils/recreateRoute');
 
 describe('OrganizationCrumb', function () {
   let initialData: Config;
-  const {organization, project, routerContext, routerProps} = initializeOrg();
+  const {organization, project, routerProps} = initializeOrg();
   const organizations = [
     organization,
     OrganizationFixture({
@@ -27,31 +27,25 @@ describe('OrganizationCrumb', function () {
     OrganizationsStore.init();
     OrganizationsStore.load(organizations);
 
-    initialData = window.__initialData;
-    jest.mocked(browserHistory.push).mockReset();
-    jest.mocked(window.location.assign).mockReset();
+    initialData = ConfigStore.getState();
   });
 
   const switchOrganization = async () => {
     await userEvent.hover(screen.getByRole('link'));
-    await userEvent.click(screen.getAllByRole('option')[1]);
+    await userEvent.click(screen.getAllByRole('option')[1]!);
   };
 
-  const renderComponent = (
-    props: Partial<
-      Pick<React.ComponentProps<typeof OrganizationCrumb>, 'route' | 'routes' | 'params'>
-    >
-  ) =>
-    render(<OrganizationCrumb {...routerProps} params={{}} {...props} />, {
-      context: routerContext,
+  const renderComponent = (props: Omit<SettingsBreadcrumbProps, 'isLast'>) =>
+    render(<OrganizationCrumb {...routerProps} {...props} isLast={false} />, {
       organization,
     });
 
   afterEach(function () {
-    window.__initialData = initialData;
+    ConfigStore.loadInitialData(initialData);
   });
 
   it('switches organizations on settings index', async function () {
+    const route = {name: 'Organizations', path: ':orgId/'};
     const routes: RouteWithName[] = [
       {path: '/'},
       {},
@@ -59,17 +53,19 @@ describe('OrganizationCrumb', function () {
       {},
       {path: ':bar'},
       {path: '/settings/', name: 'Settings'},
-      {name: 'Organizations', path: ':orgId/'},
+      route,
     ];
-    const route = routes[6];
 
-    renderComponent({routes, route});
+    const result = renderComponent({routes, route});
     await switchOrganization();
 
-    expect(browserHistory.push).toHaveBeenCalledWith('/settings/org-slug2/');
+    expect(result.router.location).toMatchObject({
+      pathname: '/settings/org-slug2/',
+    });
   });
 
   it('switches organizations while on API Keys Details route', async function () {
+    const route = {name: 'Organizations', path: ':orgId/'};
     const routes: RouteWithName[] = [
       {path: '/'},
       {},
@@ -77,20 +73,23 @@ describe('OrganizationCrumb', function () {
       {},
       {path: ':bar'},
       {path: '/settings/', name: 'Settings'},
-      {name: 'Organizations', path: ':orgId/'},
+      route,
       {},
       {path: 'api-keys/', name: 'API Key'},
       {path: ':apiKey/', name: 'API Key Details'},
     ];
-    const route = routes[6];
 
-    renderComponent({routes, route});
+    const result = renderComponent({routes, route});
+
     await switchOrganization();
 
-    expect(browserHistory.push).toHaveBeenCalledWith('/settings/org-slug2/api-keys/');
+    expect(result.router.location).toMatchObject({
+      pathname: '/settings/org-slug2/api-keys/',
+    });
   });
 
   it('switches organizations while on API Keys List route', async function () {
+    const route = {name: 'Organizations', path: ':orgId/'};
     const routes: RouteWithName[] = [
       {path: '/'},
       {},
@@ -98,49 +97,57 @@ describe('OrganizationCrumb', function () {
       {},
       {path: ':bar'},
       {path: '/settings/', name: 'Settings'},
-      {name: 'Organizations', path: ':orgId/'},
+      route,
       {},
       {path: 'api-keys/', name: 'API Key'},
     ];
-    const route = routes[6];
 
-    renderComponent({routes, route});
+    const result = renderComponent({routes, route});
     await switchOrganization();
 
-    expect(browserHistory.push).toHaveBeenCalledWith('/settings/org-slug2/api-keys/');
+    expect(result.router.location).toMatchObject({
+      pathname: '/settings/org-slug2/api-keys/',
+    });
   });
 
   it('switches organizations while in Project Client Keys Details route', async function () {
+    const route = {name: 'Organization', path: ':orgId/'};
     const routes: RouteWithName[] = [
       {path: '/'},
       {path: '/settings/', name: 'Settings'},
-      {name: 'Organization', path: ':orgId/'},
+      route,
       {name: 'Project', path: 'projects/:projectId/'},
       {path: 'keys/', name: 'Client Keys'},
       {path: ':keyId/', name: 'Details'},
     ];
 
-    const route = routes[2];
+    const result = render(
+      <OrganizationCrumb {...routerProps} route={route} routes={routes} isLast={false} />,
+      {
+        organization,
 
-    renderComponent({
-      params: {projectId: project.slug},
-      routes,
-      route,
-    });
+        initialRouterConfig: {
+          location: {pathname: `/projects/${project.slug}/`},
+          route: '/projects/:projectId/',
+        },
+      }
+    );
     await switchOrganization();
 
-    expect(browserHistory.push).toHaveBeenCalledWith('/settings/org-slug2/');
+    expect(result.router.location).toMatchObject({
+      pathname: '/settings/org-slug2/',
+    });
   });
 
   it('switches organizations for child route with customer domains', async function () {
-    window.__initialData = {
-      customerDomain: {
-        subdomain: 'albertos-apples',
-        organizationUrl: 'https://albertos-apples.sentry.io',
-        sentryUrl: 'https://sentry.io',
-      },
-    } as Config;
+    ConfigStore.set('customerDomain', {
+      subdomain: 'albertos-apples',
+      organizationUrl: 'https://albertos-apples.sentry.io',
+      sentryUrl: 'https://sentry.io',
+    });
+    ConfigStore.set('features', new Set(['system:multi-region']));
 
+    const route = {name: 'Organizations', path: ':orgId/'};
     const routes: RouteWithName[] = [
       {path: '/'},
       {},
@@ -148,17 +155,15 @@ describe('OrganizationCrumb', function () {
       {},
       {path: ':bar'},
       {path: '/settings/', name: 'Settings'},
-      {name: 'Organizations', path: ':orgId/'},
+      route,
       {},
       {path: 'api-keys/', name: 'API Key'},
     ];
-    const route = routes[6];
     const orgs = [
       organization,
       OrganizationFixture({
         id: '234',
         slug: 'acme',
-        features: ['customer-domains'],
         links: {
           organizationUrl: 'https://acme.sentry.io',
           regionUrl: 'https://us.sentry.io',

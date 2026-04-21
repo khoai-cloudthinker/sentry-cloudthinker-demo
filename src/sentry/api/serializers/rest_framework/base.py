@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import TypeVar
 
+from django.db.models import Model
 from django.utils.text import re_camel_case
+from rest_framework.exceptions import ValidationError
 from rest_framework.fields import empty
 from rest_framework.serializers import ModelSerializer, Serializer
 
@@ -38,6 +40,10 @@ def convert_dict_key_case(obj, converter):
     obj = obj.copy()
     for key in list(obj.keys()):
         converted_key = converter(key)
+        if converted_key != key and converted_key in obj:
+            raise ValidationError(
+                {key: f"{key} collides with {converted_key}, please pass only one value"}
+            )
         obj[converted_key] = convert_dict_key_case(obj.pop(key), converter)
 
     return obj
@@ -61,7 +67,10 @@ class CamelSnakeSerializer(Serializer[T]):
         return convert_dict_key_case(errors, snake_to_camel_case)
 
 
-class CamelSnakeModelSerializer(ModelSerializer):
+M = TypeVar("M", bound=Model)
+
+
+class CamelSnakeModelSerializer(ModelSerializer[M]):
     """
     Allows parameters to be defined in snake case, but passed as camel case.
 

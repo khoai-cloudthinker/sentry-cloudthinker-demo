@@ -1,3 +1,4 @@
+import {buildSdkConfig} from 'sentry/components/onboarding/gettingStartedDoc/buildSdkConfig';
 import crashReportCallout from 'sentry/components/onboarding/gettingStartedDoc/feedback/crashReportCallout';
 import widgetCallout from 'sentry/components/onboarding/gettingStartedDoc/feedback/widgetCallout';
 import TracePropagationMessage from 'sentry/components/onboarding/gettingStartedDoc/replay/tracePropagationMessage';
@@ -19,8 +20,8 @@ import {
 import {
   getReplayConfigOptions,
   getReplayConfigureDescription,
+  getReplayVerifyStep,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/replayOnboarding';
-import {ProductSolution} from 'sentry/components/onboarding/productSelection';
 import {t, tct} from 'sentry/locale';
 
 export enum SiblingOption {
@@ -64,80 +65,6 @@ const platformOptions: Record<PlatformOptionKey, PlatformOption> = {
 type PlatformOptions = typeof platformOptions;
 type Params = DocsParams<PlatformOptions>;
 
-const getSentryInitLayout = (params: Params, siblingOption: string): string => {
-  return `${
-    siblingOption === SiblingOption.VUE2
-      ? `Vue,`
-      : siblingOption === SiblingOption.VUE3
-        ? 'app,'
-        : ''
-  }dsn: "${params.dsn}",
-  integrations: [${
-    params.isPerformanceSelected
-      ? `
-          new ${getSiblingImportName(siblingOption)}.BrowserTracing({
-            // Set 'tracePropagationTargets' to control for which URLs distributed tracing should be enabled
-            tracePropagationTargets: ["localhost", /^https:\\/\\/yourserver\\.io\\/api/],
-          ${
-            params.isPerformanceSelected ? getPerformanceIntegration(siblingOption) : ''
-          }})`
-      : ''
-  }${
-    params.isFeedbackSelected
-      ? `
-        Sentry.feedbackIntegration({
-// Additional SDK configuration goes in here, for example:
-colorScheme: "system",
-${getFeedbackConfigOptions(params.feedbackOptions)}}),`
-      : ''
-  }${
-    params.isReplaySelected
-      ? `
-          new ${getSiblingImportName(siblingOption)}.Replay(${getReplayConfigOptions(
-            params.replayOptions
-          )}),`
-      : ''
-  }
-  ],${
-    params.isPerformanceSelected
-      ? `
-        // Performance Monitoring
-        tracesSampleRate: 1.0, //  Capture 100% of the transactions`
-      : ''
-  }${
-    params.isReplaySelected
-      ? `
-        // Session Replay
-        replaysSessionSampleRate: 0.1, // This sets the sample rate at 10%. You may want to change it to 100% while in development and then sample at a lower rate in production.
-        replaysOnErrorSampleRate: 1.0, // If you're not already sampling the entire session, change the sample rate to 100% when sampling sessions where errors occur.`
-      : ''
-  }`;
-};
-
-const getNextStep = (
-  params: Params
-): {
-  description: string;
-  id: string;
-  link: string;
-  name: string;
-}[] => {
-  let nextStepDocs = [...nextSteps];
-
-  if (params.isPerformanceSelected) {
-    nextStepDocs = nextStepDocs.filter(
-      step => step.id !== ProductSolution.PERFORMANCE_MONITORING
-    );
-  }
-
-  if (params.isReplaySelected) {
-    nextStepDocs = nextStepDocs.filter(
-      step => step.id !== ProductSolution.SESSION_REPLAY
-    );
-  }
-  return nextStepDocs;
-};
-
 const isAngular = (siblingOption: string): boolean =>
   siblingOption === SiblingOption.ANGULARV10 ||
   siblingOption === SiblingOption.ANGULARV12;
@@ -167,62 +94,59 @@ const performanceAngularErrorHandler = `,
   multi: true,
 },`;
 
-const getInstallStep = (params: Params) => [
-  {
-    type: StepType.INSTALL,
-    description: (
-      <p>
-        {tct(
-          `Install the Sentry Capacitor SDK as a dependency using [codeNpm:npm] or [codeYarn:yarn], alongside the Sentry [siblingName:] SDK:`,
-          {
-            codeYarn: <code />,
-            codeNpm: <code />,
-            siblingName: getSiblingName(params.platformOptions.siblingOption),
-          }
-        )}
-      </p>
-    ),
-    configurations: [
-      {
-        language: 'bash',
-        code: [
-          {
-            label: 'npm',
-            value: 'npm',
-            language: 'bash',
-            code: `npm install --save @sentry/capacitor ${getNpmPackage(
-              params.platformOptions.siblingOption
-            )}@^7`,
-          },
-          {
-            label: 'yarn',
-            value: 'yarn',
-            language: 'bash',
-            code: `yarn add @sentry/capacitor ${getNpmPackage(
-              params.platformOptions.siblingOption
-            )}@^7 --exact`,
-          },
-        ],
-      },
-      {
-        additionalInfo: (
-          <p>
-            {tct(
-              `The version of the Sentry [siblingName:] SDK must match with the version referred by Sentry Capacitor. To check which version of the Sentry [siblingName:] SDK is installed, use the following command: [code:npm info @sentry/capacitor peerDependencies]`,
-              {
-                code: <code />,
-                siblingName: getSiblingName(params.platformOptions.siblingOption),
-              }
-            )}
-          </p>
-        ),
-      },
-    ],
-  },
-];
-
 const onboarding: OnboardingConfig<PlatformOptions> = {
-  install: params => getInstallStep(params),
+  install: (params: Params) => [
+    {
+      type: StepType.INSTALL,
+      description: (
+        <p>
+          {tct(
+            `Install the Sentry Capacitor SDK as a dependency using [code:npm] or [code:yarn], alongside the Sentry [siblingName:] SDK:`,
+            {
+              code: <code />,
+              siblingName: getSiblingName(params.platformOptions.siblingOption),
+            }
+          )}
+        </p>
+      ),
+      configurations: [
+        {
+          language: 'bash',
+          code: [
+            {
+              label: 'npm',
+              value: 'npm',
+              language: 'bash',
+              code: `npm install --save @sentry/capacitor ${getNpmPackage(
+                params.platformOptions.siblingOption
+              )}@^7`,
+            },
+            {
+              label: 'yarn',
+              value: 'yarn',
+              language: 'bash',
+              code: `yarn add @sentry/capacitor ${getNpmPackage(
+                params.platformOptions.siblingOption
+              )}@^7 --exact`,
+            },
+          ],
+        },
+        {
+          additionalInfo: (
+            <p>
+              {tct(
+                `The version of the Sentry [siblingName:] SDK must match with the version referred by Sentry Capacitor. To check which version of the Sentry [siblingName:] SDK is installed, use the following command: [code:npm info @sentry/capacitor peerDependencies]`,
+                {
+                  code: <code />,
+                  siblingName: getSiblingName(params.platformOptions.siblingOption),
+                }
+              )}
+            </p>
+          ),
+        },
+      ],
+    },
+  ],
   configure: params => [
     {
       type: StepType.CONFIGURE,
@@ -248,35 +172,17 @@ const onboarding: OnboardingConfig<PlatformOptions> = {
       ],
     },
   ],
-  nextSteps: params => getNextStep(params),
+  nextSteps: () => [
+    {
+      id: 'capacitor-android-setup',
+      name: t('Capacitor 2 Setup'),
+      description: t(
+        'If you are using Capacitor 2 or older, follow this step to add required changes in order to initialize the Capacitor SDK on Android.'
+      ),
+      link: 'https://docs.sentry.io/platforms/javascript/guides/capacitor/?#capacitor-2---android-specifics',
+    },
+  ],
 };
-
-export const nextSteps = [
-  {
-    id: 'capacitor-android-setup',
-    name: t('Capacitor 2 Setup'),
-    description: t(
-      'If you are using Capacitor 2 or older, follow this step to add required changes in order to initialize the Capacitor SDK on Android.'
-    ),
-    link: 'https://docs.sentry.io/platforms/javascript/guides/capacitor/?#capacitor-2---android-specifics',
-  },
-  {
-    id: 'performance-monitoring',
-    name: t('Performance Monitoring'),
-    description: t(
-      'Track down transactions to connect the dots between 10-second page loads and poor-performing API calls or slow database queries.'
-    ),
-    link: 'https://docs.sentry.io/platforms/javascript/guides/capacitor/performance/',
-  },
-  {
-    id: 'session-replay',
-    name: t('Session Replay'),
-    description: t(
-      'Get to the root cause of an error or latency issue faster by seeing all the technical details related to that issue in one visual replay on your web application.'
-    ),
-    link: 'https://docs.sentry.io/platforms/javascript/guides/capacitor/session-replay/',
-  },
-];
 
 function getSiblingImportsSetupConfiguration(siblingOption: string): string {
   switch (siblingOption) {
@@ -315,6 +221,68 @@ function getVueConstSetup(siblingOption: string): string {
   }
 }
 
+const getIntegrations = (params: Params): string[] => {
+  const integrations: string[] = ['SentrySibling.browserTracingIntegration()'];
+
+  if (params.isPerformanceSelected) {
+    integrations.push(`
+          new ${getSiblingImportName(params.platformOptions.siblingOption)}.BrowserTracing({
+            // Set 'tracePropagationTargets' to control for which URLs distributed tracing should be enabled
+            tracePropagationTargets: ["localhost", /^https:\\/\\/yourserver\\.io\\/api/],
+          ${getPerformanceIntegration(params.platformOptions.siblingOption)}
+          })`);
+  }
+
+  if (params.isReplaySelected) {
+    integrations.push(
+      `new ${getSiblingImportName(params.platformOptions.siblingOption)}.Replay(${getReplayConfigOptions(
+        params.replayOptions
+      )})`
+    );
+  }
+
+  if (params.isFeedbackSelected) {
+    integrations.push(`
+      Sentry.feedbackIntegration({
+        colorScheme: "system",
+        ${getFeedbackConfigOptions(params.feedbackOptions)}
+      })`);
+  }
+
+  return integrations;
+};
+
+const getDynamicParts = (params: Params): string[] => {
+  const dynamicParts: string[] = [];
+
+  if (params.isPerformanceSelected) {
+    dynamicParts.push(`
+      // Tracing
+      tracesSampleRate: 1.0 //  Capture 100% of the transactions`);
+  }
+
+  if (params.isReplaySelected) {
+    dynamicParts.push(`
+      // Session Replay
+      replaysSessionSampleRate: 0.1, // This sets the sample rate at 10%. You may want to change it to 100% while in development and then sample at a lower rate in production.
+      replaysOnErrorSampleRate: 1.0 // If you're not already sampling the entire session, change the sample rate to 100% when sampling sessions where errors occur.`);
+  }
+
+  return dynamicParts;
+};
+
+const getStaticParts = (params: Params): string[] => {
+  const staticParts = [`dsn: "${params.dsn.public}"`];
+
+  if (params.platformOptions.siblingOption === SiblingOption.VUE2) {
+    staticParts.unshift(`Vue`);
+  } else if (params.platformOptions.siblingOption === SiblingOption.VUE3) {
+    staticParts.unshift(`app`);
+  }
+
+  return staticParts;
+};
+
 function getSetupConfiguration({
   params,
   showExtraStep,
@@ -325,7 +293,13 @@ function getSetupConfiguration({
   showDescription?: boolean;
 }) {
   const siblingOption = params.platformOptions.siblingOption;
-  const sentryInitLayout = getSentryInitLayout(params, siblingOption);
+
+  const config = buildSdkConfig({
+    params,
+    staticParts: getStaticParts(params),
+    getIntegrations,
+    getDynamicParts,
+  });
 
   const configuration = [
     {
@@ -346,7 +320,7 @@ function getSetupConfiguration({
           )}';
           ${getVueConstSetup(siblingOption)}
           Sentry.init({
-            ${sentryInitLayout}
+            ${config}
 },
 // Forward the init method from ${getNpmPackage(params.platformOptions.siblingOption)}
 ${getSiblingImportName(siblingOption)}.init
@@ -389,11 +363,11 @@ function getNpmPackage(siblingOption: string): string {
     [SiblingOption.VUE3]: '@sentry/vue',
     [SiblingOption.VUE2]: '@sentry/vue',
   };
+  // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
   return packages[siblingOption];
 }
 
 function getSiblingName(siblingOption: string): string {
-  siblingOption;
   switch (siblingOption) {
     case SiblingOption.ANGULARV10:
     case SiblingOption.ANGULARV12:
@@ -409,7 +383,6 @@ function getSiblingName(siblingOption: string): string {
 }
 
 function getSiblingImportName(siblingOption: string): string {
-  siblingOption;
   switch (siblingOption) {
     case SiblingOption.ANGULARV10:
     case SiblingOption.ANGULARV12:
@@ -425,7 +398,7 @@ function getSiblingImportName(siblingOption: string): string {
 }
 
 const replayOnboarding: OnboardingConfig<PlatformOptions> = {
-  install: params => getInstallStep(params),
+  install: params => onboarding.install(params),
   configure: params => [
     {
       type: StepType.CONFIGURE,
@@ -440,12 +413,12 @@ const replayOnboarding: OnboardingConfig<PlatformOptions> = {
       additionalInfo: <TracePropagationMessage />,
     },
   ],
-  verify: () => [],
+  verify: getReplayVerifyStep(),
   nextSteps: () => [],
 };
 
 const feedbackOnboarding: OnboardingConfig<PlatformOptions> = {
-  install: (params: Params) => getInstallStep(params),
+  install: (params: Params) => onboarding.install(params),
   configure: (params: Params) => [
     {
       type: StepType.CONFIGURE,
@@ -491,7 +464,7 @@ const docs: Docs<PlatformOptions> = {
   onboarding,
   platformOptions,
   feedbackOnboardingNpm: feedbackOnboarding,
-  replayOnboardingNpm: replayOnboarding,
+  replayOnboarding,
   crashReportOnboarding,
 };
 

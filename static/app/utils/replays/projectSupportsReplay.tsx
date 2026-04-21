@@ -1,6 +1,10 @@
-import {backend, mobile, replayPlatforms} from 'sentry/data/platformCategories';
-import type {MinimalProject} from 'sentry/types';
-import useOrganization from 'sentry/utils/useOrganization';
+import {
+  backend,
+  replayBackendPlatforms,
+  replayPlatforms,
+} from 'sentry/data/platformCategories';
+import type {Organization} from 'sentry/types/organization';
+import type {MinimalProject} from 'sentry/types/project';
 
 /**
  * Are you able to send a Replay into the project?
@@ -16,17 +20,14 @@ function projectSupportsReplay(project: MinimalProject) {
  *
  * Basically: is this a backend or frontend project
  */
-export function projectCanLinkToReplay(project: undefined | MinimalProject) {
-  const organization = useOrganization();
-
-  if (!project || !project.platform) {
+export function projectCanLinkToReplay(
+  _organization: Organization,
+  project: undefined | MinimalProject
+) {
+  if (!project?.platform) {
     return false;
   }
-
-  const hasMobileReplay = organization.features.includes('session-replay-mobile-player');
-  const supportedPlatforms = hasMobileReplay
-    ? replayPlatforms.concat(mobile)
-    : replayPlatforms;
+  const supportedPlatforms = replayPlatforms;
 
   return (
     supportedPlatforms.includes(project.platform) || backend.includes(project.platform)
@@ -34,10 +35,13 @@ export function projectCanLinkToReplay(project: undefined | MinimalProject) {
 }
 
 export function projectCanUpsellReplay(project: undefined | MinimalProject) {
-  if (!project || !project.platform) {
+  if (!project?.platform) {
     return false;
   }
-  return replayPlatforms.includes(project.platform);
+  return (
+    replayPlatforms.includes(project.platform) &&
+    !replayBackendPlatforms.includes(project.platform)
+  );
 }
 
 export default projectSupportsReplay;

@@ -7,14 +7,12 @@ import ProjectsStore from 'sentry/stores/projectsStore';
 import ProjectDetails from 'sentry/views/projectDetail/projectDetail';
 
 describe('ProjectDetail', function () {
-  const {routerContext, organization, project, router} = initializeOrg();
+  const {organization, project, router} = initializeOrg();
   const params = {...router.params, projectId: project.slug} as any;
 
   beforeEach(() => {
     PageFiltersStore.reset();
     ProjectsStore.reset();
-    // eslint-disable-next-line no-console
-    jest.spyOn(console, 'error').mockImplementation(jest.fn());
 
     MockApiClient.addMockResponse({
       url: '/organizations/org-slug/sdk-updates/',
@@ -28,7 +26,7 @@ describe('ProjectDetail', function () {
   });
 
   describe('project low priority queue alert', function () {
-    it('does not render alert', function () {
+    it('does not render alert', async function () {
       const projects = [
         {
           ...project,
@@ -61,10 +59,13 @@ describe('ProjectDetail', function () {
           route={{}}
         />,
         {
-          context: routerContext,
+          router,
           organization,
+          deprecatedRouterMocks: true,
         }
       );
+
+      expect(await screen.findByText('Project Details')).toBeInTheDocument();
 
       expect(
         screen.queryByText(
@@ -107,8 +108,9 @@ describe('ProjectDetail', function () {
           route={{}}
         />,
         {
-          context: routerContext,
+          router,
           organization,
+          deprecatedRouterMocks: true,
         }
       );
 

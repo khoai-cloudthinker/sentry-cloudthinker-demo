@@ -1,13 +1,14 @@
-from sentry.models.organization import OrganizationStatus
-from sentry.services.hybrid_cloud.organization_actions.impl import (
+from collections.abc import Sequence
+
+from sentry.deletions.base import BaseRelation, ModelDeletionTask, ModelRelation
+from sentry.models.organization import Organization, OrganizationStatus
+from sentry.organizations.services.organization_actions.impl import (
     update_organization_with_outbox_message,
 )
 
-from ..base import ModelDeletionTask, ModelRelation
 
-
-class OrganizationDeletionTask(ModelDeletionTask):
-    def should_proceed(self, instance):
+class OrganizationDeletionTask(ModelDeletionTask[Organization]):
+    def should_proceed(self, instance: Organization) -> bool:
         """
         Only delete organizations that haven't been undeleted.
         """
@@ -16,16 +17,16 @@ class OrganizationDeletionTask(ModelDeletionTask):
             OrganizationStatus.DELETION_IN_PROGRESS,
         }
 
-    def get_child_relations(self, instance):
+    def get_child_relations(self, instance: Organization) -> list[BaseRelation]:
         from sentry.deletions.defaults.discoversavedquery import DiscoverSavedQueryDeletionTask
         from sentry.discover.models import DiscoverSavedQuery, TeamKeyTransaction
         from sentry.incidents.models.alert_rule import AlertRule
         from sentry.incidents.models.incident import Incident
+        from sentry.integrations.models.external_issue import ExternalIssue
         from sentry.models.artifactbundle import ArtifactBundle
         from sentry.models.commitauthor import CommitAuthor
         from sentry.models.dashboard import Dashboard
         from sentry.models.environment import Environment
-        from sentry.models.integrations.external_issue import ExternalIssue
         from sentry.models.organizationmember import OrganizationMember
         from sentry.models.project import Project
         from sentry.models.promptsactivity import PromptsActivity
@@ -33,9 +34,10 @@ class OrganizationDeletionTask(ModelDeletionTask):
         from sentry.models.repository import Repository
         from sentry.models.team import Team
         from sentry.models.transaction_threshold import ProjectTransactionThreshold
+        from sentry.workflow_engine.models import Workflow
 
         # Team must come first
-        relations = [ModelRelation(Team, {"organization_id": instance.id})]
+        relations: list[BaseRelation] = [ModelRelation(Team, {"organization_id": instance.id})]
 
         model_list = (
             OrganizationMember,
@@ -62,10 +64,11 @@ class OrganizationDeletionTask(ModelDeletionTask):
                 task=DiscoverSavedQueryDeletionTask,
             )
         )
+        relations.append(ModelRelation(Workflow, {"organization_id": instance.id}))
 
         return relations
 
-    def mark_deletion_in_progress(self, instance_list):
+    def mark_deletion_in_progress(self, instance_list: Sequence[Organization]) -> None:
         from sentry.models.organization import OrganizationStatus
 
         for instance in instance_list:

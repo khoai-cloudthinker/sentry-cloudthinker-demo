@@ -4,15 +4,17 @@ import logging
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, NamedTuple
+from urllib.parse import urlparse
 
 import sentry_sdk
 
 from sentry.models.project import Project
 from sentry.models.release import Release
 from sentry.stacktraces.functions import set_in_app, trim_function_name
+from sentry.utils import metrics
 from sentry.utils.cache import cache
 from sentry.utils.hashlib import hash_values
-from sentry.utils.safe import get_path, safe_execute
+from sentry.utils.safe import get_path, safe_execute, set_path
 
 logger = logging.getLogger(__name__)
 op = "stacktrace_processing"
@@ -298,20 +300,19 @@ def normalize_stacktraces_for_grouping(
 ) -> None:
     """
     Applies grouping enhancement rules and ensure in_app is set on all frames.
-    This also trims functions if necessary.
+    This also trims functions and pulls query strings off of filenames if necessary.
     """
 
     stacktrace_frames = []
     stacktrace_containers = []
 
-    with sentry_sdk.start_span(op=op, description="find_stacktraces_in_data"):
-        for stacktrace_info in find_stacktraces_in_data(data, include_raw=True):
-            frames = stacktrace_info.get_frames()
-            if frames:
-                stacktrace_frames.append(frames)
-                stacktrace_containers.append(
-                    stacktrace_info.container if stacktrace_info.is_exception else {}
-                )
+    for stacktrace_info in find_stacktraces_in_data(data, include_raw=True):
+        frames = stacktrace_info.get_frames()
+        if frames:
+            stacktrace_frames.append(frames)
+            stacktrace_containers.append(
+                stacktrace_info.container if stacktrace_info.is_exception else {}
+            )
 
     if not stacktrace_frames:
         return
@@ -323,38 +324,59 @@ def normalize_stacktraces_for_grouping(
     # the trimming produces a different function than the function we have
     # otherwise stored in `function` to not make the payload larger
     # unnecessarily.
-    with sentry_sdk.start_span(op=op, description="iterate_frames"):
+    with sentry_sdk.start_span(op=op, name="iterate_frames"):
+        stripped_querystring = False
         for frames in stacktrace_frames:
             for frame in frames:
                 _update_frame(frame, platform)
 
+                # Track the incoming `in_app` value, before we make any changes. This is different
+                # from the `orig_in_app` value which may be set by
+                # `apply_category_and_updated_in_app_to_frames`, because it's not tied to the value
+                # changing as a result of stacktrace rules.
+                client_in_app = frame.get("in_app")
+                if client_in_app is not None:
+                    set_path(frame, "data", "client_in_app", value=client_in_app)
+
+                if platform == "javascript":
+                    try:
+                        parsed_filename = urlparse(frame.get("filename", ""))
+                        if parsed_filename.query:
+                            stripped_querystring = True
+                            frame["filename"] = frame["filename"].replace(
+                                f"?{parsed_filename.query}", ""
+                            )
+                    # ignore unparsable filenames
+                    except Exception:
+                        pass
+        if stripped_querystring:
+            # Fires once per event, regardless of how many frames' filenames were stripped
+            metrics.incr("sentry.grouping.stripped_filename_querystrings")
+
     # If a grouping config is available, run grouping enhancers
     if grouping_config is not None:
-        with sentry_sdk.start_span(op=op, description="apply_modifications_to_frame"):
+        with sentry_sdk.start_span(op=op, name="apply_modifications_to_frame"):
             for frames, stacktrace_container in zip(stacktrace_frames, stacktrace_containers):
                 # This call has a caching mechanism when the same stacktrace and rules are used
-                grouping_config.enhancements.apply_modifications_to_frame(
+                grouping_config.enhancements.apply_category_and_updated_in_app_to_frames(
                     frames, platform, stacktrace_container
                 )
 
     # normalize `in_app` values, noting and storing the event's mix of in-app and system frames, so
     # we can track the mix with a metric in cases where this event creates a new group
-    with sentry_sdk.start_span(op=op, description="normalize_in_app_stacktraces"):
-        frame_mixes = {"mixed": 0, "in-app-only": 0, "system-only": 0}
+    frame_mixes = {"mixed": 0, "in-app-only": 0, "system-only": 0}
 
-        for frames in stacktrace_frames:
-            stacktrace_frame_mix = _normalize_in_app(frames)
-            frame_mixes[stacktrace_frame_mix] += 1
+    for frames in stacktrace_frames:
+        stacktrace_frame_mix = _normalize_in_app(frames)
+        frame_mixes[stacktrace_frame_mix] += 1
 
-        event_metadata = data.get("metadata") or {}
-        event_metadata["in_app_frame_mix"] = (
-            "in-app-only"
-            if frame_mixes["in-app-only"] == len(stacktrace_frames)
-            else "system-only"
-            if frame_mixes["system-only"] == len(stacktrace_frames)
-            else "mixed"
-        )
-        data["metadata"] = event_metadata
+    event_metadata = data.get("metadata") or {}
+    event_metadata["in_app_frame_mix"] = (
+        "in-app-only"
+        if frame_mixes["in-app-only"] == len(stacktrace_frames)
+        else "system-only" if frame_mixes["system-only"] == len(stacktrace_frames) else "mixed"
+    )
+    data["metadata"] = event_metadata
 
 
 def _update_frame(frame: dict[str, Any], platform: str | None) -> None:
@@ -386,11 +408,7 @@ def should_process_for_stacktraces(data):
         platforms.update(info.platforms or ())
     for plugin in plugins.all(version=2):
         processors = safe_execute(
-            plugin.get_stacktrace_processors,
-            data=data,
-            stacktrace_infos=infos,
-            platforms=platforms,
-            _with_transaction=False,
+            plugin.get_stacktrace_processors, data=data, stacktrace_infos=infos, platforms=platforms
         )
         if processors:
             return True
@@ -412,7 +430,6 @@ def get_processors_for_stacktraces(data, infos):
                 data=data,
                 stacktrace_infos=infos,
                 platforms=platforms,
-                _with_transaction=False,
             )
             or ()
         )
@@ -424,7 +441,7 @@ def get_processors_for_stacktraces(data, infos):
     return processors
 
 
-def get_processable_frames(stacktrace_info, processors):
+def get_processable_frames(stacktrace_info, processors) -> list[ProcessableFrame]:
     """Returns thin wrappers around the frames in a stacktrace associated
     with the processor for it.
     """
@@ -541,7 +558,7 @@ def get_stacktrace_processing_task(infos, processors):
     processors that seem to not handle any frames.
     """
     by_processor: dict[str, list[Any]] = {}
-    to_lookup: dict[str, str] = {}
+    to_lookup: dict[str, ProcessableFrame] = {}
 
     # by_stacktrace_info requires stable sorting as it is used in
     # StacktraceProcessingTask.iter_processable_stacktraces. This is important
@@ -579,7 +596,9 @@ def dedup_errors(errors):
 
 
 @sentry_sdk.tracing.trace
-def process_stacktraces(data, make_processors=None, set_raw_stacktrace=True):
+def process_stacktraces(
+    data: MutableMapping[str, Any], make_processors=None, set_raw_stacktrace: bool = True
+) -> MutableMapping[str, Any] | None:
     infos = find_stacktraces_in_data(data, include_empty_exceptions=True)
     if make_processors is None:
         processors = get_processors_for_stacktraces(data, infos)
@@ -589,7 +608,7 @@ def process_stacktraces(data, make_processors=None, set_raw_stacktrace=True):
     # Early out if we have no processors.  We don't want to record a timer
     # in that case.
     if not processors:
-        return
+        return None
 
     changed = False
 
@@ -658,3 +677,5 @@ def process_stacktraces(data, make_processors=None, set_raw_stacktrace=True):
 
     if changed:
         return data
+    else:
+        return None

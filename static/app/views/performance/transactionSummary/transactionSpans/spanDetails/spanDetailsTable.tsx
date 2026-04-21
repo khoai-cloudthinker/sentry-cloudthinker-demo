@@ -1,7 +1,9 @@
 import {Fragment} from 'react';
+import {type Theme, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {Location} from 'history';
 
+import {Tooltip} from 'sentry/components/core/tooltip';
 import type {GridColumnOrder} from 'sentry/components/gridEditable';
 import GridEditable, {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
 import SortLink from 'sentry/components/gridEditable/sortLink';
@@ -10,7 +12,6 @@ import Pagination from 'sentry/components/pagination';
 import {DurationPill, RowRectangle} from 'sentry/components/performance/waterfall/rowBar';
 import {pickBarColor} from 'sentry/components/performance/waterfall/utils';
 import PerformanceDuration from 'sentry/components/performanceDuration';
-import {Tooltip} from 'sentry/components/tooltip';
 import {t, tct} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
@@ -20,13 +21,19 @@ import {getFieldRenderer} from 'sentry/utils/discover/fieldRenderers';
 import type {ColumnType} from 'sentry/utils/discover/fields';
 import {fieldAlignment} from 'sentry/utils/discover/fields';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
-import {formatPercentage} from 'sentry/utils/formatters';
+import {formatTraceDuration} from 'sentry/utils/duration/formatTraceDuration';
+import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import toPercent from 'sentry/utils/number/toPercent';
 import type {
   ExampleTransaction,
   SuspectSpan,
 } from 'sentry/utils/performance/suspectSpans/types';
 import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
+import {
+  type DomainView,
+  useDomainViewFilters,
+} from 'sentry/views/insights/pages/useFilters';
+import {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
 
 type TableColumnKeys =
   | 'id'
@@ -64,6 +71,9 @@ export default function SpanTable(props: Props) {
     pageLinks,
     transactionName,
   } = props;
+
+  const theme = useTheme();
+  const {view} = useDomainViewFilters();
 
   if (!defined(examples)) {
     return null;
@@ -107,10 +117,11 @@ export default function SpanTable(props: Props) {
               location,
               organization,
               transactionName,
-              suspectSpan
+              theme,
+              suspectSpan,
+              view
             ),
           }}
-          location={location}
         />
       </VisuallyCompleteWithData>
       <Pagination pageLinks={pageLinks ?? null} />
@@ -119,6 +130,7 @@ export default function SpanTable(props: Props) {
 }
 
 function renderHeadCell(column: TableColumn, _index: number): React.ReactNode {
+  // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
   const align = fieldAlignment(column.key, COLUMN_TYPE[column.key]);
   return (
     <SortLink
@@ -135,7 +147,9 @@ function renderBodyCellWithMeta(
   location: Location,
   organization: Organization,
   transactionName: string,
-  suspectSpan?: SuspectSpan
+  theme: Theme,
+  suspectSpan?: SuspectSpan,
+  view?: DomainView
 ) {
   return function (column: TableColumn, dataRow: TableDataRow): React.ReactNode {
     // if the transaction duration is falsey, then just render the span duration on its own
@@ -150,12 +164,12 @@ function renderBodyCellWithMeta(
     }
 
     const fieldRenderer = getFieldRenderer(column.key, COLUMN_TYPE);
-    let rendered = fieldRenderer(dataRow, {location, organization});
+    let rendered = fieldRenderer(dataRow, {location, organization, theme});
 
     if (column.key === 'id') {
       const traceSlug = dataRow.spans[0] ? dataRow.spans[0].trace : '';
       const worstSpan = dataRow.spans.length
-        ? dataRow.spans.reduce((worst, span) =>
+        ? dataRow.spans.reduce((worst: any, span: any) =>
             worst.exclusiveTime >= span.exclusiveTime ? worst : span
           )
         : null;
@@ -168,7 +182,9 @@ function renderBodyCellWithMeta(
         location,
         organization,
         spanId: worstSpan.id,
-        transactionName: transactionName,
+        transactionName,
+        source: TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY,
+        view,
       });
 
       rendered = <Link to={target}>{rendered}</Link>;
@@ -238,6 +254,7 @@ type SpanDurationBarProps = {
 };
 
 export function SpanDurationBar(props: SpanDurationBarProps) {
+  const theme = useTheme();
   const {spanOp, spanDuration, transactionDuration} = props;
   const widthPercentage = spanDuration / transactionDuration;
   const position = widthPercentage < 0.7 ? 'right' : 'inset';
@@ -246,12 +263,13 @@ export function SpanDurationBar(props: SpanDurationBarProps) {
     <DurationBar>
       <div style={{width: toPercent(widthPercentage)}}>
         <Tooltip
-          title={tct('[percentage] of the transaction', {
+          title={tct('[percentage] of the transaction ([duration])', {
             percentage: formatPercentage(widthPercentage),
+            duration: formatTraceDuration(transactionDuration),
           })}
           containerDisplayMode="block"
         >
-          <DurationBarSection style={{backgroundColor: pickBarColor(spanOp)}}>
+          <DurationBarSection style={{backgroundColor: pickBarColor(spanOp, theme)}}>
             <DurationPill durationDisplay={position} showDetail={false}>
               <PerformanceDuration abbreviation milliseconds={spanDuration} />
             </DurationPill>

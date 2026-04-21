@@ -1,13 +1,14 @@
 import {Fragment, useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import FeatureBadge from 'sentry/components/badge/featureBadge';
+import {FeatureBadge} from 'sentry/components/core/badge/featureBadge';
 import type {
   MultipleSelectProps,
   SelectOption,
   SingleSelectProps,
-} from 'sentry/components/compactSelect';
-import {CompactSelect} from 'sentry/components/compactSelect';
+} from 'sentry/components/core/compactSelect';
+import {CompactSelect} from 'sentry/components/core/compactSelect';
+import type {SelectOptionWithKey} from 'sentry/components/core/compactSelect/types';
 import Truncate from 'sentry/components/truncate';
 import {defined} from 'sentry/utils';
 
@@ -54,7 +55,9 @@ function OptionSelector({
   const mappedOptions = useMemo(() => {
     return options.map(opt => ({
       ...opt,
+      // eslint-disable-next-line @typescript-eslint/no-base-to-string
       textValue: String(opt.label),
+      // eslint-disable-next-line @typescript-eslint/no-base-to-string
       label: <Truncate value={String(opt.label)} maxLength={60} expandDirection="left" />,
     }));
   }, [options]);
@@ -66,7 +69,7 @@ function OptionSelector({
         multiple,
         value: selected,
         defaultValue,
-        onChange: (sel: SelectOption<string>[]) => {
+        onChange: (sel: Array<SelectOption<string>>) => {
           onChange?.(sel.map(o => o.value));
         },
         closeOnSelect,
@@ -77,19 +80,19 @@ function OptionSelector({
       multiple,
       value: selected,
       defaultValue,
-      onChange: opt => onChange?.(opt.value),
+      onChange: (opt: any) => onChange?.(opt.value),
       closeOnSelect,
     };
   }, [multiple, selected, defaultValue, onChange, closeOnSelect]);
 
-  function isOptionDisabled(option) {
-    return (
+  function isOptionDisabled(option: SelectOptionWithKey<string>) {
+    return Boolean(
       // Option is explicitly marked as disabled
       // The user has reached the maximum number of selections (3), and the option hasn't
       // yet been selected. These options should be disabled to visually indicate that the
       // user has reached the max.
       option.disabled ||
-      (multiple && selected.length === 3 && !selected.includes(option.value))
+        (multiple && selected.length === 3 && !selected.includes(option.value))
     );
   }
 

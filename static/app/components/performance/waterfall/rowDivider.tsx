@@ -1,6 +1,6 @@
 import styled from '@emotion/styled';
 
-import {IconAdd, IconFire, IconGraph, IconProfiling, IconSubtract} from 'sentry/icons';
+import {IconAdd, IconFire, IconProfiling, IconSubtract} from 'sentry/icons';
 import {space} from 'sentry/styles/space';
 import type {Aliases, Color} from 'sentry/utils/theme';
 
@@ -49,7 +49,7 @@ export const DividerLineGhostContainer = styled('div')`
   height: 100%;
 `;
 
-export const BadgeBorder = styled('div')<{
+const BadgeBorder = styled('div')<{
   color: Color | keyof Aliases;
   fillBackground?: boolean;
 }>`
@@ -71,14 +71,6 @@ export function ErrorBadge() {
   return (
     <BadgeBorder color="error">
       <IconFire color="errorText" size="xs" />
-    </BadgeBorder>
-  );
-}
-
-export function MetricsBadge() {
-  return (
-    <BadgeBorder color="pink400">
-      <IconGraph color="pink400" size="xs" />
     </BadgeBorder>
   );
 }

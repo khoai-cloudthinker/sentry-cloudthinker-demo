@@ -1,7 +1,8 @@
 import {useState} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
+import {Button} from 'sentry/components/core/button';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import ErrorBoundary from 'sentry/components/errorBoundary';
 import {StacktraceBanners} from 'sentry/components/events/interfaces/crashContent/exception/banners/stacktraceBanners';
 import {
@@ -11,13 +12,14 @@ import {
 import {renderLinksInText} from 'sentry/components/events/interfaces/crashContent/exception/utils';
 import {getStacktracePlatform} from 'sentry/components/events/interfaces/utils';
 import {AnnotatedText} from 'sentry/components/events/meta/annotatedText';
-import {Tooltip} from 'sentry/components/tooltip';
 import {tct, tn} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {ExceptionType, Project} from 'sentry/types';
-import type {Event, ExceptionValue} from 'sentry/types/event';
+import type {Event, ExceptionType, ExceptionValue} from 'sentry/types/event';
+import type {Project} from 'sentry/types/project';
 import {StackType} from 'sentry/types/stacktrace';
 import {defined} from 'sentry/utils';
+import useProjects from 'sentry/utils/useProjects';
+import {useIsSampleEvent} from 'sentry/views/issueDetails/utils';
 
 import {Mechanism} from './mechanism';
 import {RelatedExceptions} from './relatedExceptions';
@@ -27,19 +29,16 @@ type StackTraceProps = React.ComponentProps<typeof StackTrace>;
 
 type Props = {
   event: Event;
+  newestFirst: boolean;
   projectSlug: Project['slug'];
   type: StackType;
+  values: ExceptionType['values'];
   meta?: Record<any, any>;
-  newestFirst?: boolean;
   stackView?: StackTraceProps['stackView'];
   threadId?: number;
-} & Pick<ExceptionType, 'values'> &
-  Pick<
-    React.ComponentProps<typeof StackTrace>,
-    'groupingCurrentLevel' | 'hasHierarchicalGrouping'
-  >;
+} & Pick<React.ComponentProps<typeof StackTrace>, 'groupingCurrentLevel'>;
 
-type CollapsedExceptionMap = {[exceptionId: number]: boolean};
+type CollapsedExceptionMap = Record<number, boolean>;
 
 const useCollapsedExceptions = (values?: ExceptionValue[]) => {
   const [collapsedExceptions, setCollapsedSections] = useState<CollapsedExceptionMap>(
@@ -126,17 +125,20 @@ export function Content({
   event,
   stackView,
   groupingCurrentLevel,
-  hasHierarchicalGrouping,
   projectSlug,
   values,
   type,
   meta,
   threadId,
 }: Props) {
+  const {projects} = useProjects({slugs: [projectSlug]});
+
   const {collapsedExceptions, toggleException, expandException} =
     useCollapsedExceptions(values);
 
   const sourceMapDebuggerData = useSourceMapDebuggerData(event, projectSlug);
+
+  const isSampleError = useIsSampleEvent();
 
   // Organization context may be unavailable for the shared event view, so we
   // avoid using the `useOrganization` hook here and directly useContext
@@ -145,6 +147,7 @@ export function Content({
     return null;
   }
 
+  const project = projects.find(({slug}) => slug === projectSlug);
   const children = values.map((exc, excIdx) => {
     const id = defined(exc.mechanism?.exception_id)
       ? `exception-${exc.mechanism?.exception_id}`
@@ -152,11 +155,12 @@ export function Content({
 
     const frameSourceMapDebuggerData = sourceMapDebuggerData?.exceptions[
       excIdx
-    ].frames.map(debuggerFrame =>
+    ]!.frames.map(debuggerFrame =>
       prepareSourceMapDebuggerFrameInformation(
         sourceMapDebuggerData,
         debuggerFrame,
-        event
+        event,
+        project?.platform
       )
     );
     const exceptionValue = exc.value
@@ -181,7 +185,7 @@ export function Content({
         ) : (
           <Title id={id}>{exc.type}</Title>
         )}
-        <StyledPre className="exc-message">
+        <StyledPre>
           {meta?.[excIdx]?.value?.[''] && !exc.value ? (
             <AnnotatedText value={exc.value} meta={meta?.[excIdx]?.value?.['']} />
           ) : (
@@ -200,7 +204,7 @@ export function Content({
           newestFirst={newestFirst}
           onExceptionClick={expandException}
         />
-        {exc.stacktrace && isTopException && (
+        {exc.stacktrace && isTopException && !isSampleError && (
           <ErrorBoundary customComponent={null}>
             <StacktraceBanners event={event} stacktrace={exc.stacktrace} />
           </ErrorBoundary>
@@ -218,7 +222,6 @@ export function Content({
           newestFirst={newestFirst}
           event={event}
           chainedException={values.length > 1}
-          hasHierarchicalGrouping={hasHierarchicalGrouping}
           groupingCurrentLevel={groupingCurrentLevel}
           meta={meta?.[excIdx]?.stacktrace}
           threadId={threadId}
@@ -237,8 +240,11 @@ export function Content({
 }
 
 const StyledPre = styled('pre')`
-  margin-bottom: ${space(1)};
-  margin-top: 0;
+  padding: 0;
+  margin: 0;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  background-color: inherit;
 `;
 
 const Title = styled('h5')`

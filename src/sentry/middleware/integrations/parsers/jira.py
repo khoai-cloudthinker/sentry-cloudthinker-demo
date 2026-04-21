@@ -4,6 +4,7 @@ import logging
 
 import sentry_sdk
 
+from sentry.hybridcloud.outbox.category import WebhookProviderIdentifier
 from sentry.integrations.jira.endpoints import JiraDescriptorEndpoint, JiraSearchEndpoint
 from sentry.integrations.jira.views import (
     JiraExtensionConfigurationView,
@@ -15,13 +16,12 @@ from sentry.integrations.jira.webhooks import (
     JiraSentryInstalledWebhook,
     JiraSentryUninstalledWebhook,
 )
+from sentry.integrations.middleware.hybrid_cloud.parser import BaseRequestParser
+from sentry.integrations.models.integration import Integration
 from sentry.integrations.utils.atlassian_connect import (
     AtlassianConnectValidationError,
     parse_integration_from_request,
 )
-from sentry.middleware.integrations.parsers.base import BaseRequestParser
-from sentry.models.integrations import Integration
-from sentry.models.outbox import WebhookProviderIdentifier
 from sentry.shared_integrations.exceptions import ApiError
 
 logger = logging.getLogger(__name__)
@@ -61,17 +61,11 @@ class JiraRequestParser(BaseRequestParser):
         regions = self.get_regions_from_organizations()
 
         if len(regions) == 0:
-            logger.info("%s.no_regions", self.provider, extra={"path": self.request.path})
-            return self.get_response_from_control_silo()
+            return self.get_default_missing_integration_response()
 
         if len(regions) > 1:
-            # Since Jira is region_restricted (see JiraIntegrationProvider) we can just pick the
-            # first region to forward along to.
-            logger.info(
-                "%s.too_many_regions",
-                self.provider,
-                extra={"path": self.request.path, "regions": regions},
-            )
+            # This shouldn't happen because we block multi region install at the install time.
+            raise ValueError("Jira integration is installed in multiple regions")
 
         if self.view_class in self.immediate_response_region_classes:
             try:

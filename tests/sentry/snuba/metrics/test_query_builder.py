@@ -40,8 +40,8 @@ from sentry.snuba.dataset import EntityKey
 from sentry.snuba.metrics import (
     MAX_POINTS,
     OP_TO_SNUBA_FUNCTION,
+    DeprecatingMetricsQuery,
     MetricOperationType,
-    MetricsQuery,
     SnubaQueryBuilder,
     SnubaResultConverter,
     get_date_range,
@@ -70,6 +70,7 @@ from sentry.snuba.metrics.naming_layer.mapping import get_mri
 from sentry.snuba.metrics.naming_layer.mri import SessionMRI, TransactionMRI
 from sentry.snuba.metrics.query import MetricConditionField, MetricField, MetricGroupByField
 from sentry.snuba.metrics.query_builder import QUERY_PROJECT_LIMIT, QueryDefinition
+from sentry.snuba.metrics.utils import MetricEntity
 from sentry.testutils.cases import TestCase
 from sentry.testutils.helpers.datetime import before_now, freeze_time
 from sentry.testutils.pytest.fixtures import django_db_all
@@ -99,7 +100,7 @@ def get_entity_of_metric_mocked(_, metric_name, use_case_id):
         SessionMRI.RAW_SESSION.value: EntityKey.MetricsCounters,
         "sentry.sessions.session.error": EntityKey.MetricsSets,
         SessionMRI.RAW_ERROR.value: EntityKey.MetricsSets,
-    }[metric_name]
+    }[metric_name].value
 
 
 @django_db_all
@@ -352,7 +353,7 @@ def test_timestamps():
 def test_build_snuba_query(mock_now, mock_now2):
     # Your typical release health query querying everything
     having = [Condition(Column("sum"), Op.GT, 1000)]
-    query_definition = MetricsQuery(
+    query_definition = DeprecatingMetricsQuery(
         org_id=1,
         project_ids=[1],
         select=[
@@ -967,7 +968,7 @@ def test_translate_results_derived_metrics(_1, _2):
         }
     )
     query_definition = QueryDefinition([PseudoProject(1, 1)], query_params)
-    fields_in_entities = {
+    fields_in_entities: dict[MetricEntity, list[tuple[str | None, str, str]]] = {
         "metrics_counters": [
             (
                 None,
@@ -1088,7 +1089,7 @@ def test_translate_results_missing_slots(_1, _2):
         }
     )
     query_definition = QueryDefinition([PseudoProject(1, 1)], query_params)
-    fields_in_entities = {
+    fields_in_entities: dict[MetricEntity, list[tuple[str | None, str, str]]] = {
         "metrics_counters": [
             ("sum", SessionMRI.RAW_SESSION.value, "sum(sentry.sessions.session)"),
         ],
@@ -1378,7 +1379,7 @@ def test_translate_meta_result_type_composite_entity_derived_metric(_):
 def test_only_can_groupby_operations_can_be_added_to_groupby(
     select, groupby, usecase, error_string
 ):
-    query_definition = MetricsQuery(
+    query_definition = DeprecatingMetricsQuery(
         org_id=1,
         project_ids=[1],
         select=select,
@@ -1475,7 +1476,7 @@ def test_only_can_groupby_operations_can_be_added_to_groupby(
     ],
 )
 def test_only_can_filter_operations_can_be_added_to_where(select, where, usecase, error_string):
-    query_definition = MetricsQuery(
+    query_definition = DeprecatingMetricsQuery(
         org_id=1,
         project_ids=[1],
         select=select,
@@ -1962,7 +1963,7 @@ def test_timestamp_operators(op: MetricOperationType, clickhouse_op: str):
     Tests code generation for timestamp operators
     """
     org_id = 1
-    query_definition = MetricsQuery(
+    query_definition = DeprecatingMetricsQuery(
         org_id=org_id,
         project_ids=[1],
         select=[
@@ -2014,7 +2015,7 @@ def test_having_clause(include_totals, include_series):
     """
     having = [Condition(Column("sum"), Op.GT, 1000)]
 
-    query_definition = MetricsQuery(
+    query_definition = DeprecatingMetricsQuery(
         org_id=1,
         project_ids=[1],
         select=[

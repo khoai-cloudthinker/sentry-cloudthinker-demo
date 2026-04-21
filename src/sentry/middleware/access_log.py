@@ -4,7 +4,6 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 from django.conf import settings
 from django.utils.encoding import force_str
@@ -12,7 +11,7 @@ from rest_framework.authentication import get_authorization_header
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from sentry.services.hybrid_cloud.auth import AuthenticatedToken
+from sentry.auth.services.auth import AuthenticatedToken
 from sentry.utils import metrics
 
 from . import is_frontend_request
@@ -30,22 +29,21 @@ class _AccessLogMetaData:
         return time.time() - self.request_start_time
 
 
-RequestAuth = Any
-
-
-def _get_request_auth(request: Request) -> RequestAuth | None:
+def _get_request_auth(request: Request) -> AuthenticatedToken | None:
     if request.path_info.startswith(settings.ANONYMOUS_STATIC_PREFIXES):
         return None
+    # may not be present if request was rejected by a middleware between this
+    # and the auth middleware
     return getattr(request, "auth", None)
 
 
-def _get_token_name(auth: RequestAuth) -> str | None:
-    if not auth:
+def _get_token_name(auth: AuthenticatedToken | None) -> str | None:
+    if auth is None:
         return None
-    if isinstance(auth, AuthenticatedToken):
+    elif isinstance(auth, AuthenticatedToken):
         return auth.kind
-    token_class = getattr(auth, "__class__", None)
-    return token_class.__name__ if token_class else None
+    else:
+        raise AssertionError(f"unreachable: {auth}")
 
 
 def _get_rate_limit_stats_dict(request: Request) -> dict[str, str]:
@@ -76,10 +74,10 @@ def _create_api_access_log(
     Create a log entry to be used for api metrics gathering
     """
     try:
-        try:
-            view = request.resolver_match._func_path
-        except AttributeError:
+        if request.resolver_match is None:
             view = "Unknown"
+        else:
+            view = request.resolver_match._func_path
 
         request_auth = _get_request_auth(request)
         token_type = str(_get_token_name(request_auth))

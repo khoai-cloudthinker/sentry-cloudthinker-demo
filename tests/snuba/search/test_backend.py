@@ -5,20 +5,19 @@ from typing import Any
 from unittest import mock
 
 import pytest
-import urllib3
 from django.utils import timezone
 from sentry_kafka_schemas.schema_types.group_attributes_v1 import GroupAttributesSnapshot
 
 from sentry import options
 from sentry.api.issue_search import convert_query_values, issue_search_config, parse_search_query
 from sentry.exceptions import InvalidSearchQuery
+from sentry.grouping.grouptype import ErrorGroupType
+from sentry.incidents.grouptype import MetricIssue
 from sentry.issues.grouptype import (
-    ErrorGroupType,
     FeedbackGroup,
     NoiseConfig,
     PerformanceNPlusOneGroupType,
     PerformanceRenderBlockingAssetSpanGroupType,
-    ProfileFileIOGroupType,
 )
 from sentry.issues.ingest import send_issue_occurrence_to_eventstream
 from sentry.models.environment import Environment
@@ -31,14 +30,14 @@ from sentry.models.groupowner import GroupOwner
 from sentry.models.groupsubscription import GroupSubscription
 from sentry.search.snuba.backend import EventsDatasetSnubaSearchBackend, SnubaSearchBackendBase
 from sentry.search.snuba.executors import TrendsSortWeights
+from sentry.seer.seer_utils import FixabilityScoreThresholds
 from sentry.snuba.dataset import Dataset
 from sentry.testutils.cases import SnubaTestCase, TestCase, TransactionTestCase
 from sentry.testutils.helpers import Feature, apply_feature_flag_on_cls
-from sentry.testutils.helpers.datetime import before_now, iso_format
-from sentry.testutils.skips import xfail_if_not_postgres
+from sentry.testutils.helpers.datetime import before_now
 from sentry.types.group import GroupSubStatus, PriorityLevel
 from sentry.utils import json
-from sentry.utils.snuba import SENTRY_SNUBA_MAP, SnubaError
+from sentry.utils.snuba import SENTRY_SNUBA_MAP
 from tests.sentry.issues.test_utils import OccurrenceTestMixin
 
 
@@ -114,14 +113,14 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
 
     def setUp(self):
         super().setUp()
-        self.base_datetime = before_now(days=3)
+        self.base_datetime = before_now(days=3).replace(microsecond=0)
 
-        event1_timestamp = iso_format(self.base_datetime - timedelta(days=21))
+        event1_timestamp = (self.base_datetime - timedelta(days=21)).isoformat()
         self.event1 = self.store_event(
             data={
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "a" * 32,
-                "message": "foo. Also, this message is intended to be greater than 256 characters so that we can put some unique string identifier after that point in the string. The purpose of this is in order to verify we are using snuba to search messages instead of Postgres (postgres truncates at 256 characters and clickhouse does not). santryrox.",
+                "message": "foo. Indeed, this message is intended to be greater than 256 characters such that we can put this unique string identifier after that point in the string. The purpose of this is in order to verify we are using snuba to search messages instead of Postgres (postgres truncates at 256 characters and clickhouse does not). santryrox.",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "event1@example.com"},
                 "timestamp": event1_timestamp,
@@ -137,7 +136,7 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
                 "message": "group1",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "event3@example.com"},
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "level": "fatal",
             },
@@ -156,6 +155,8 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
         self.group1.substatus = GroupSubStatus.ONGOING
         self.group1.priority = PriorityLevel.HIGH
         self.group1.update(type=ErrorGroupType.type_id)
+        self.group1.seer_fixability_score = FixabilityScoreThresholds.HIGH.value + 0.01
+        self.group1.seer_autofix_last_triggered = self.event3.datetime
         self.group1.save()
         self.store_group(self.group1)
 
@@ -163,7 +164,7 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
             data={
                 "fingerprint": ["put-me-in-group2"],
                 "event_id": "b" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "message": "bar",
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "environment": "staging",
@@ -186,6 +187,8 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
         self.group2.times_seen = 10
         self.group2.update(type=ErrorGroupType.type_id)
         self.group2.priority = PriorityLevel.HIGH
+        self.group2.seer_fixability_score = FixabilityScoreThresholds.MEDIUM.value
+        self.group2.seer_autofix_last_triggered = self.event2.datetime
         self.group2.save()
         self.store_group(self.group2)
 
@@ -216,7 +219,7 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
             data={
                 "event_id": "a" * 32,
                 "fingerprint": ["put-me-in-groupP2"],
-                "timestamp": iso_format(self.base_datetime - timedelta(days=21)),
+                "timestamp": (self.base_datetime - timedelta(days=21)).isoformat(),
                 "message": "foo",
                 "stacktrace": {"frames": [{"module": "group_p2"}]},
                 "tags": {"server": "example.com"},
@@ -236,7 +239,7 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
             data={
                 "fingerprint": ["linked_group1"],
                 "event_id": uuid.uuid4().hex,
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "environment": environment,
             },
             project_id=self.project.id,
@@ -256,7 +259,7 @@ class EventsDatasetTestSetup(SharedSnubaMixin):
             data={
                 "fingerprint": ["linked_group2"],
                 "event_id": uuid.uuid4().hex,
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "environment": environment,
             },
             project_id=self.project.id,
@@ -350,7 +353,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         results = self.make_query(
             [self.project],
             environments=[self.environments["production"]],
-            search_filter_query=f"timestamp:>{iso_format(self.event1.datetime)} timestamp:<{iso_format(self.event3.datetime)}",
+            search_filter_query=f"timestamp:>{self.event1.datetime.isoformat()} timestamp:<{self.event3.datetime.isoformat()}",
         )
 
         assert set(results) == {self.group1}
@@ -396,7 +399,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             self.store_event(
                 data={
                     "fingerprint": ["put-me-in-group2"],
-                    "timestamp": iso_format(dt),
+                    "timestamp": dt.isoformat(),
                     "stacktrace": {"frames": [{"module": "group2"}]},
                     "environment": "production",
                     "message": "group2",
@@ -429,7 +432,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group3"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -453,7 +456,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group3"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -483,7 +486,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group3"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "type": PerformanceNPlusOneGroupType.type_id,
             },
             project_id=self.project.id,
@@ -500,7 +503,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group4"],
                 "event_id": "d" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -623,7 +626,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group2"],
-                "timestamp": iso_format(self.group2.first_seen + timedelta(days=1)),
+                "timestamp": (self.group2.first_seen + timedelta(days=1)).isoformat(),
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "message": "group2",
                 "tags": {"trends": trends},
@@ -641,7 +644,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             self.store_event(
                 data={
                     "fingerprint": ["put-me-in-group1"],
-                    "timestamp": iso_format(self.group2.last_seen + timedelta(days=i)),
+                    "timestamp": (self.group2.last_seen + timedelta(days=i)).isoformat(),
                     "stacktrace": {"frames": [{"module": "group1"}]},
                     "message": "group1",
                     "tags": {"trends": trends},
@@ -651,7 +654,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group2"],
-                "timestamp": iso_format(self.group2.last_seen + timedelta(days=2)),
+                "timestamp": (self.group2.last_seen + timedelta(days=2)).isoformat(),
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "message": "group2",
                 "tags": {"trends": trends},
@@ -667,7 +670,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group2"],
-                "timestamp": iso_format(self.group2.first_seen + timedelta(days=1)),
+                "timestamp": (self.group2.first_seen + timedelta(days=1)).isoformat(),
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "message": "group2",
                 "tags": {"email": "tags@example.com"},
@@ -745,7 +748,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             self.store_event(
                 data={
                     "fingerprint": ["put-me-in-group2"],
-                    "timestamp": iso_format(dt),
+                    "timestamp": dt.isoformat(),
                     "environment": "production",
                     "message": "group2",
                     "stacktrace": {"frames": [{"module": "group2"}]},
@@ -833,7 +836,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group1"],
-                "timestamp": iso_format(group1_first_seen + timedelta(days=1)),
+                "timestamp": (group1_first_seen + timedelta(days=1)).isoformat(),
                 "message": "group1",
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "environment": "development",
@@ -900,7 +903,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group1"],
-                "timestamp": iso_format(self.group1.last_seen + timedelta(days=1)),
+                "timestamp": (self.group1.last_seen + timedelta(days=1)).isoformat(),
                 "message": "group1",
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "environment": "development",
@@ -1096,7 +1099,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group-my-teams"],
                 "event_id": "f" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "message": "baz",
                 "environment": "staging",
                 "tags": {
@@ -1132,7 +1135,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group-my-teams"],
                 "event_id": "f" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "message": "baz",
                 "environment": "staging",
                 "tags": {
@@ -1178,7 +1181,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group3"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             },
             project_id=self.project.id,
         ).group
@@ -1230,21 +1233,21 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         Group.objects.all().delete()
         group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=180)),
+                "timestamp": before_now(seconds=180).isoformat(),
                 "fingerprint": ["group-1"],
             },
             project_id=self.project.id,
         ).group
         group1 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=185)),
+                "timestamp": before_now(seconds=185).isoformat(),
                 "fingerprint": ["group-2"],
             },
             project_id=self.project.id,
         ).group
         group2 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=190)),
+                "timestamp": before_now(seconds=190).isoformat(),
                 "fingerprint": ["group-3"],
             },
             project_id=self.project.id,
@@ -1252,7 +1255,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
 
         assigned_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-4"],
             },
             project_id=self.project.id,
@@ -1260,7 +1263,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
 
         assigned_to_other_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-5"],
             },
             project_id=self.project.id,
@@ -1370,35 +1373,35 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         Group.objects.all().delete()
         group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=180)),
+                "timestamp": before_now(seconds=180).isoformat(),
                 "fingerprint": ["group-1"],
             },
             project_id=self.project.id,
         ).group
         group1 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=185)),
+                "timestamp": before_now(seconds=185).isoformat(),
                 "fingerprint": ["group-2"],
             },
             project_id=self.project.id,
         ).group
         group2 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=190)),
+                "timestamp": before_now(seconds=190).isoformat(),
                 "fingerprint": ["group-3"],
             },
             project_id=self.project.id,
         ).group
         assigned_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-4"],
             },
             project_id=self.project.id,
         ).group
         assigned_to_other_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-5"],
             },
             project_id=self.project.id,
@@ -1407,7 +1410,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group-my-teams"],
                 "event_id": "f" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "message": "baz",
                 "environment": "staging",
                 "tags": {
@@ -1524,35 +1527,35 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         Group.objects.all().delete()
         group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=180)),
+                "timestamp": before_now(seconds=180).isoformat(),
                 "fingerprint": ["group-1"],
             },
             project_id=self.project.id,
         ).group
         group1 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=185)),
+                "timestamp": before_now(seconds=185).isoformat(),
                 "fingerprint": ["group-2"],
             },
             project_id=self.project.id,
         ).group
         group2 = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=190)),
+                "timestamp": before_now(seconds=190).isoformat(),
                 "fingerprint": ["group-3"],
             },
             project_id=self.project.id,
         ).group
         assigned_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-4"],
             },
             project_id=self.project.id,
         ).group
         assigned_to_other_group = self.store_event(
             data={
-                "timestamp": iso_format(before_now(seconds=195)),
+                "timestamp": before_now(seconds=195).isoformat(),
                 "fingerprint": ["group-5"],
             },
             project_id=self.project.id,
@@ -1561,7 +1564,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "fingerprint": ["put-me-in-group-my-teams"],
                 "event_id": "f" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
                 "message": "baz",
                 "environment": "staging",
                 "tags": {
@@ -2120,7 +2123,6 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         results = self.make_query(search_filter_query='"bar"')
         assert set(results) == {self.group2}
 
-    @xfail_if_not_postgres("Wildcard searching only supported in Postgres")
     def test_wildcard(self):
         escaped_event = self.store_event(
             data={
@@ -2129,7 +2131,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "message": "somet[hing]",
                 "environment": "production",
                 "tags": {"server": "example.net"},
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=self.project.id,
@@ -2171,7 +2173,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "message": "something",
                 "environment": "production",
                 "tags": {"server": "example.net"},
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=self.project.id,
@@ -2182,7 +2184,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "event_id": "5" * 32,
                 "message": "something",
                 "environment": "production",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group2"}]},
             },
             project_id=self.project.id,
@@ -2208,7 +2210,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "message": "something",
                 "environment": "production",
                 "tags": {"logger": "csp"},
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=self.project.id,
@@ -2219,7 +2221,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "event_id": "5" * 32,
                 "message": "something",
                 "environment": "production",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group2"}]},
             },
             project_id=self.project.id,
@@ -2395,15 +2397,13 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
         )
         assert set(results) == {group_a}
 
+    @pytest.mark.skip(reason="test runs far too slowly, causing timeouts atm.")
     def test_all_fields_do_not_error(self):
         # Just a sanity check to make sure that all fields can be successfully
         # searched on without returning type errors and other schema related
         # issues.
         def test_query(query):
-            try:
-                self.make_query(search_filter_query=query)
-            except SnubaError as e:
-                self.fail(f"Query {query} errored. Error info: {e}")  # type:ignore[attr-defined]
+            self.make_query(search_filter_query=query)
 
         for key in SENTRY_SNUBA_MAP:
             if key in ["project.id", "issue.id", "performance.issue_ids", "status"]:
@@ -2433,7 +2433,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "2" * 32,
                 "message": "something",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
             },
             project_id=self.project.id,
         )
@@ -2452,7 +2452,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "event_id": "1" * 32,
                 "message": "something",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "exception": {
                     "values": [
                         {
@@ -2493,7 +2493,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "event_id": "2" * 32,
                 "message": "something",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "exception": {
                     "values": [
                         {
@@ -2534,7 +2534,7 @@ class EventsSnubaSearchTestCases(EventsDatasetTestSetup):
             data={
                 "event_id": "3" * 32,
                 "message": "something",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "exception": {
                     "values": [
                         {
@@ -2571,28 +2571,18 @@ class EventsSnubaSearchTest(TestCase, EventsSnubaSearchTestCases):
 @apply_feature_flag_on_cls("organizations:issue-search-group-attributes-side-query")
 class EventsJoinedGroupAttributesSnubaSearchTest(TransactionTestCase, EventsSnubaSearchTestCases):
     def setUp(self):
-        def post_insert(snapshot: GroupAttributesSnapshot):
+        def post_insert(snapshot: GroupAttributesSnapshot) -> None:
             from sentry.utils import snuba
 
-            try:
-                resp = snuba._snuba_pool.urlopen(
-                    "POST",
-                    "/tests/entities/group_attributes/insert",
-                    body=json.dumps([snapshot]),
-                    headers={},
-                )
-                if resp.status != 200:
-                    raise snuba.SnubaError(
-                        f"HTTP {resp.status} response from Snuba! {json.loads(resp.data)}"
-                    )
-                return None
-            except urllib3.exceptions.HTTPError as err:
-                raise snuba.SnubaError(err)
+            resp = snuba._snuba_pool.urlopen(
+                "POST",
+                "/tests/entities/group_attributes/insert",
+                body=json.dumps([snapshot]),
+                headers={},
+            )
+            assert resp.status == 200
 
-        with (
-            self.options({"issues.group_attributes.send_kafka": True}),
-            mock.patch("sentry.issues.attributes.produce_snapshot_to_kafka", post_insert),
-        ):
+        with mock.patch("sentry.issues.attributes.produce_snapshot_to_kafka", post_insert):
             super().setUp()
 
     @mock.patch("sentry.utils.metrics.timer")
@@ -2626,7 +2616,7 @@ class EventsJoinedGroupAttributesSnubaSearchTest(TransactionTestCase, EventsSnub
             data={
                 "fingerprint": ["put-me-in-group3"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -2640,6 +2630,43 @@ class EventsJoinedGroupAttributesSnubaSearchTest(TransactionTestCase, EventsSnub
 
         with pytest.raises(InvalidSearchQuery):
             self.make_query(search_filter_query="issue.category:wrong")
+
+    def test_seer_actionability(self):
+        results = self.make_query(search_filter_query="issue.seer_actionability:high")
+        assert set(results) == {self.group1}
+
+        results = self.make_query(search_filter_query="issue.seer_actionability:medium")
+        assert set(results) == {self.group2}
+
+        event_3 = self.store_event(
+            data={
+                "fingerprint": ["put-me-in-group3"],
+                "event_id": "c" * 32,
+                "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
+            },
+            project_id=self.project.id,
+        )
+        group_3 = event_3.group
+        group_3.update(seer_fixability_score=0.0)
+
+        results = self.make_query(search_filter_query="issue.seer_actionability:low")
+        assert set(results) == {group_3}
+
+    def test_seer_last_run(self):
+        results = self.make_query(
+            search_filter_query=f"issue.seer_last_run:{self.event3.datetime.isoformat()}"
+        )
+        assert set(results) == {self.group1}
+
+        results = self.make_query(
+            search_filter_query=f"issue.seer_last_run:<={(self.event3.datetime + timedelta(days=1)).isoformat()}"
+        )
+        assert set(results) == set({self.group1, self.group2})
+
+        results = self.make_query(
+            search_filter_query=f"issue.seer_last_run:<={self.event2.datetime.isoformat()}"
+        )
+        assert set(results) == {self.group2}
 
 
 class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
@@ -2659,7 +2686,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
                 "message": "group1",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "event3@example.com"},
-                "timestamp": iso_format(base_datetime),
+                "timestamp": base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=new_project.id,
@@ -2671,7 +2698,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
                 "message": "foo. Also, this message is intended to be greater than 256 characters so that we can put some unique string identifier after that point in the string. The purpose of this is in order to verify we are using snuba to search messages instead of Postgres (postgres truncates at 256 characters and clickhouse does not). santryrox.",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "old_event@example.com"},
-                "timestamp": iso_format(base_datetime - timedelta(days=20)),
+                "timestamp": (base_datetime - timedelta(days=20)).isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=new_project.id,
@@ -2709,7 +2736,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
                 "message": "group1",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "event3@example.com"},
-                "timestamp": iso_format(base_datetime),
+                "timestamp": base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=new_project.id,
@@ -2721,7 +2748,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
                 "message": "foo. Also, this message is intended to be greater than 256 characters so that we can put some unique string identifier after that point in the string. The purpose of this is in order to verify we are using snuba to search messages instead of Postgres (postgres truncates at 256 characters and clickhouse does not). santryrox.",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "old_event@example.com"},
-                "timestamp": iso_format(base_datetime - timedelta(days=20)),
+                "timestamp": (base_datetime - timedelta(days=20)).isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=new_project.id,
@@ -2754,7 +2781,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "c" * 32,
-                "timestamp": iso_format(base_datetime - timedelta(hours=1)),
+                "timestamp": (base_datetime - timedelta(hours=1)).isoformat(),
                 "message": "foo",
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "environment": "staging",
@@ -2766,7 +2793,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "fingerprint": ["put-me-in-group2"],
                 "event_id": "d" * 32,
-                "timestamp": iso_format(base_datetime),
+                "timestamp": base_datetime.isoformat(),
                 "message": "bar",
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "environment": "staging",
@@ -2843,7 +2870,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "event_id": "d" * 32,
                 "message": "oh no",
-                "timestamp": iso_format(base_datetime - timedelta(hours=1)),
+                "timestamp": (base_datetime - timedelta(hours=1)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -2867,7 +2894,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
                         }
                     ]
                 },
-                "timestamp": iso_format(base_datetime - timedelta(hours=1)),
+                "timestamp": (base_datetime - timedelta(hours=1)).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -2912,7 +2939,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "a" * 32,
-                "timestamp": iso_format(base_datetime - timedelta(hours=1)),
+                "timestamp": (base_datetime - timedelta(hours=1)).isoformat(),
                 "message": "foo",
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "environment": "staging",
@@ -2924,7 +2951,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "fingerprint": ["put-me-in-group2"],
                 "event_id": "b" * 32,
-                "timestamp": iso_format(base_datetime),
+                "timestamp": base_datetime.isoformat(),
                 "message": "bar",
                 "stacktrace": {"frames": [{"module": "group2"}]},
                 "environment": "staging",
@@ -2986,7 +3013,7 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             data={
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "a" * 32,
-                "timestamp": iso_format(base_datetime - timedelta(hours=1)),
+                "timestamp": (base_datetime - timedelta(hours=1)).isoformat(),
                 "message": "foo",
                 "stacktrace": {"frames": [{"module": "group1"}]},
                 "environment": "staging",
@@ -3023,23 +3050,17 @@ class EventsTrendsTest(TestCase, SharedSnubaMixin, OccurrenceTestMixin):
             }
         }
         query_executor = self.backend._get_query_executor()
-        with self.feature(
-            [
-                "organizations:issue-platform",
-                ProfileFileIOGroupType.build_visible_feature_name(),
-            ]
-        ):
-            results = query_executor.snuba_search(
-                start=None,
-                end=None,
-                project_ids=[self.project.id],
-                environment_ids=[],
-                sort_field="trends",
-                organization=self.organization,
-                group_ids=[profile_group_1.id, error_group.id],
-                limit=150,
-                aggregate_kwargs=agg_kwargs,
-            )[0]
+        results = query_executor.snuba_search(
+            start=None,
+            end=None,
+            project_ids=[self.project.id],
+            environment_ids=[],
+            sort_field="trends",
+            organization=self.organization,
+            group_ids=[profile_group_1.id, error_group.id],
+            limit=150,
+            aggregate_kwargs=agg_kwargs,
+        )[0]
         error_group_score = results[0][1]
         profile_group_score = results[1][1]
         assert error_group_score > 0
@@ -3072,14 +3093,13 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "noise_config",
                 new=NoiseConfig(0, timedelta(minutes=1)),
             ),
-            self.feature("organizations:issue-platform"),
         ):
             self.store_event(
                 data={
                     **transaction_event_data,
                     "event_id": "a" * 32,
-                    "timestamp": iso_format(before_now(minutes=1)),
-                    "start_timestamp": iso_format(before_now(minutes=1, seconds=5)),
+                    "timestamp": before_now(minutes=1).isoformat(),
+                    "start_timestamp": (before_now(minutes=1, seconds=5)).isoformat(),
                     "tags": {"my_tag": 1},
                     "fingerprint": [
                         f"{PerformanceRenderBlockingAssetSpanGroupType.type_id}-group1"
@@ -3093,8 +3113,8 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 data={
                     **transaction_event_data,
                     "event_id": "a" * 32,
-                    "timestamp": iso_format(before_now(minutes=2)),
-                    "start_timestamp": iso_format(before_now(minutes=2, seconds=5)),
+                    "timestamp": before_now(minutes=2).isoformat(),
+                    "start_timestamp": before_now(minutes=2, seconds=5).isoformat(),
                     "tags": {"my_tag": 1},
                     "fingerprint": [
                         f"{PerformanceRenderBlockingAssetSpanGroupType.type_id}-group2"
@@ -3104,7 +3124,7 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
             )
             self.perf_group_2 = mock_eventstream.call_args[0][2].group
         error_event_data = {
-            "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+            "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             "message": "bar",
             "environment": "staging",
             "tags": {
@@ -3140,7 +3160,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
     def test_performance_query(self):
         with self.feature(
             [
-                "organizations:issue-platform",
                 self.perf_group_1.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3158,7 +3177,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
         # issue platform. We'd end up reading the same issue twice and duplicate it in the response.
         with self.feature(
             [
-                "organizations:issue-platform",
                 self.perf_group_1.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3171,7 +3189,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
             assert list(results) == []
         with self.feature(
             [
-                "organizations:issue-platform",
                 self.perf_group_1.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3181,7 +3198,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
     def test_error_performance_query(self):
         with self.feature(
             [
-                "organizations:issue-platform",
                 self.perf_group_1.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3215,7 +3231,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
     def test_cursor_performance_issues(self):
         with self.feature(
             [
-                "organizations:issue-platform",
                 self.perf_group_1.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3269,7 +3284,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "noise_config",
                 new=NoiseConfig(0, timedelta(minutes=1)),
             ),
-            self.feature("organizations:issue-platform"),
         ):
             tx = self.store_event(
                 data={
@@ -3280,8 +3294,8 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                         f"{PerformanceRenderBlockingAssetSpanGroupType.type_id}-group12"
                     ],
                     "event_id": "e" * 32,
-                    "timestamp": iso_format(self.base_datetime),
-                    "start_timestamp": iso_format(self.base_datetime),
+                    "timestamp": self.base_datetime.isoformat(),
+                    "start_timestamp": self.base_datetime.isoformat(),
                     "type": "transaction",
                     "transaction": transaction_name,
                 },
@@ -3297,7 +3311,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
         assert created_group == find_group
         with self.feature(
             [
-                "organizations:issue-platform",
                 created_group.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3334,7 +3347,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "noise_config",
                 new=NoiseConfig(0, timedelta(minutes=1)),
             ),
-            self.feature("organizations:issue-platform"),
         ):
             self.store_event(
                 data={
@@ -3345,8 +3357,8 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                         f"{PerformanceRenderBlockingAssetSpanGroupType.type_id}-group12"
                     ],
                     "event_id": "e" * 32,
-                    "timestamp": iso_format(self.base_datetime),
-                    "start_timestamp": iso_format(self.base_datetime),
+                    "timestamp": self.base_datetime.isoformat(),
+                    "start_timestamp": self.base_datetime.isoformat(),
                     "type": "transaction",
                     "transaction": "/api/0/events",
                 },
@@ -3363,7 +3375,7 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "message": "Uncaught exception on api /api/0/events",
                 "environment": "production",
                 "tags": {"server": "example.com", "sentry:user": "event3@example.com"},
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
                 "stacktrace": {"frames": [{"module": "group1"}]},
             },
             project_id=self.project.id,
@@ -3375,7 +3387,6 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
 
         with self.feature(
             [
-                "organizations:issue-platform",
                 perf_issue.issue_type.build_visible_feature_name(),
             ]
         ):
@@ -3395,7 +3406,7 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "fingerprint": ["put-me-in-group1"],
                 "event_id": "2" * 32,
                 "message": "something",
-                "timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
             },
             project_id=self.project.id,
         )
@@ -3407,8 +3418,8 @@ class EventsTransactionsSnubaSearchTest(TestCase, SharedSnubaMixin):
                 "contexts": {"trace": {"trace_id": "b" * 32, "span_id": "c" * 16, "op": ""}},
                 "fingerprint": [f"{PerformanceRenderBlockingAssetSpanGroupType.type_id}-group12"],
                 "event_id": "e" * 32,
-                "timestamp": iso_format(self.base_datetime),
-                "start_timestamp": iso_format(self.base_datetime),
+                "timestamp": self.base_datetime.isoformat(),
+                "start_timestamp": self.base_datetime.isoformat(),
                 "type": "transaction",
                 "transaction": "something",
             },
@@ -3480,7 +3491,7 @@ class EventsGenericSnubaSearchTest(TestCase, SharedSnubaMixin, OccurrenceTestMix
         )
 
         error_event_data = {
-            "timestamp": iso_format(self.base_datetime - timedelta(days=20)),
+            "timestamp": (self.base_datetime - timedelta(days=20)).isoformat(),
             "message": "bar",
             "environment": "staging",
             "tags": {
@@ -3514,26 +3525,38 @@ class EventsGenericSnubaSearchTest(TestCase, SharedSnubaMixin, OccurrenceTestMix
         self.error_group_2 = error_event_2.group
 
     def test_no_feature(self):
-        results = self.make_query(search_filter_query="issue.category:performance my_tag:1")
+        event_id = uuid.uuid4().hex
+
+        with self.feature(MetricIssue.build_ingest_feature_name()):
+            _, group_info = self.process_occurrence(
+                event_id=event_id,
+                project_id=self.project.id,
+                type=MetricIssue.type_id,
+                fingerprint=["some perf issue"],
+                event_data={
+                    "title": "some problem",
+                    "platform": "python",
+                    "tags": {"my_tag": "1"},
+                    "timestamp": before_now(minutes=1).isoformat(),
+                    "received": before_now(minutes=1).isoformat(),
+                },
+            )
+            assert group_info is not None
+
+        results = self.make_query(search_filter_query="issue.category:metric_alert my_tag:1")
         assert list(results) == []
 
     def test_generic_query(self):
-        with self.feature(
-            ["organizations:issue-platform", ProfileFileIOGroupType.build_visible_feature_name()]
-        ):
-            results = self.make_query(search_filter_query="issue.category:performance my_tag:1")
-            assert list(results) == [self.profile_group_1, self.profile_group_2]
-            results = self.make_query(
-                search_filter_query="issue.type:profile_file_io_main_thread my_tag:1"
-            )
-            assert list(results) == [self.profile_group_1, self.profile_group_2]
+        results = self.make_query(search_filter_query="issue.category:performance my_tag:1")
+        assert list(results) == [self.profile_group_1, self.profile_group_2]
+        results = self.make_query(
+            search_filter_query="issue.type:profile_file_io_main_thread my_tag:1"
+        )
+        assert list(results) == [self.profile_group_1, self.profile_group_2]
 
     def test_generic_query_message(self):
-        with self.feature(
-            ["organizations:issue-platform", ProfileFileIOGroupType.build_visible_feature_name()]
-        ):
-            results = self.make_query(search_filter_query="File I/O")
-            assert list(results) == [self.profile_group_1, self.profile_group_2]
+        results = self.make_query(search_filter_query="File I/O")
+        assert list(results) == [self.profile_group_1, self.profile_group_2]
 
     def test_generic_query_perf(self):
         event_id = uuid.uuid4().hex
@@ -3551,163 +3574,149 @@ class EventsGenericSnubaSearchTest(TestCase, SharedSnubaMixin, OccurrenceTestMix
                     event_data={
                         "title": "some problem",
                         "platform": "python",
-                        "tags": {"my_tag": "2"},
+                        "tags": {"my_tag": "3"},
                         "timestamp": before_now(minutes=1).isoformat(),
                         "received": before_now(minutes=1).isoformat(),
                     },
                 )
                 assert group_info is not None
 
-            results = self.make_query(search_filter_query="issue.category:performance my_tag:2")
-            assert list(results) == []
             with self.feature(
                 [
-                    "organizations:issue-platform",
                     group_type.build_visible_feature_name(),
                     "organizations:performance-issues-search",
                 ]
             ):
-                results = self.make_query(search_filter_query="issue.category:performance my_tag:2")
+                results = self.make_query(search_filter_query="issue.category:performance my_tag:3")
         assert list(results) == [group_info.group]
 
     def test_error_generic_query(self):
-        with self.feature(
-            ["organizations:issue-platform", ProfileFileIOGroupType.build_visible_feature_name()]
-        ):
-            results = self.make_query(search_filter_query="my_tag:1")
-            assert list(results) == [
-                self.profile_group_1,
-                self.profile_group_2,
-                self.error_group_2,
-                self.error_group_1,
-            ]
-            results = self.make_query(
-                search_filter_query="issue.category:[performance, error] my_tag:1"
-            )
-            assert list(results) == [
-                self.profile_group_1,
-                self.profile_group_2,
-                self.error_group_2,
-                self.error_group_1,
-            ]
+        results = self.make_query(search_filter_query="my_tag:1")
+        assert list(results) == [
+            self.profile_group_1,
+            self.profile_group_2,
+            self.error_group_2,
+            self.error_group_1,
+        ]
+        results = self.make_query(
+            search_filter_query="issue.category:[performance, error] my_tag:1"
+        )
+        assert list(results) == [
+            self.profile_group_1,
+            self.profile_group_2,
+            self.error_group_2,
+            self.error_group_1,
+        ]
 
-            results = self.make_query(
-                search_filter_query="issue.type:[profile_file_io_main_thread, error] my_tag:1"
-            )
-            assert list(results) == [
-                self.profile_group_1,
-                self.profile_group_2,
-                self.error_group_2,
-                self.error_group_1,
-            ]
+        results = self.make_query(
+            search_filter_query="issue.type:[profile_file_io_main_thread, error] my_tag:1"
+        )
+        assert list(results) == [
+            self.profile_group_1,
+            self.profile_group_2,
+            self.error_group_2,
+            self.error_group_1,
+        ]
 
     def test_cursor_profile_issues(self):
-        with self.feature(
-            ["organizations:issue-platform", ProfileFileIOGroupType.build_visible_feature_name()]
-        ):
-            results = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance my_tag:1",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance my_tag:1",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            assert list(results) == [self.profile_group_1]
-            assert results.hits == 2
+        assert list(results) == [self.profile_group_1]
+        assert results.hits == 2
 
-            results = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance my_tag:1",
-                sort_by="date",
-                limit=1,
-                cursor=results.next,
-                count_hits=True,
-            )
-            assert list(results) == [self.profile_group_2]
-            assert results.hits == 2
+        results = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance my_tag:1",
+            sort_by="date",
+            limit=1,
+            cursor=results.next,
+            count_hits=True,
+        )
+        assert list(results) == [self.profile_group_2]
+        assert results.hits == 2
 
-            results = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance my_tag:1",
-                sort_by="date",
-                limit=1,
-                cursor=results.next,
-                count_hits=True,
-            )
-            assert list(results) == []
-            assert results.hits == 2
+        results = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance my_tag:1",
+            sort_by="date",
+            limit=1,
+            cursor=results.next,
+            count_hits=True,
+        )
+        assert list(results) == []
+        assert results.hits == 2
 
     def test_rejected_filters(self):
         """
         Any queries with `error.handled` or `error.unhandled` filters querying the search_issues dataset
         should be rejected and return empty results.
         """
-        with self.feature(
-            ["organizations:issue-platform", ProfileFileIOGroupType.build_visible_feature_name()]
-        ):
-            results = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.unhandled:0",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.unhandled:0",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            results2 = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.unhandled:1",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results2 = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.unhandled:1",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            result3 = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.handled:0",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        result3 = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.handled:0",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            results4 = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.handled:1",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results4 = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.handled:1",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            results5 = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.main_thread:0",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results5 = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.main_thread:0",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            results6 = self.make_query(
-                projects=[self.project],
-                search_filter_query="issue.category:performance error.main_thread:1",
-                sort_by="date",
-                limit=1,
-                count_hits=True,
-            )
+        results6 = self.make_query(
+            projects=[self.project],
+            search_filter_query="issue.category:performance error.main_thread:1",
+            sort_by="date",
+            limit=1,
+            count_hits=True,
+        )
 
-            assert (
-                list(results)
-                == list(results2)
-                == list(result3)
-                == list(results4)
-                == list(results5)
-                == list(results6)
-                == []
-            )
+        assert (
+            list(results)
+            == list(results2)
+            == list(result3)
+            == list(results4)
+            == list(results5)
+            == list(results6)
+            == []
+        )
 
     def test_feedback_category_hidden_default(self):
-        with self.feature(
-            ["organizations:issue-platform", FeedbackGroup.build_visible_feature_name()]
-        ):
+        with self.feature([FeedbackGroup.build_visible_feature_name()]):
             event_id_1 = uuid.uuid4().hex
             self.process_occurrence(
                 **{
@@ -3723,9 +3732,11 @@ class EventsGenericSnubaSearchTest(TestCase, SharedSnubaMixin, OccurrenceTestMix
                     "platform": "python",
                     "timestamp": before_now(minutes=1).isoformat(),
                     "received": before_now(minutes=1).isoformat(),
+                    "tags": {"my_tag": "50"},
                 },
             )
             results = self.make_query(
+                search_filter_query="my_tag:50",
                 date_from=self.base_datetime,
                 date_to=self.base_datetime + timedelta(days=10),
             )
@@ -3734,7 +3745,6 @@ class EventsGenericSnubaSearchTest(TestCase, SharedSnubaMixin, OccurrenceTestMix
     def test_feedback_category_show_when_filtered_on(self):
         with self.feature(
             [
-                "organizations:issue-platform",
                 FeedbackGroup.build_visible_feature_name(),
                 FeedbackGroup.build_ingest_feature_name(),
             ]

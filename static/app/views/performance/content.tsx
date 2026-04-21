@@ -1,5 +1,4 @@
 import {useEffect, useRef, useState} from 'react';
-import type {InjectedRouter} from 'react-router';
 import * as Sentry from '@sentry/react';
 import type {Location} from 'history';
 import isEqual from 'lodash/isEqual';
@@ -9,7 +8,9 @@ import PageFiltersContainer from 'sentry/components/organizations/pageFilters/co
 import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
 import {t} from 'sentry/locale';
-import type {PageFilters, Project} from 'sentry/types';
+import type {PageFilters} from 'sentry/types/core';
+import type {InjectedRouter} from 'sentry/types/legacyReactRouter';
+import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {browserHistory} from 'sentry/utils/browserHistory';
 import type {MEPState} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
@@ -17,6 +18,7 @@ import {
   canUseMetricsData,
   METRIC_SEARCH_SETTING_PARAM,
 } from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
+import {PageAlertProvider} from 'sentry/utils/performance/contexts/pageAlert';
 import {PerformanceEventViewProvider} from 'sentry/utils/performance/contexts/performanceEventViewContext';
 import useRouteAnalyticsEventNames from 'sentry/utils/routeAnalytics/useRouteAnalyticsEventNames';
 import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
@@ -27,13 +29,9 @@ import useProjects from 'sentry/utils/useProjects';
 import withPageFilters from 'sentry/utils/withPageFilters';
 
 import {getLandingDisplayFromParam} from './landing/utils';
-import {generatePerformanceEventView, getDefaultStatsPeriod} from './data';
+import {DEFAULT_STATS_PERIOD, generatePerformanceEventView} from './data';
 import {PerformanceLanding} from './landing';
-import {
-  addRoutePerformanceContext,
-  getSelectedProjectPlatforms,
-  handleTrendsClick,
-} from './utils';
+import {addRoutePerformanceContext, getSelectedProjectPlatforms} from './utils';
 
 type Props = {
   location: Location;
@@ -49,7 +47,7 @@ type State = {
 function PerformanceContent({selection, location, demoMode, router}: Props) {
   const api = useApi();
   const organization = useOrganization();
-  const {projects} = useProjects();
+  const {projects, reloadProjects} = useProjects();
   const mounted = useRef(false);
   const previousDateTime = usePrevious(selection.datetime);
   const [state, setState] = useState<State>({error: undefined});
@@ -107,6 +105,16 @@ function PerformanceContent({selection, location, demoMode, router}: Props) {
     tab: getLandingDisplayFromParam(location)?.field,
   });
 
+  // Refetch the project metadata if the selected project does not have performance data, because
+  // we may have received performance data (and subsequently updated `Project.firstTransactionEvent`)
+  // after the initial project fetch.
+  useEffect(() => {
+    if (onboardingProject) {
+      reloadProjects();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboardingProject?.id]);
+
   useEffect(() => {
     if (!mounted.current) {
       loadOrganizationTags(api, organization.slug, selection);
@@ -161,36 +169,31 @@ function PerformanceContent({selection, location, demoMode, router}: Props) {
   return (
     <SentryDocumentTitle title={t('Performance')} orgSlug={organization.slug}>
       <PerformanceEventViewProvider value={{eventView}}>
-        <PageFiltersContainer
-          defaultSelection={{
-            datetime: {
-              start: null,
-              end: null,
-              utc: false,
-              period: getDefaultStatsPeriod(organization),
-            },
-          }}
-        >
-          <PerformanceLanding
-            router={router}
-            eventView={eventView}
-            setError={setError}
-            handleSearch={handleSearch}
-            handleTrendsClick={() =>
-              handleTrendsClick({
-                location,
-                organization,
-                projectPlatforms: getSelectedProjectPlatforms(location, projects),
-              })
-            }
-            onboardingProject={onboardingProject}
-            organization={organization}
-            location={location}
-            projects={projects}
-            selection={selection}
-            withStaticFilters={withStaticFilters}
-          />
-        </PageFiltersContainer>
+        <PageAlertProvider>
+          <PageFiltersContainer
+            defaultSelection={{
+              datetime: {
+                start: null,
+                end: null,
+                utc: false,
+                period: DEFAULT_STATS_PERIOD,
+              },
+            }}
+          >
+            <PerformanceLanding
+              router={router}
+              eventView={eventView}
+              setError={setError}
+              handleSearch={handleSearch}
+              onboardingProject={onboardingProject}
+              organization={organization}
+              location={location}
+              projects={projects}
+              selection={selection}
+              withStaticFilters={withStaticFilters}
+            />
+          </PageFiltersContainer>
+        </PageAlertProvider>
       </PerformanceEventViewProvider>
     </SentryDocumentTitle>
   );

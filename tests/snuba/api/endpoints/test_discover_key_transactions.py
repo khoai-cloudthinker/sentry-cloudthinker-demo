@@ -26,8 +26,9 @@ class TeamKeyTransactionTestBase(APITestCase, SnubaTestCase):
 
 
 class ClientCallable(Protocol):
-    def __call__(self, url: str, data: dict[str, Any], format: str, **kwargs: Any) -> HttpResponse:
-        ...
+    def __call__(
+        self, url: str, data: dict[str, Any], format: str, **kwargs: Any
+    ) -> HttpResponse: ...
 
 
 class TeamKeyTransactionTest(TeamKeyTransactionTestBase):
@@ -885,7 +886,7 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             response = self.client.get(
                 reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
                 data={
-                    "project": [project.id],
+                    "project": [str(project.id)],
                     "team": ["myteams"],
                 },
                 format="json",
@@ -906,7 +907,7 @@ class TeamKeyTransactionListTest(TeamKeyTransactionTestBase):
             response = self.client.get(
                 reverse("sentry-api-0-organization-key-transactions-list", args=[org.slug]),
                 data={
-                    "project": [project.id],
+                    "project": [str(project.id)],
                     "team": ["myteams"],
                     "cursor": links["next"]["cursor"],
                 },

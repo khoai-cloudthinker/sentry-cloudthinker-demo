@@ -8,12 +8,12 @@ from django.urls import reverse
 from sentry import options
 from sentry.api.utils import generate_region_url
 from sentry.auth import superuser
+from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
+from sentry.deletions.tasks.scheduled import run_deletion
 from sentry.models.apitoken import ApiToken
 from sentry.models.organization import Organization, OrganizationStatus
 from sentry.models.organizationmember import OrganizationMember
-from sentry.models.scheduledeletion import RegionScheduledDeletion
 from sentry.silo.base import SiloMode
-from sentry.tasks.deletion.scheduled import run_deletion
 from sentry.testutils.cases import TestCase
 from sentry.testutils.helpers.options import override_options
 from sentry.testutils.silo import assume_test_silo_mode, create_test_regions, region_silo_test
@@ -82,6 +82,61 @@ class RobotsTxtTest(TestCase):
         assert resp.status_code == 200
         assert resp["Content-Type"] == "text/plain"
 
+    def test_self_hosted_mode(self):
+        with override_settings(SENTRY_MODE="self_hosted"):
+            response = self.client.get("/robots.txt")
+
+        assert response.status_code == 200
+        assert (
+            response.content
+            == b"""User-agent: *
+Disallow: /
+"""
+        )
+        assert response["Content-Type"] == "text/plain"
+
+    def test_saas_mode(self):
+        with override_settings(SENTRY_MODE="saas"):
+            response = self.client.get("/robots.txt")
+
+        assert response.status_code == 200
+        assert (
+            response.content
+            == b"""User-agent: *
+Disallow: /api/
+Allow: /
+
+Sitemap: https://sentry.io/sitemap-index.xml
+"""
+        )
+        assert response["Content-Type"] == "text/plain"
+
+    def test_region_domain(self):
+        HTTP_HOST = "us.testserver"
+        response = self.client.get("/robots.txt", HTTP_HOST=HTTP_HOST)
+
+        assert response.status_code == 200
+        assert (
+            response.content
+            == b"""User-agent: *
+Disallow: /
+"""
+        )
+        assert response["Content-Type"] == "text/plain"
+
+    def test_customer_domain(self):
+        HTTP_HOST = "albertos-apples.testserver"
+        response = self.client.get("/robots.txt", HTTP_HOST=HTTP_HOST)
+
+        assert response.status_code == 200
+        assert (
+            response.content
+            == b"""User-agent: *
+Disallow: /
+"""
+        )
+        assert response["Content-Type"] == "text/plain"
+
 
 @region_silo_test(regions=create_test_regions("us", "eu"), include_monolith_run=True)
 class ClientConfigViewTest(TestCase):
@@ -109,7 +164,6 @@ class ClientConfigViewTest(TestCase):
             assert data["features"] == [
                 "organizations:create",
                 "auth:register",
-                "organizations:multi-region-selector",
             ]
 
         with self.options({"auth.allow-registration": False}):
@@ -119,7 +173,6 @@ class ClientConfigViewTest(TestCase):
             data = json.loads(resp.content)
             assert data["features"] == [
                 "organizations:create",
-                "organizations:multi-region-selector",
             ]
 
     def test_org_create_feature(self):
@@ -130,7 +183,6 @@ class ClientConfigViewTest(TestCase):
             data = json.loads(resp.content)
             assert data["features"] == [
                 "organizations:create",
-                "organizations:multi-region-selector",
             ]
 
         with self.feature({"organizations:create": False}):
@@ -138,7 +190,7 @@ class ClientConfigViewTest(TestCase):
             assert resp.status_code == 200
             assert resp["Content-Type"] == "application/json"
             data = json.loads(resp.content)
-            assert data["features"] == ["organizations:multi-region-selector"]
+            assert data["features"] == []
 
     def test_customer_domain_feature(self):
         self.login_as(self.user)
@@ -150,7 +202,7 @@ class ClientConfigViewTest(TestCase):
         assert resp.status_code == 200
         assert resp["Content-Type"] == "application/json"
 
-        with self.feature({"organizations:customer-domains": True}):
+        with self.feature({"system:multi-region": True}):
             resp = self.client.get(self.path)
             assert resp.status_code == 200
             assert resp["Content-Type"] == "application/json"
@@ -158,18 +210,16 @@ class ClientConfigViewTest(TestCase):
             assert data["lastOrganization"] == self.organization.slug
             assert data["features"] == [
                 "organizations:create",
-                "organizations:customer-domains",
-                "organizations:multi-region-selector",
+                "system:multi-region",
             ]
 
-        with self.feature({"organizations:customer-domains": False}):
+        with self.feature({"system:multi-region": False}):
             resp = self.client.get(self.path)
             assert resp.status_code == 200
             assert resp["Content-Type"] == "application/json"
             data = json.loads(resp.content)
             assert data["features"] == [
                 "organizations:create",
-                "organizations:multi-region-selector",
             ]
 
             # Customer domain feature is injected if a customer domain is used.
@@ -177,11 +227,7 @@ class ClientConfigViewTest(TestCase):
             assert resp.status_code == 200
             assert resp["Content-Type"] == "application/json"
             data = json.loads(resp.content)
-            assert data["features"] == [
-                "organizations:create",
-                "organizations:customer-domains",
-                "organizations:multi-region-selector",
-            ]
+            assert data["features"] == ["organizations:create"]
 
     def test_unauthenticated(self):
         resp = self.client.get(self.path)
@@ -191,7 +237,7 @@ class ClientConfigViewTest(TestCase):
         data = json.loads(resp.content)
         assert not data["isAuthenticated"]
         assert data["user"] is None
-        assert data["features"] == ["organizations:create", "organizations:multi-region-selector"]
+        assert data["features"] == ["organizations:create"]
         assert data["customerDomain"] is None
 
     def test_authenticated(self):
@@ -206,7 +252,7 @@ class ClientConfigViewTest(TestCase):
         assert data["isAuthenticated"]
         assert data["user"]
         assert data["user"]["email"] == user.email
-        assert data["features"] == ["organizations:create", "organizations:multi-region-selector"]
+        assert data["features"] == ["organizations:create"]
         assert data["customerDomain"] is None
 
     def _run_test_with_privileges(self, is_superuser: bool, is_staff: bool):
@@ -245,8 +291,7 @@ class ClientConfigViewTest(TestCase):
 
         # Induce last active organization
         with (
-            override_settings(SENTRY_USE_CUSTOMER_DOMAINS=True),
-            self.feature({"organizations:customer-domains": [other_org.slug]}),
+            self.feature({"system:multi-region": [other_org.slug]}),
             assume_test_silo_mode(SiloMode.MONOLITH),
         ):
             response = self.client.get(

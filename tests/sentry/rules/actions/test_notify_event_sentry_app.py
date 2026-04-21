@@ -4,8 +4,8 @@ import pytest
 from rest_framework import serializers
 
 from sentry.rules.actions.sentry_apps import NotifyEventSentryAppAction
+from sentry.sentry_apps.tasks.sentry_apps import notify_sentry_app
 from sentry.silo.base import SiloMode
-from sentry.tasks.sentry_apps import notify_sentry_app
 from sentry.testutils.cases import RuleTestCase
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.testutils.skips import requires_snuba
@@ -56,7 +56,7 @@ class NotifyEventSentryAppActionTest(RuleTestCase):
         assert futures[0].kwargs["sentry_app"].id == self.app.id
         assert futures[0].kwargs["schema_defined_settings"] == self.schema_data
 
-    @patch("sentry.sentry_apps.SentryAppComponentPreparer.run")
+    @patch("sentry.sentry_apps.components.SentryAppComponentPreparer.run")
     def test_sentry_app_actions(self, mock_sentry_app_component_preparer):
         event = self.get_event()
 

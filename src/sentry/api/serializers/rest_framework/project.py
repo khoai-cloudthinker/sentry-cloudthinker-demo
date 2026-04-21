@@ -9,16 +9,22 @@ ValidationError = serializers.ValidationError
 
 @extend_schema_field(field=OpenApiTypes.STR)
 class ProjectField(serializers.Field):
-    def __init__(self, scope="project:write"):
+    def __init__(self, scope="project:write", id_allowed=False, **kwags):
         self.scope = scope
-        super().__init__()
+        self.id_allowed = id_allowed
+        super().__init__(**kwags)
 
     def to_representation(self, value):
         return value
 
     def to_internal_value(self, data):
         try:
-            project = Project.objects.get(organization=self.context["organization"], slug=data)
+            if self.id_allowed:
+                project = Project.objects.get(
+                    organization=self.context["organization"], slug__id_or_slug=data
+                )
+            else:
+                project = Project.objects.get(organization=self.context["organization"], slug=data)
         except Project.DoesNotExist:
             raise ValidationError("Invalid project")
         if not self.context["access"].has_project_scope(project, self.scope):

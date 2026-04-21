@@ -8,33 +8,39 @@ import {Step, StepType} from 'sentry/components/onboarding/gettingStartedDoc/ste
 import type {DocsParams} from 'sentry/components/onboarding/gettingStartedDoc/types';
 import {useSourcePackageRegistries} from 'sentry/components/onboarding/gettingStartedDoc/useSourcePackageRegistries';
 import {useUrlPlatformOptions} from 'sentry/components/onboarding/platformOptionsControl';
+import ConfigStore from 'sentry/stores/configStore';
+import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import {space} from 'sentry/styles/space';
+import useApi from 'sentry/utils/useApi';
 import useOrganization from 'sentry/utils/useOrganization';
 
 export function FeedbackOnboardingLayout({
-  cdn,
   docsConfig,
   dsn,
   platformKey,
   projectId,
   projectSlug,
   newOrg,
+  projectKeyId,
   configType = 'onboarding',
 }: OnboardingLayoutProps) {
+  const api = useApi();
   const organization = useOrganization();
 
   const [email, setEmail] = useState(false);
   const [name, setName] = useState(false);
   const [screenshot, setScreenshot] = useState(true);
 
-  const {isLoading: isLoadingRegistry, data: registryData} =
+  const {isPending: isLoadingRegistry, data: registryData} =
     useSourcePackageRegistries(organization);
   const selectedOptions = useUrlPlatformOptions(docsConfig.platformOptions);
+  const {isSelfHosted, urlPrefix} = useLegacyStore(ConfigStore);
   const {introduction, steps} = useMemo(() => {
     const doc = docsConfig[configType] ?? docsConfig.onboarding;
 
     const docParams: DocsParams<any> = {
-      cdn,
+      api,
+      projectKeyId,
       dsn,
       organization,
       platformKey,
@@ -55,6 +61,8 @@ export function FeedbackOnboardingLayout({
         name,
         screenshot,
       },
+      isSelfHosted,
+      urlPrefix,
     };
 
     return {
@@ -62,7 +70,6 @@ export function FeedbackOnboardingLayout({
       steps: [...doc.install(docParams), ...doc.configure(docParams)],
     };
   }, [
-    cdn,
     docsConfig,
     dsn,
     isLoadingRegistry,
@@ -77,7 +84,15 @@ export function FeedbackOnboardingLayout({
     email,
     name,
     screenshot,
+    isSelfHosted,
+    urlPrefix,
+    api,
+    projectKeyId,
   ]);
+
+  const hideFeedbackConfigTogglePlatforms = ['flutter'];
+  const hideFeedbackConfigToggle =
+    hideFeedbackConfigTogglePlatforms.includes(platformKey);
 
   return (
     <AuthTokenGeneratorProvider projectSlug={projectSlug}>
@@ -90,7 +105,7 @@ export function FeedbackOnboardingLayout({
                 key={step.title ?? step.type}
                 {...{
                   ...step,
-                  codeHeader: (
+                  codeHeader: !hideFeedbackConfigToggle && (
                     <FeedbackConfigToggle
                       emailToggle={email}
                       nameToggle={name}

@@ -1,11 +1,15 @@
 from collections.abc import Iterable
 from unittest.mock import patch
 
+from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
+from sentry.deletions.tasks.hybrid_cloud import schedule_hybrid_cloud_foreign_key_jobs_control
+from sentry.grouping.grouptype import ErrorGroupType
+from sentry.integrations.models.external_issue import ExternalIssue
+from sentry.integrations.types import ExternalProviders
 from sentry.models.environment import Environment, EnvironmentProject
 from sentry.models.grouplink import GroupLink
-from sentry.models.integrations.external_issue import ExternalIssue
-from sentry.models.notificationsettingoption import NotificationSettingOption
-from sentry.models.options.user_option import UserOption
+from sentry.models.options.project_option import ProjectOption
+from sentry.models.options.project_template_option import ProjectTemplateOption
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
 from sentry.models.project import Project
@@ -15,20 +19,20 @@ from sentry.models.release import Release
 from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
 from sentry.models.releases.release_project import ReleaseProject
 from sentry.models.rule import Rule
-from sentry.models.scheduledeletion import RegionScheduledDeletion
-from sentry.models.user import User
-from sentry.monitors.models import Monitor, MonitorEnvironment, MonitorType, ScheduleType
+from sentry.monitors.models import Monitor, MonitorEnvironment, ScheduleType
+from sentry.notifications.models.notificationsettingoption import NotificationSettingOption
 from sentry.notifications.types import NotificationSettingEnum
 from sentry.notifications.utils.participants import get_notification_recipients
 from sentry.silo.base import SiloMode
 from sentry.snuba.models import SnubaQuery
-from sentry.tasks.deletion.hybrid_cloud import schedule_hybrid_cloud_foreign_key_jobs_control
 from sentry.testutils.cases import APITestCase, TestCase
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
 from sentry.types.actor import Actor
-from sentry.types.integrations import ExternalProviders
+from sentry.users.models.user import User
+from sentry.users.models.user_option import UserOption
+from sentry.workflow_engine.models import Detector
 
 
 class ProjectTest(APITestCase, TestCase):
@@ -76,7 +80,6 @@ class ProjectTest(APITestCase, TestCase):
             slug="test-monitor",
             organization_id=from_org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={"schedule": [1, "month"], "schedule_type": ScheduleType.INTERVAL},
         )
 
@@ -85,7 +88,6 @@ class ProjectTest(APITestCase, TestCase):
             slug="test-monitor-also",
             organization_id=from_org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={"schedule": [1, "month"], "schedule_type": ScheduleType.INTERVAL},
         )
         monitor_env_new = MonitorEnvironment.objects.create(
@@ -100,7 +102,6 @@ class ProjectTest(APITestCase, TestCase):
             slug="test-monitor-other",
             organization_id=from_org.id,
             project_id=project_other.id,
-            type=MonitorType.CRON_JOB,
             config={"schedule": [1, "month"], "schedule_type": ScheduleType.INTERVAL},
         )
 
@@ -109,7 +110,6 @@ class ProjectTest(APITestCase, TestCase):
             slug="test-monitor",
             organization_id=to_org.id,
             project_id=self.create_project(name="other-project").id,
-            type=MonitorType.CRON_JOB,
             config={"schedule": [1, "month"], "schedule_type": ScheduleType.INTERVAL},
         )
 
@@ -265,6 +265,7 @@ class ProjectTest(APITestCase, TestCase):
         )
 
         assert EnvironmentProject.objects.count() == 1
+        assert snuba_query.environment is not None
         assert snuba_query.environment.id == environment.id
 
         project.transfer_to(organization=to_org)
@@ -362,7 +363,7 @@ class ProjectTest(APITestCase, TestCase):
             == f"http://testserver/organizations/{self.organization.slug}/issues/?q=all&project={self.project.id}"
         )
 
-    @with_feature("organizations:customer-domains")
+    @with_feature("system:multi-region")
     def test_get_absolute_url_customer_domains(self):
         url = self.project.get_absolute_url()
         assert (
@@ -388,6 +389,28 @@ class ProjectTest(APITestCase, TestCase):
         teams = self.project.teams.all()
         assert team.id in {t.id for t in teams}
 
+    @patch("sentry.models.project.locks.get")
+    def test_lock_is_acquired_when_creating_project(self, mock_lock):
+        # self.organization is cached property, which means it will be created
+        # only if it is accessed, so we need to simulate access and all potential mock
+        # calls before resetting the mock
+        assert self.organization
+        # Ensure the mock starts clean before the save operation
+        mock_lock.reset_mock()
+        Project.objects.create(organization=self.organization)
+        assert mock_lock.call_count == 1
+
+    @patch("sentry.models.project.locks.get")
+    def test_lock_is_not_acquired_when_updating_project(self, mock_lock):
+        # self.project is cached property, which means it will be created
+        # only if it is accessed, so we need to simulate access and all potential mock
+        # calls before resetting the mock
+        assert self.project
+        # Ensure the mock starts clean before the save operation
+        mock_lock.reset_mock()
+        self.project.save()
+        assert mock_lock.call_count == 0
+
     def test_remove_team_clears_alerts(self):
         team = self.create_team(organization=self.organization)
         assert self.project.add_team(team)
@@ -405,6 +428,76 @@ class ProjectTest(APITestCase, TestCase):
         alert_rule.refresh_from_db()
         assert alert_rule.team_id is None
         assert alert_rule.user_id is None
+
+    def test_project_detector(self):
+        project = self.create_project()
+        assert not Detector.objects.filter(project=project, type=ErrorGroupType.slug).exists()
+
+        with self.feature({"organizations:workflow-engine-issue-alert-dual-write": True}):
+            project = self.create_project()
+            assert Detector.objects.filter(project=project, type=ErrorGroupType.slug).exists()
+
+
+class ProjectOptionsTests(TestCase):
+    """
+    These tests validate that the project model will correctly merge the
+    options from the project and the project template.
+
+    When returning getting options for a project the following hierarchy is used:
+    - Project
+    - Project Template
+    - Default
+
+    If a project has a template option set, it will override the default.
+    If a project has an option set, it will override the template option.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.option_key = "sentry:test_data"
+        self.project = self.create_project()
+
+        self.project_template = self.create_project_template(organization=self.project.organization)
+        self.project.template = self.project_template
+
+    def tearDown(self):
+        super().tearDown()
+
+        self.project_template.delete()
+        self.project.delete()
+
+    def test_get_option(self):
+        assert self.project.get_option(self.option_key) is None
+        ProjectOption.objects.set_value(self.project, self.option_key, True)
+        assert self.project.get_option(self.option_key) is True
+
+    def test_get_template_option(self):
+        assert self.project.get_option(self.option_key) is None
+        ProjectTemplateOption.objects.set_value(self.project_template, self.option_key, "test")
+        assert self.project.get_option(self.option_key) == "test"
+
+    def test_get_option__override_template(self):
+        assert self.project.get_option(self.option_key) is None
+        ProjectOption.objects.set_value(self.project, self.option_key, True)
+        ProjectTemplateOption.objects.set_value(self.project_template, self.option_key, "test")
+
+        assert self.project.get_option(self.option_key) is True
+
+    def test_get_option__without_template(self):
+        self.project.template = None
+        assert self.project.get_option(self.option_key) is None
+        ProjectTemplateOption.objects.set_value(self.project_template, self.option_key, "test")
+
+        assert self.project.get_option(self.option_key) is None
+
+    def test_get_option__without_template_and_value(self):
+        self.project.template = None
+        assert self.project.get_option(self.option_key) is None
+
+        ProjectOption.objects.set_value(self.project, self.option_key, True)
+        ProjectTemplateOption.objects.set_value(self.project_template, self.option_key, "test")
+
+        assert self.project.get_option(self.option_key) is True
 
 
 class CopyProjectSettingsTest(TestCase):
@@ -464,23 +557,6 @@ class CopyProjectSettingsTest(TestCase):
         rules = Rule.objects.filter(project_id=project.id).order_by("label")
         for rule, other_rule in zip(rules, self.rules):
             assert rule.label == other_rule.label
-
-    def assert_settings_not_copied(self, project, teams=()):
-        for key in self.options_dict.keys():
-            assert project.get_option(key) is None
-
-        project_teams = ProjectTeam.objects.filter(project_id=project.id, team__in=teams)
-        assert len(project_teams) == len(teams)
-
-        project_envs = EnvironmentProject.objects.filter(project_id=project.id)
-        assert len(project_envs) == 0
-
-        assert not ProjectOwnership.objects.filter(project_id=project.id).exists()
-
-        # default rule
-        rules = Rule.objects.filter(project_id=project.id)
-        assert len(rules) == 1
-        assert rules[0].label == "Send a notification for new issues"
 
     def test_simple(self):
         project = self.create_project(fire_project_created=True)

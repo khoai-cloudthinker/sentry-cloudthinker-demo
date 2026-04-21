@@ -1,24 +1,23 @@
+from django.forms import ValidationError
 from django.utils.encoding import force_str
 from rest_framework import serializers
 
 from sentry import analytics
 from sentry.api.serializers.rest_framework.base import CamelSnakeModelSerializer
+from sentry.auth.access import Access
 from sentry.incidents.logic import (
     InvalidTriggerActionError,
     create_alert_rule_trigger_action,
     update_alert_rule_trigger_action,
 )
 from sentry.incidents.models.alert_rule import AlertRuleTriggerAction
-from sentry.incidents.serializers import (
-    ACTION_TARGET_TYPE_TO_STRING,
-    STRING_TO_ACTION_TARGET_TYPE,
-    STRING_TO_ACTION_TYPE,
-)
+from sentry.incidents.serializers import ACTION_TARGET_TYPE_TO_STRING, STRING_TO_ACTION_TARGET_TYPE
 from sentry.integrations.opsgenie.utils import OPSGENIE_CUSTOM_PRIORITIES
 from sentry.integrations.pagerduty.utils import PAGERDUTY_CUSTOM_PRIORITIES
-from sentry.integrations.slack.utils import validate_channel_id
+from sentry.integrations.slack.utils.channel import validate_channel_id
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.team import Team
+from sentry.notifications.models.notificationaction import ActionService
 from sentry.shared_integrations.exceptions import ApiRateLimitedError
 
 
@@ -64,12 +63,12 @@ class AlertRuleTriggerActionSerializer(CamelSnakeModelSerializer):
             "sentry_app_installation_uuid": {"required": False, "allow_null": True},
         }
 
-    def validate_type(self, type):
-        if type not in STRING_TO_ACTION_TYPE:
-            raise serializers.ValidationError(
-                "Invalid type, valid values are [%s]" % ", ".join(STRING_TO_ACTION_TYPE.keys())
-            )
-        return STRING_TO_ACTION_TYPE[type]
+    def validate_type(self, type: str) -> ActionService:
+        factory = AlertRuleTriggerAction.look_up_factory_by_slug(type)
+        if factory is None:
+            valid_slugs = AlertRuleTriggerAction.get_all_slugs()
+            raise serializers.ValidationError(f"Invalid type, valid values are {valid_slugs!r}")
+        return factory.service_type
 
     def validate_target_type(self, target_type):
         if target_type not in STRING_TO_ACTION_TARGET_TYPE:
@@ -86,11 +85,11 @@ class AlertRuleTriggerActionSerializer(CamelSnakeModelSerializer):
             )
         type = attrs.get("type")
         target_type = attrs.get("target_type")
-        access = self.context["access"]
+        access: Access = self.context["access"]
         identifier = attrs.get("target_identifier")
 
         if type is not None:
-            type_info = AlertRuleTriggerAction.get_registered_type(type)
+            type_info = AlertRuleTriggerAction.get_registered_factory(type)
             if target_type not in type_info.supported_target_types:
                 allowed_target_types = ",".join(
                     ACTION_TARGET_TYPE_TO_STRING[type_name]
@@ -195,13 +194,15 @@ class AlertRuleTriggerActionSerializer(CamelSnakeModelSerializer):
     def create(self, validated_data):
         for key in ("id", "sentry_app_installation_uuid"):
             validated_data.pop(key, None)
-
         try:
             action = create_alert_rule_trigger_action(
                 trigger=self.context["trigger"], **validated_data
             )
         except (ApiRateLimitedError, InvalidTriggerActionError) as e:
             raise serializers.ValidationError(force_str(e))
+        except ValidationError as e:
+            # invalid action type
+            raise serializers.ValidationError(str(e))
 
         analytics.record(
             "metric_alert_with_ui_component.created",
@@ -209,6 +210,7 @@ class AlertRuleTriggerActionSerializer(CamelSnakeModelSerializer):
             alert_rule_id=getattr(self.context["alert_rule"], "id"),
             organization_id=getattr(self.context["organization"], "id"),
         )
+
         return action
 
     def update(self, instance, validated_data):

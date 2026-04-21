@@ -4,7 +4,6 @@ import styled from '@emotion/styled';
 import type {ModalRenderProps} from 'sentry/actionCreators/modal';
 import {closeModal} from 'sentry/actionCreators/modal';
 import {tct} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {SchemaFormConfig} from 'sentry/views/settings/organizationIntegrations/sentryAppExternalForm';
 import SentryAppExternalForm from 'sentry/views/settings/organizationIntegrations/sentryAppExternalForm';
 
@@ -12,7 +11,7 @@ type Props = ModalRenderProps & {
   appName: string;
   config: SchemaFormConfig;
   onSubmitSuccess: React.ComponentProps<typeof SentryAppExternalForm>['onSubmitSuccess'];
-  resetValues: {[key: string]: any};
+  resetValues: Record<string, any>;
   sentryAppInstallationUuid: string;
 };
 
@@ -50,7 +49,7 @@ function SentryAppRuleModal({
 }
 
 const Description = styled('div')`
-  padding-top: ${space(0)};
+  padding-top: 0;
   color: ${p => p.theme.subText};
 `;
 

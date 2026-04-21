@@ -8,6 +8,7 @@ from django.core import signing
 from django.test import override_settings
 from django.utils import timezone
 
+from sentry.auth.services.auth.model import RpcAuthState, RpcMemberSsoState
 from sentry.auth.superuser import (
     COOKIE_DOMAIN,
     COOKIE_HTTPONLY,
@@ -20,7 +21,6 @@ from sentry.auth.superuser import (
     SESSION_KEY,
     SUPERUSER_READONLY_SCOPES,
     SUPERUSER_SCOPES,
-    EmptySuperuserAccessForm,
     Superuser,
     SuperuserAccessFormInvalidJson,
     SuperuserAccessSerializer,
@@ -31,7 +31,6 @@ from sentry.auth.superuser import (
 from sentry.auth.system import SystemToken
 from sentry.middleware.placeholder import placeholder_get_response
 from sentry.middleware.superuser import SuperuserMiddleware
-from sentry.services.hybrid_cloud.auth.model import RpcAuthState, RpcMemberSsoState
 from sentry.testutils.cases import TestCase
 from sentry.testutils.helpers.datetime import freeze_time
 from sentry.testutils.helpers.options import override_options
@@ -68,7 +67,7 @@ class SuperuserTestCase(TestCase):
         uid=UNSET,
         session_data=True,
         user=None,
-        method=None,
+        method="get",
     ):
         if user is None:
             user = self.superuser
@@ -206,9 +205,9 @@ class SuperuserTestCase(TestCase):
 
         superuser = Superuser(request, org_id=None)
 
-        with pytest.raises(EmptySuperuserAccessForm):
+        with pytest.raises(SuperuserAccessFormInvalidJson):
             superuser.set_logged_in(request.user)
-            assert superuser.is_active is False
+        assert superuser.is_active is False
 
     @freeze_time(BASETIME + OUTSIDE_PRIVILEGE_ACCESS_EXPIRE_TIME)
     def test_not_expired_check_org_in_request(self):
@@ -272,7 +271,7 @@ class SuperuserTestCase(TestCase):
 
         with pytest.raises(SuperuserAccessFormInvalidJson):
             superuser.set_logged_in(request.user)
-            assert superuser.is_active is False
+        assert superuser.is_active is False
 
     def test_login_saves_session(self):
         user = self.create_user("foo@example.com", is_superuser=True)
@@ -306,12 +305,10 @@ class SuperuserTestCase(TestCase):
         request = self.build_request()
 
         delattr(request, "superuser")
-        delattr(request, "is_superuser")
 
         middleware = SuperuserMiddleware(placeholder_get_response)
         middleware.process_request(request)
         assert request.superuser.is_active
-        assert request.is_superuser()
 
         response = Mock()
         middleware.process_response(request, response)
@@ -330,12 +327,10 @@ class SuperuserTestCase(TestCase):
         request = self.build_request(session_data=False)
 
         delattr(request, "superuser")
-        delattr(request, "is_superuser")
 
         middleware = SuperuserMiddleware(placeholder_get_response)
         middleware.process_request(request)
         assert not request.superuser.is_active
-        assert not request.is_superuser()
 
         response = Mock()
         middleware.process_response(request, response)
@@ -346,12 +341,10 @@ class SuperuserTestCase(TestCase):
         request = self.build_request(user=user)
 
         delattr(request, "superuser")
-        delattr(request, "is_superuser")
 
         middleware = SuperuserMiddleware(placeholder_get_response)
         middleware.process_request(request)
         assert not request.superuser.is_active
-        assert not request.is_superuser()
 
         response = Mock()
         middleware.process_response(request, response)
@@ -472,13 +465,29 @@ class SuperuserTestCase(TestCase):
             sso_state=RpcMemberSsoState(), permissions=["superuser.write"]
         )
 
-        assert get_superuser_scopes(auth_state, user) == SUPERUSER_SCOPES
-        assert get_superuser_scopes(auth_state_with_write, user) == SUPERUSER_SCOPES
+        assert (
+            get_superuser_scopes(auth_state, user, organization_context=self.organization)
+            == SUPERUSER_SCOPES
+        )
+        assert (
+            get_superuser_scopes(
+                auth_state_with_write, user, organization_context=self.organization
+            )
+            == SUPERUSER_SCOPES
+        )
 
         # test scope separation
         with self.options({"superuser.read-write.ga-rollout": True}):
-            assert get_superuser_scopes(auth_state, user) == SUPERUSER_READONLY_SCOPES
-            assert get_superuser_scopes(auth_state_with_write, user) == SUPERUSER_SCOPES
+            assert (
+                get_superuser_scopes(auth_state, user, organization_context=self.organization)
+                == SUPERUSER_READONLY_SCOPES
+            )
+            assert (
+                get_superuser_scopes(
+                    auth_state_with_write, user, organization_context=self.organization
+                )
+                == SUPERUSER_SCOPES
+            )
 
     def test_superuser_scopes_self_hosted(self):
         # self hosted always has superuser write scopes
@@ -490,12 +499,28 @@ class SuperuserTestCase(TestCase):
             sso_state=RpcMemberSsoState(), permissions=["superuser.write"]
         )
 
-        assert get_superuser_scopes(auth_state, user) == SUPERUSER_SCOPES
-        assert get_superuser_scopes(auth_state_with_write, user) == SUPERUSER_SCOPES
+        assert (
+            get_superuser_scopes(auth_state, user, organization_context=self.organization)
+            == SUPERUSER_SCOPES
+        )
+        assert (
+            get_superuser_scopes(
+                auth_state_with_write, user, organization_context=self.organization
+            )
+            == SUPERUSER_SCOPES
+        )
 
         with self.feature({"superuser.read-write.ga-rollout": True}):
-            assert get_superuser_scopes(auth_state, user) == SUPERUSER_SCOPES
-            assert get_superuser_scopes(auth_state_with_write, user) == SUPERUSER_SCOPES
+            assert (
+                get_superuser_scopes(auth_state, user, organization_context=self.organization)
+                == SUPERUSER_SCOPES
+            )
+            assert (
+                get_superuser_scopes(
+                    auth_state_with_write, user, organization_context=self.organization
+                )
+                == SUPERUSER_SCOPES
+            )
 
     @override_settings(SENTRY_SELF_HOSTED=False)
     def test_superuser_has_permission(self):

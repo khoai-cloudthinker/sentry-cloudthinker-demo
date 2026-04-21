@@ -1,4 +1,5 @@
 import {PureComponent} from 'react';
+import type {Theme} from '@emotion/react';
 import color from 'color';
 import type {TooltipComponentFormatterCallbackParams} from 'echarts';
 import debounce from 'lodash/debounce';
@@ -10,11 +11,16 @@ import {defaultFormatAxisLabel} from 'sentry/components/charts/components/toolti
 import type {LineChartSeries} from 'sentry/components/charts/lineChart';
 import LineSeries from 'sentry/components/charts/series/lineSeries';
 import {DEFAULT_STATS_PERIOD} from 'sentry/constants';
-import {CHART_PALETTE} from 'sentry/constants/chartPalette';
 import {space} from 'sentry/styles/space';
 import type {PageFilters} from 'sentry/types/core';
 import type {ReactEchartsRef, Series} from 'sentry/types/echarts';
-import theme from 'sentry/utils/theme';
+import type {MetricRule, Trigger} from 'sentry/views/alerts/rules/metric/types';
+import {
+  AlertRuleThresholdType,
+  AlertRuleTriggerType,
+} from 'sentry/views/alerts/rules/metric/types';
+import {getAnomalyMarkerSeries} from 'sentry/views/alerts/rules/metric/utils/anomalyChart';
+import type {Anomaly} from 'sentry/views/alerts/types';
 import {
   ALERT_CHART_MIN_MAX_BUFFER,
   alertAxisFormatter,
@@ -23,9 +29,6 @@ import {
   shouldScaleAlertChart,
 } from 'sentry/views/alerts/utils';
 import {getChangeStatus} from 'sentry/views/alerts/utils/getChangeStatus';
-
-import type {MetricRule, Trigger} from '../../types';
-import {AlertRuleThresholdType, AlertRuleTriggerType} from '../../types';
 
 type DefaultProps = {
   comparisonData: Series[];
@@ -37,9 +40,12 @@ type Props = DefaultProps & {
   aggregate: string;
   hideThresholdLines: boolean;
   resolveThreshold: MetricRule['resolveThreshold'];
+  theme: Theme;
   thresholdType: MetricRule['thresholdType'];
   triggers: Trigger[];
+  anomalies?: Anomaly[];
   comparisonSeriesName?: string;
+  includePrevious?: boolean;
   isExtrapolatedData?: boolean;
   maxValue?: number;
   minValue?: number;
@@ -61,11 +67,11 @@ const CHART_GRID = {
 };
 
 // Colors to use for trigger thresholds
-const COLOR = {
+const makeTriggerThresholdColors = (theme: Theme) => ({
   RESOLUTION_FILL: color(theme.green200).alpha(0.1).rgb().string(),
   CRITICAL_FILL: color(theme.red300).alpha(0.25).rgb().string(),
   WARNING_FILL: color(theme.yellow200).alpha(0.1).rgb().string(),
-};
+});
 
 /**
  * This chart displays shaded regions that represent different Trigger thresholds in a
@@ -115,7 +121,7 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
       const thresholds = [
         resolveThreshold || null,
         ...triggers.map(t => t.alertThreshold || null),
-      ].filter(threshold => threshold !== null) as number[];
+      ].filter(threshold => threshold !== null);
       this.updateChartAxis(Math.min(...thresholds), Math.max(...thresholds));
     }
   };
@@ -150,7 +156,7 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
    */
   updateDimensions = () => {
     const chartRef = this.ref?.getEchartsInstance?.();
-    if (!chartRef || !chartRef.getWidth?.()) {
+    if (!chartRef?.getWidth?.()) {
       return;
     }
 
@@ -228,10 +234,15 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
 
     const isCritical = trigger.label === AlertRuleTriggerType.CRITICAL;
     const LINE_STYLE = {
-      stroke: isResolution ? theme.green300 : isCritical ? theme.red300 : theme.yellow300,
+      stroke: isResolution
+        ? this.props.theme.green300
+        : isCritical
+          ? this.props.theme.red300
+          : this.props.theme.yellow300,
       lineDash: [2],
     };
 
+    const COLOR = makeTriggerThresholdColors(this.props.theme);
     return [
       // This line is used as a "border" for the shaded region
       // and represents the threshold value.
@@ -251,23 +262,24 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
       // (or when they will be considered as resolved)
       //
       // Resolution is considered "off" if it is -1
-      ...(position !== null
-        ? [
+      ...(position === null
+        ? []
+        : [
             {
               type: 'rect',
               draggable: false,
               silent: true,
 
               position:
-                isResolution !== isInverted
-                  ? [yAxisSize + graphAreaMargin, position + 1]
-                  : [yAxisSize + graphAreaMargin, legendPadding],
+                isResolution === isInverted
+                  ? [yAxisSize + graphAreaMargin, legendPadding]
+                  : [yAxisSize + graphAreaMargin, position + 1],
               shape: {
                 width: graphAreaWidth - graphAreaMargin,
                 height:
-                  isResolution !== isInverted
-                    ? yAxisPosition - position
-                    : position - legendPadding,
+                  isResolution === isInverted
+                    ? position - legendPadding
+                    : yAxisPosition - position,
               },
 
               style: {
@@ -281,18 +293,13 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
               // This needs to be below the draggable line
               z: 100,
             },
-          ]
-        : []),
+          ]),
     ];
   };
 
   getChartPixelForThreshold = (threshold: number | '' | null) => {
     const chartRef = this.ref?.getEchartsInstance?.();
-    return (
-      threshold !== '' &&
-      chartRef &&
-      chartRef.convertToPixel({yAxisIndex: 0}, `${threshold}`)
-    );
+    return threshold !== '' && chartRef?.convertToPixel({yAxisIndex: 0}, `${threshold}`);
   };
 
   clampMaxValue(value: number) {
@@ -316,6 +323,8 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
       comparisonMarkLines,
       minutesThresholdToDisplaySeconds,
       thresholdType,
+      anomalies = [],
+      theme,
     } = this.props;
 
     const dataWithoutRecentBucket = data?.map(({data: eventData, ...restOfData}) => {
@@ -369,15 +378,18 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
             ? seriesParamsOrParam
             : [seriesParamsOrParam];
 
-          const pointY = (
-            seriesParams.length > 1 ? seriesParams[0].data[1] : undefined
-          ) as number | undefined;
+          const pointY =
+            // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+            (seriesParams.length > 1 ? seriesParams[0]!.data[1] : undefined) as
+              | number
+              | undefined;
 
           const comparisonSeries =
             seriesParams.length > 1
               ? seriesParams.find(({seriesName: _sn}) => _sn === comparisonSeriesName)
               : undefined;
 
+          // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
           const comparisonPointY = comparisonSeries?.data[1] as number | undefined;
 
           if (
@@ -394,10 +406,10 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
 
           const changeStatusColor =
             changeStatus === AlertRuleTriggerType.CRITICAL
-              ? theme.red300
+              ? this.props.theme.red300
               : changeStatus === AlertRuleTriggerType.WARNING
-                ? theme.yellow300
-                : theme.green300;
+                ? this.props.theme.yellow300
+                : this.props.theme.green300;
 
           return `<span>${date}<span style="color:${changeStatusColor};margin-left:10px;">
             ${Math.sign(changePercentage) === 1 ? '+' : '-'}${Math.abs(
@@ -410,7 +422,7 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
         max: this.state.yAxisMax ?? undefined,
         axisLabel: {
           formatter: (value: number) =>
-            alertAxisFormatter(value, data[0].seriesName, aggregate),
+            alertAxisFormatter(value, data[0]!.seriesName, aggregate),
         },
       },
     };
@@ -421,7 +433,7 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
         showTimeInTooltip
         minutesThresholdToDisplaySeconds={minutesThresholdToDisplaySeconds}
         period={DEFAULT_STATS_PERIOD || period}
-        forwardedRef={this.handleRef}
+        ref={this.handleRef}
         grid={CHART_GRID}
         {...chartOptions}
         graphic={Graphic({
@@ -430,15 +442,19 @@ export default class ThresholdsChart extends PureComponent<Props, State> {
             ...this.getThresholdLine(trigger, 'resolveThreshold', true),
           ]),
         })}
-        colors={CHART_PALETTE[0]}
-        series={[...dataWithoutRecentBucket, ...comparisonMarkLines]}
+        colors={this.props.theme.chart.getColorPalette(0)}
+        series={[
+          ...dataWithoutRecentBucket,
+          ...comparisonMarkLines,
+          ...getAnomalyMarkerSeries(anomalies, {theme}),
+        ]}
         additionalSeries={comparisonDataWithoutRecentBucket.map(
           ({data: _data, ...otherSeriesProps}) =>
             LineSeries({
               name: comparisonSeriesName,
               data: _data.map(({name, value}) => [name, value]),
-              lineStyle: {color: theme.gray200, type: 'dashed', width: 1},
-              itemStyle: {color: theme.gray200},
+              lineStyle: {color: this.props.theme.gray200, type: 'dashed', width: 1},
+              itemStyle: {color: this.props.theme.gray200},
               animation: false,
               animationThreshold: 1,
               animationDuration: 0,

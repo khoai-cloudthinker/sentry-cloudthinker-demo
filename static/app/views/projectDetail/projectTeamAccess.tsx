@@ -1,8 +1,9 @@
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
 import {SectionHeading} from 'sentry/components/charts/styles';
 import Collapsible from 'sentry/components/collapsible';
+import {Button} from 'sentry/components/core/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import IdBadge from 'sentry/components/idBadge';
 import Link from 'sentry/components/links/link';
 import Placeholder from 'sentry/components/placeholder';
@@ -30,7 +31,7 @@ function ProjectTeamAccess({organization, project}: Props) {
 
     if (project.teams.length === 0) {
       return (
-        <Button
+        <LinkButton
           to={settingsLink}
           disabled={!hasEditPermissions}
           title={
@@ -40,7 +41,7 @@ function ProjectTeamAccess({organization, project}: Props) {
           size="sm"
         >
           {t('Assign Team')}
-        </Button>
+        </LinkButton>
       );
     }
 

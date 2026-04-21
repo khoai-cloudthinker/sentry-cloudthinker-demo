@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.db import models
@@ -11,7 +11,7 @@ from sentry.backup.helpers import ImportFlags
 from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.db.models import FlexibleForeignKey, Model, region_silo_model, sane_repr
 from sentry.db.models.fields import PickledObjectField
-from sentry.db.models.manager import OptionManager, ValidateFunction, Value
+from sentry.db.models.manager.option import OptionManager
 from sentry.utils.cache import cache
 
 if TYPE_CHECKING:
@@ -35,14 +35,15 @@ OPTION_KEYS = frozenset(
         "sentry:csp_ignored_sources_defaults",
         "sentry:csp_ignored_sources",
         "sentry:default_environment",
-        "sentry:reprocessing_active",
         "sentry:blacklisted_ips",
         "sentry:releases",
         "sentry:error_messages",
         "sentry:scrape_javascript",
+        "sentry:replay_hydration_error_issues",
         "sentry:replay_rage_click_issues",
         "sentry:feedback_user_report_notifications",
         "sentry:feedback_ai_spam_detection",
+        "sentry:toolbar_allowed_origins",
         "sentry:token",
         "sentry:token_header",
         "sentry:verify_ssl",
@@ -50,16 +51,23 @@ OPTION_KEYS = frozenset(
         "sentry:grouping_config",
         "sentry:grouping_enhancements",
         "sentry:grouping_enhancements_base",
+        "sentry:derived_grouping_enhancements",
         "sentry:secondary_grouping_config",
         "sentry:secondary_grouping_expiry",
-        "sentry:grouping_auto_update",
+        "sentry:similarity_backfill_completed",
         "sentry:fingerprinting_rules",
         "sentry:relay_pii_config",
         "sentry:dynamic_sampling",
         "sentry:dynamic_sampling_biases",
+        "sentry:dynamic_sampling_minimum_sample_rate",
+        "sentry:target_sample_rate",
+        "sentry:tempest_fetch_screenshots",
+        "sentry:tempest_fetch_dumps",
         "sentry:breakdowns",
         "sentry:transaction_name_cluster_rules",
-        "sentry:span_description_cluster_rules",
+        "sentry:uptime_autodetection",
+        "sentry:autofix_automation_tuning",
+        "sentry:seer_scanner_automation",
         "quotas:spike-protection-disabled",
         "feedback:branding",
         "digests:mail:minimum_delay",
@@ -82,12 +90,19 @@ class ProjectOptionManager(OptionManager["ProjectOption"]):
             result[instance_map[obj.project_id]] = obj.value
         return result
 
+    def get_value_bulk_id(self, ids: Sequence[int], key: str) -> Mapping[int, Any]:
+        queryset = self.filter(project_id__in=ids, key=key)
+        result = {i: None for i in ids}
+        for obj in queryset:
+            result[obj.project_id] = obj.value
+        return result
+
     def get_value(
         self,
         project: int | Project,
         key: str,
-        default: Value | None = None,
-        validate: ValidateFunction | None = None,
+        default: Any | None = None,
+        validate: Callable[[object], bool] | None = None,
     ) -> Any:
         result = self.get_all_values(project)
         if key in result:
@@ -103,7 +118,7 @@ class ProjectOptionManager(OptionManager["ProjectOption"]):
         self.filter(project=project, key=key).delete()
         self.reload_cache(project.id, "projectoption.unset_value")
 
-    def set_value(self, project: int | Project, key: str, value: Value) -> bool:
+    def set_value(self, project: int | Project, key: str, value: Any) -> bool:
         if isinstance(project, models.Model):
             project_id = project.id
         else:
@@ -116,7 +131,7 @@ class ProjectOptionManager(OptionManager["ProjectOption"]):
 
         return created or inst > 0
 
-    def get_all_values(self, project: Project | int) -> Mapping[str, Value]:
+    def get_all_values(self, project: Project | int) -> Mapping[str, Any]:
         if isinstance(project, models.Model):
             project_id = project.id
         else:
@@ -132,7 +147,7 @@ class ProjectOptionManager(OptionManager["ProjectOption"]):
 
         return self._option_cache.get(cache_key, {})
 
-    def reload_cache(self, project_id: int, update_reason: str) -> Mapping[str, Value]:
+    def reload_cache(self, project_id: int, update_reason: str) -> Mapping[str, Any]:
         from sentry.tasks.relay import schedule_invalidate_project_config
 
         if update_reason != "projectoption.get_all_values":
@@ -143,11 +158,14 @@ class ProjectOptionManager(OptionManager["ProjectOption"]):
         self._option_cache[cache_key] = result
         return result
 
-    def post_save(self, instance: ProjectOption, **kwargs: Any) -> None:
+    def post_save(self, *, instance: ProjectOption, created: bool, **kwargs: object) -> None:
         self.reload_cache(instance.project_id, "projectoption.post_save")
 
     def post_delete(self, instance: ProjectOption, **kwargs: Any) -> None:
         self.reload_cache(instance.project_id, "projectoption.post_delete")
+
+    def isset(self, project: Project, key: str) -> bool:
+        return self.get_value(project, key, default=Ellipsis) is not Ellipsis
 
 
 @region_silo_model
@@ -171,6 +189,9 @@ class ProjectOption(Model):
         app_label = "sentry"
         db_table = "sentry_projectoptions"
         unique_together = (("project", "key"),)
+        indexes = [
+            models.Index(fields=["key"]),
+        ]
 
     __repr__ = sane_repr("project_id", "key", "value")
 

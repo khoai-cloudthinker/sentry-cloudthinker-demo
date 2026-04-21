@@ -1,9 +1,13 @@
 from typing import Any, TypedDict
 
 import sentry.options
-from sentry.relay.config import GenericFiltersConfig
 from sentry.relay.config.ai_model_costs import AIModelCosts, ai_model_costs_config
 from sentry.relay.config.measurements import MeasurementsConfig, get_measurements_config
+from sentry.relay.config.metric_extraction import (
+    MetricExtractionGroups,
+    global_metric_extraction_groups,
+)
+from sentry.relay.types import GenericFiltersConfig, RuleCondition
 from sentry.utils import metrics
 
 # List of options to include in the global config.
@@ -11,25 +15,36 @@ RELAY_OPTIONS: list[str] = [
     "profiling.profile_metrics.unsampled_profiles.platforms",
     "profiling.profile_metrics.unsampled_profiles.sample_rate",
     "profiling.profile_metrics.unsampled_profiles.enabled",
-    "profiling.generic_metrics.functions_ingestion.enabled",
     "relay.span-usage-metric",
     "relay.cardinality-limiter.mode",
     "relay.cardinality-limiter.error-sample-rate",
     "relay.metric-bucket-set-encodings",
     "relay.metric-bucket-distribution-encodings",
     "relay.metric-stats.rollout-rate",
-    "feedback.ingest-topic.rollout-rate",
-    "feedback.ingest-inline-attachments",
+    "relay.ourlogs-ingestion.sample-rate",
+    "relay.ourlogs-breadcrumb-extraction.sample-rate",
+    "relay.ourlogs-breadcrumb-extraction.max-breadcrumbs-converted",
     "relay.span-extraction.sample-rate",
-    "relay.force_full_normalization",
-    "relay.disable_normalization.processing",
+    "relay.span-normalization.allowed_hosts",
+    "relay.drop-transaction-attachments",
 ]
+
+
+class SpanOpDefaultRule(TypedDict):
+    condition: RuleCondition
+    value: str
+
+
+class SpanOpDefaults(TypedDict):
+    rules: list[SpanOpDefaultRule]
 
 
 class GlobalConfig(TypedDict, total=False):
     measurements: MeasurementsConfig
     aiModelCosts: AIModelCosts
+    metricExtraction: MetricExtractionGroups
     filters: GenericFiltersConfig | None
+    spanOpDefaults: SpanOpDefaults
     options: dict[str, Any]
 
 
@@ -40,6 +55,25 @@ def get_global_generic_filters() -> GenericFiltersConfig:
     }
 
 
+def span_op_defaults() -> SpanOpDefaults:
+    return {
+        "rules": [
+            {
+                # If span.data[messaging.system] is set, use span.op "message":
+                "condition": {
+                    "op": "not",
+                    "inner": {
+                        "op": "eq",
+                        "name": "span.data.messaging\\.system",
+                        "value": None,
+                    },
+                },
+                "value": "message",
+            }
+        ]
+    }
+
+
 @metrics.wraps("relay.globalconfig.get")
 def get_global_config():
     """Return the global configuration for Relay."""
@@ -47,6 +81,8 @@ def get_global_config():
     global_config: GlobalConfig = {
         "measurements": get_measurements_config(),
         "aiModelCosts": ai_model_costs_config(),
+        "metricExtraction": global_metric_extraction_groups(),
+        "spanOpDefaults": span_op_defaults(),
     }
 
     filters = get_global_generic_filters()

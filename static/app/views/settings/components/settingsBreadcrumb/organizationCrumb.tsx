@@ -1,4 +1,3 @@
-import type {RouteComponentProps} from 'react-router';
 import styled from '@emotion/styled';
 import sortBy from 'lodash/sortBy';
 
@@ -6,21 +5,23 @@ import IdBadge from 'sentry/components/idBadge';
 import OrganizationsStore from 'sentry/stores/organizationsStore';
 import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import type {Organization} from 'sentry/types/organization';
-import {browserHistory} from 'sentry/utils/browserHistory';
 import recreateRoute from 'sentry/utils/recreateRoute';
 import {resolveRoute} from 'sentry/utils/resolveRoute';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import useOrganization from 'sentry/utils/useOrganization';
+import {useParams} from 'sentry/utils/useParams';
 
 import BreadcrumbDropdown from './breadcrumbDropdown';
 import findFirstRouteWithoutRouteParam from './findFirstRouteWithoutRouteParam';
 import MenuItem from './menuItem';
+import type {SettingsBreadcrumbProps} from './types';
 import {CrumbLink} from '.';
 
-type Props = RouteComponentProps<{projectId?: string}, {}>;
-
-function OrganizationCrumb({params, routes, route, ...props}: Props) {
+function OrganizationCrumb({routes, route, ...props}: SettingsBreadcrumbProps) {
+  const navigate = useNavigate();
   const {organizations} = useLegacyStore(OrganizationsStore);
   const organization = useOrganization();
+  const params = useParams();
 
   const handleSelect = (item: {value: Organization}) => {
     // If we are currently in a project context, and we're attempting to switch organizations,
@@ -53,7 +54,7 @@ function OrganizationCrumb({params, routes, route, ...props}: Props) {
     if (resolvedUrl.startsWith('http')) {
       window.location.assign(resolvedUrl);
     } else {
-      browserHistory.push(resolvedUrl);
+      navigate(resolvedUrl);
     }
   };
 
@@ -79,6 +80,7 @@ function OrganizationCrumb({params, routes, route, ...props}: Props) {
       items={sortBy(organizations, ['name']).map((org, index) => ({
         index,
         value: org,
+        searchKey: org.name,
         label: (
           <MenuItem>
             <IdBadge organization={org} />

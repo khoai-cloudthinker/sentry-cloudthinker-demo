@@ -6,19 +6,22 @@ import responses
 
 from sentry.shared_integrations.exceptions import ApiError
 from sentry.testutils.cases import PluginTestCase
+from sentry.testutils.helpers.plugins import assert_plugin_installed
 from sentry_plugins.splunk.plugin import SplunkPlugin
+
+
+def test_conf_key() -> None:
+    assert SplunkPlugin().conf_key == "splunk"
+
+
+def test_entry_point() -> None:
+    assert_plugin_installed("splunk", SplunkPlugin())
 
 
 class SplunkPluginTest(PluginTestCase):
     @cached_property
     def plugin(self):
         return SplunkPlugin()
-
-    def test_conf_key(self):
-        assert self.plugin.conf_key == "splunk"
-
-    def test_entry_point(self):
-        self.assertPluginInstalled("splunk", self.plugin)
 
     @responses.activate
     def test_simple_notification(self):
@@ -32,7 +35,7 @@ class SplunkPluginTest(PluginTestCase):
             data={"message": "Hello world", "level": "warning"}, project_id=self.project.id
         )
         with self.options({"system.url-prefix": "http://example.com"}):
-            self.plugin.post_process(event)
+            self.plugin.post_process(event=event)
 
         request = responses.calls[0].request
         payload = orjson.loads(request.body)
@@ -54,7 +57,7 @@ class SplunkPluginTest(PluginTestCase):
             data={"message": "Hello world", "level": "warning"}, project_id=self.project.id
         )
         with self.options({"system.url-prefix": "http://example.com"}):
-            self.plugin.post_process(event)
+            self.plugin.post_process(event=event)
 
         resp = responses.calls[0].response
         assert resp.status_code == 404
@@ -74,7 +77,7 @@ class SplunkPluginTest(PluginTestCase):
         )
         with self.options({"system.url-prefix": "http://example.com"}):
             with pytest.raises(ApiError):
-                self.plugin.post_process(event)
+                self.plugin.post_process(event=event)
 
     def test_http_payload(self):
         event = self.store_event(

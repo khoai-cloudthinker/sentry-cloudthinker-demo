@@ -22,9 +22,12 @@ from sentry.api.issue_search import (
     value_converters,
 )
 from sentry.exceptions import InvalidSearchQuery
-from sentry.issues.grouptype import GroupCategory, get_group_types_by_category
+from sentry.issues.grouptype import GroupCategory
+from sentry.issues.grouptype import registry as GROUP_TYPE_REGISTRY
 from sentry.models.group import GROUP_SUBSTATUS_TO_STATUS_MAP, STATUS_QUERY_CHOICES, GroupStatus
+from sentry.models.release import ReleaseStatus
 from sentry.search.utils import get_teams_for_users
+from sentry.seer.seer_utils import FixabilityScoreThresholds
 from sentry.testutils.cases import TestCase
 from sentry.types.group import SUBSTATUS_UPDATE_CHOICES, GroupSubStatus, PriorityLevel
 
@@ -250,7 +253,7 @@ class ConvertSubStatusValueTest(TestCase):
     def test_mixed_substatus(self):
         filters = [
             SearchFilter(SearchKey("substatus"), "=", SearchValue(["ongoing"])),
-            SearchFilter(SearchKey("substatus"), "=", SearchValue(["until_escalating"])),
+            SearchFilter(SearchKey("substatus"), "=", SearchValue(["archived_until_escalating"])),
         ]
         result = convert_query_values(filters, [self.project], self.user, None)
         assert [(sf.key.name, sf.operator, sf.value.raw_value) for sf in result] == [
@@ -263,7 +266,7 @@ class ConvertSubStatusValueTest(TestCase):
         filters = [
             SearchFilter(SearchKey("substatus"), "=", SearchValue(["ongoing"])),
             SearchFilter(SearchKey("status"), "=", SearchValue(["unresolved"])),
-            SearchFilter(SearchKey("substatus"), "=", SearchValue(["until_escalating"])),
+            SearchFilter(SearchKey("substatus"), "=", SearchValue(["archived_until_escalating"])),
         ]
         result = convert_query_values(filters, [self.project], self.user, None)
         assert [(sf.key.name, sf.operator, sf.value.raw_value) for sf in result] == [
@@ -275,7 +278,7 @@ class ConvertSubStatusValueTest(TestCase):
     def test_mixed_incl_excl_substatus(self):
         filters = [
             SearchFilter(SearchKey("substatus"), "=", SearchValue(["ongoing"])),
-            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["until_escalating"])),
+            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["archived_until_escalating"])),
         ]
         result = convert_query_values(filters, [self.project], self.user, None)
         assert [(sf.key.name, sf.operator, sf.value.raw_value) for sf in result] == [
@@ -287,7 +290,7 @@ class ConvertSubStatusValueTest(TestCase):
     def test_mixed_incl_excl_substatus_with_status(self):
         filters = [
             SearchFilter(SearchKey("substatus"), "=", SearchValue(["ongoing"])),
-            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["until_escalating"])),
+            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["archived_until_escalating"])),
             SearchFilter(SearchKey("status"), "=", SearchValue(["ignored"])),
         ]
         result = convert_query_values(filters, [self.project], self.user, None)
@@ -300,7 +303,7 @@ class ConvertSubStatusValueTest(TestCase):
     def test_mixed_excl_excl_substatus(self):
         filters = [
             SearchFilter(SearchKey("substatus"), "!=", SearchValue(["ongoing"])),
-            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["until_escalating"])),
+            SearchFilter(SearchKey("substatus"), "!=", SearchValue(["archived_until_escalating"])),
         ]
         result = convert_query_values(filters, [self.project], self.user, None)
         assert [(sf.key.name, sf.operator, sf.value.raw_value) for sf in result] == [
@@ -321,6 +324,25 @@ class ConvertPriorityValueTest(TestCase):
 
     def test_invalid(self):
         filters = [SearchFilter(SearchKey("issue.priority"), "=", SearchValue("wrong"))]
+        with pytest.raises(InvalidSearchQuery):
+            convert_query_values(filters, [self.project], self.user, None)
+
+
+class ConvertSeerActionabilityValueTest(TestCase):
+    def test_valid(self):
+        for fixability_score in FixabilityScoreThresholds:
+            filters = [
+                SearchFilter(
+                    SearchKey("issue.seer_actionability"),
+                    "=",
+                    SearchValue([fixability_score.name.lower()]),
+                )
+            ]
+            result = convert_query_values(filters, [self.project], self.user, None)
+            assert result[0].value.raw_value == [fixability_score.value]
+
+    def test_invalid(self):
+        filters = [SearchFilter(SearchKey("issue.seer_actionability"), "=", SearchValue("wrong"))]
         with pytest.raises(InvalidSearchQuery):
             convert_query_values(filters, [self.project], self.user, None)
 
@@ -375,6 +397,16 @@ class ConvertReleaseValueTest(TestCase):
         assert convert_release_value(["latest"], [self.project], self.user, None) == release.version
         assert convert_release_value(["14.*"], [self.project], self.user, None) == "14.*"
 
+    def test_latest_archived(self):
+        open_release = self.create_release(self.project, version="1.0", status=ReleaseStatus.OPEN)
+        self.create_release(self.project, version="1.1", status=ReleaseStatus.ARCHIVED)
+
+        # The archived release is more recent, but we should still pick the open one
+        assert (
+            convert_release_value(["latest"], [self.project], self.user, None)
+            == open_release.version
+        )
+
 
 class ConvertFirstReleaseValueTest(TestCase):
     def test(self):
@@ -390,8 +422,8 @@ class ConvertFirstReleaseValueTest(TestCase):
 
 class ConvertCategoryValueTest(TestCase):
     def test(self):
-        error_group_types = get_group_types_by_category(GroupCategory.ERROR.value)
-        perf_group_types = get_group_types_by_category(GroupCategory.PERFORMANCE.value)
+        error_group_types = GROUP_TYPE_REGISTRY.get_by_category(GroupCategory.ERROR.value)
+        perf_group_types = GROUP_TYPE_REGISTRY.get_by_category(GroupCategory.PERFORMANCE.value)
         assert (
             set(convert_category_value(["error"], [self.project], self.user, None))
             == error_group_types
@@ -404,6 +436,16 @@ class ConvertCategoryValueTest(TestCase):
             set(convert_category_value(["error", "performance"], [self.project], self.user, None))
             == error_group_types | perf_group_types
         )
+
+        # Also works with new categories
+        assert set(
+            convert_category_value(["outage"], [self.project], self.user, None)
+        ) == GROUP_TYPE_REGISTRY.get_by_category(GroupCategory.OUTAGE.value)
+        assert set(
+            convert_category_value(["DB_QUERY"], [self.project], self.user, None)
+        ) == GROUP_TYPE_REGISTRY.get_by_category(GroupCategory.DB_QUERY.value)
+
+        # Should raise an error for invalid values
         with pytest.raises(InvalidSearchQuery):
             convert_category_value(["hellboy"], [self.project], self.user, None)
 

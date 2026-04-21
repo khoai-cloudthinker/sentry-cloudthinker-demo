@@ -4,7 +4,7 @@ import datetime
 import logging
 import secrets
 from collections import defaultdict
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping
 from datetime import timedelta
 from enum import Enum
 from hashlib import md5
@@ -32,28 +32,29 @@ from sentry.db.models import (
     sane_repr,
 )
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
-from sentry.db.models.manager import BaseManager
-from sentry.db.models.outboxes import ReplicatedRegionModel
+from sentry.db.models.manager.base import BaseManager
 from sentry.db.postgres.transactions import in_test_hide_transaction_boundary
 from sentry.exceptions import UnableToAcceptMemberInvitationException
-from sentry.models.outbox import OutboxCategory, outbox_context
-from sentry.models.team import TeamStatus
-from sentry.roles import organization_roles
-from sentry.roles.manager import OrganizationRole
-from sentry.services.hybrid_cloud import extract_id_from
-from sentry.services.hybrid_cloud.identity import identity_service
-from sentry.services.hybrid_cloud.organizationmember_mapping import (
+from sentry.hybridcloud.models.outbox import outbox_context
+from sentry.hybridcloud.outbox.base import ReplicatedRegionModel
+from sentry.hybridcloud.outbox.category import OutboxCategory
+from sentry.hybridcloud.rpc import extract_id_from
+from sentry.hybridcloud.services.organizationmember_mapping import (
     RpcOrganizationMemberMappingUpdate,
     organizationmember_mapping_service,
 )
-from sentry.services.hybrid_cloud.user import RpcUser
-from sentry.services.hybrid_cloud.user.service import user_service
+from sentry.models.organizationmemberinvite import OrganizationMemberInvite
+from sentry.models.team import TeamStatus
+from sentry.roles import organization_roles
+from sentry.roles.manager import OrganizationRole
 from sentry.signals import member_invited
+from sentry.users.services.user import RpcUser
+from sentry.users.services.user.service import user_service
 from sentry.utils.http import absolute_uri
 
 if TYPE_CHECKING:
+    from sentry.integrations.services.integration import RpcIntegration
     from sentry.models.organization import Organization
-    from sentry.services.hybrid_cloud.integration import RpcIntegration
 
 _OrganizationMemberFlags = TypedDict(
     "_OrganizationMemberFlags",
@@ -113,7 +114,7 @@ class OrganizationMemberManager(BaseManager["OrganizationMember"]):
 
     def delete_expired(self, threshold: datetime.datetime) -> None:
         """Delete un-accepted member invitations that expired `threshold` days ago."""
-        from sentry.services.hybrid_cloud.auth import auth_service
+        from sentry.auth.services.auth import auth_service
 
         orgs_with_scim = auth_service.get_org_ids_with_scim()
         for member in (
@@ -128,11 +129,11 @@ class OrganizationMemberManager(BaseManager["OrganizationMember"]):
 
     def get_for_integration(
         self, integration: RpcIntegration | int, user: RpcUser, organization_id: int | None = None
-    ) -> QuerySet:
+    ) -> QuerySet[OrganizationMember]:
         # This can be moved into the integration service once OrgMemberMapping is completed.
         # We are forced to do an ORM -> service -> ORM call to reduce query size while avoiding
         # cross silo queries until we have a control silo side to map users through.
-        from sentry.services.hybrid_cloud.integration import integration_service
+        from sentry.integrations.services.integration import integration_service
 
         if organization_id is not None:
             if (
@@ -165,11 +166,12 @@ class OrganizationMemberManager(BaseManager["OrganizationMember"]):
             id=id,
         )
 
-    def get_teams_by_user(self, organization: Organization) -> Mapping[int, list[int]]:
-        user_teams: MutableMapping[int, list[int]] = defaultdict(list)
+    def get_teams_by_user(self, organization: Organization) -> dict[int, list[int]]:
         queryset = self.filter(organization_id=organization.id).values_list("user_id", "teams")
+        user_teams: dict[int, list[int]] = defaultdict(list)
         for user_id, team_id in queryset:
-            user_teams[user_id].append(team_id)
+            if user_id is not None:
+                user_teams[user_id].append(team_id)
         return user_teams
 
     def get_members_by_email_and_role(self, email: str, role: str) -> QuerySet:
@@ -232,13 +234,10 @@ class OrganizationMember(ReplicatedRegionModel):
 
     # These attributes are replicated via USER_UPDATE category outboxes for the user object associated with the user_id
     # when it exists.
-    user_is_active = models.BooleanField(
-        null=False,
-        default=True,
-    )
+    user_is_active = models.BooleanField(null=False, default=True, db_default=True)
     # Note, this is the email of the user that may or may not be associated with the member, not the email used to
     # invite the user.
-    user_email = models.CharField(max_length=75, null=True, blank=True)
+    user_email = models.CharField(max_length=200, null=True, blank=True)
 
     class Meta:
         app_label = "sentry"
@@ -248,9 +247,9 @@ class OrganizationMember(ReplicatedRegionModel):
     __repr__ = sane_repr("organization_id", "user_id", "email", "role")
 
     def save(self, *args, **kwargs):
-        assert (self.user_id is None and self.email) or (
-            self.user_id and self.email is None
-        ), "Must set either user or email"
+        if self.id is not None:
+            invite = OrganizationMemberInvite.objects.filter(organization_member_id=self.id).first()
+            assert invite is None, "Cannot save placeholder organization member for an invited user"
 
         with outbox_context(transaction.atomic(using=router.db_for_write(OrganizationMember))):
             if self.token and not self.token_expires_at:
@@ -275,7 +274,7 @@ class OrganizationMember(ReplicatedRegionModel):
         self.token = self.generate_token()
         self.refresh_expires_at()
 
-    def payload_for_update(self) -> Mapping[str, Any] | None:
+    def payload_for_update(self) -> dict[str, Any] | None:
         return dict(user_id=self.user_id)
 
     def refresh_expires_at(self):
@@ -390,7 +389,7 @@ class OrganizationMember(ReplicatedRegionModel):
         msg.send_async([self.get_email()])
 
     def send_sso_unlink_email(self, disabling_user: RpcUser | str, provider):
-        from sentry.services.hybrid_cloud.lost_password_hash import lost_password_hash_service
+        from sentry.users.services.lost_password_hash import lost_password_hash_service
         from sentry.utils.email import MessageBuilder
 
         # Nothing to send if this member isn't associated to a user
@@ -501,6 +500,13 @@ class OrganizationMember(ReplicatedRegionModel):
                 organizationmember=self, is_active=True
             ).values("team"),
         )
+
+    def get_team_roles(self):
+        from sentry.models.organizationmemberteam import OrganizationMemberTeam
+
+        return OrganizationMemberTeam.objects.filter(
+            organizationmember=self, is_active=True
+        ).values("team", "role")
 
     def get_scopes(self) -> frozenset[str]:
         # include org roles from team membership
@@ -626,6 +632,8 @@ class OrganizationMember(ReplicatedRegionModel):
     def handle_async_deletion(
         cls, identifier: int, shard_identifier: int, payload: Mapping[str, Any] | None
     ) -> None:
+        from sentry.identity.services.identity import identity_service
+
         if payload and payload.get("user_id") is not None:
             identity_service.delete_identities(
                 user_id=payload["user_id"], organization_id=shard_identifier
@@ -643,6 +651,29 @@ class OrganizationMember(ReplicatedRegionModel):
             organization_id=shard_identifier,
             mapping=rpc_org_member_update,
         )
+
+    @classmethod
+    def query_for_relocation_export(cls, q: Q, pk_map: PrimaryKeyMap) -> Q:
+        q = super().query_for_relocation_export(q, pk_map)
+
+        # Manually avoid filtering on `inviter_id` when exporting. This ensures that
+        # `OrganizationMember`s that were invited by a user from a different organization are not
+        # filtered out when export in `Organization` scope.
+        new_q = Q()
+        for clause in q.children:
+            if not isinstance(clause, Q):
+                new_q.children.append(clause)
+                continue
+
+            mentioned_inviter = False
+            for subclause in clause.children:
+                if isinstance(subclause, tuple) and "inviter" in subclause[0]:
+                    mentioned_inviter = True
+                    break
+            if not mentioned_inviter:
+                new_q.children.append(clause)
+
+        return new_q
 
     def normalize_before_relocation_import(
         self, pk_map: PrimaryKeyMap, scope: ImportScope, flags: ImportFlags

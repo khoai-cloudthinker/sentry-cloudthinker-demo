@@ -4,13 +4,14 @@ import styled from '@emotion/styled';
 import omit from 'lodash/omit';
 import moment from 'moment-timezone';
 
-import type {ButtonProps} from 'sentry/components/button';
-import {Button} from 'sentry/components/button';
-import {CompactSelect} from 'sentry/components/compactSelect';
+import type {ButtonProps} from 'sentry/components/core/button';
+import {Button} from 'sentry/components/core/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
+import {CompactSelect} from 'sentry/components/core/compactSelect';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import {DateTime} from 'sentry/components/dateTime';
 import {DropdownMenu} from 'sentry/components/dropdownMenu';
 import TimeSince from 'sentry/components/timeSince';
-import {Tooltip} from 'sentry/components/tooltip';
 import {
   IconChevron,
   IconCopy,
@@ -21,10 +22,12 @@ import {
 } from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {Event, Group, Organization} from 'sentry/types';
-import {defined, formatBytesBase2} from 'sentry/utils';
+import type {Event} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
+import type {Organization} from 'sentry/types/organization';
+import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import {formatBytesBase2} from 'sentry/utils/bytes/formatBytesBase2';
 import {eventDetailsRoute, generateEventSlug} from 'sentry/utils/discover/urls';
 import {
   getAnalyticsDataForEvent,
@@ -32,17 +35,16 @@ import {
   getShortEventId,
 } from 'sentry/utils/events';
 import getDynamicText from 'sentry/utils/getDynamicText';
-import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
 import {getReplayIdFromEvent} from 'sentry/utils/replays/getReplayIdFromEvent';
 import {projectCanLinkToReplay} from 'sentry/utils/replays/projectSupportsReplay';
+import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 import useCopyToClipboard from 'sentry/utils/useCopyToClipboard';
 import {useLocation} from 'sentry/utils/useLocation';
 import useMedia from 'sentry/utils/useMedia';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import useOrganization from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
 import EventCreatedTooltip from 'sentry/views/issueDetails/eventCreatedTooltip';
-import {TraceLink} from 'sentry/views/issueDetails/traceTimeline/traceLink';
 import {useDefaultIssueEvent} from 'sentry/views/issueDetails/utils';
 
 type GroupEventCarouselProps = {
@@ -111,6 +113,7 @@ function EventNavigationButton({
             query: {...location.query, referrer},
           }}
           disabled={disabled}
+          preventScrollReset
         />
       </div>
     </Tooltip>
@@ -124,6 +127,7 @@ function EventNavigationDropdown({group, event, isDisabled}: GroupEventNavigatio
   const organization = useOrganization();
   const largeViewport = useMedia(`(min-width: ${theme.breakpoints.large})`);
   const defaultIssueEvent = useDefaultIssueEvent();
+  const navigate = useNavigate();
 
   if (!largeViewport) {
     return null;
@@ -160,14 +164,14 @@ function EventNavigationDropdown({group, event, isDisabled}: GroupEventNavigatio
       label: t('Oldest'),
       details: t('First seen event in this issue'),
     },
-    ...(!selectedValue
-      ? [
+    ...(selectedValue
+      ? []
+      : [
           {
             value: EventNavDropdownOption.CUSTOM,
             label: t('Custom Selection'),
           },
-        ]
-      : []),
+        ]),
     {
       options: [{value: EventNavDropdownOption.ALL, label: 'View All Events'}],
     },
@@ -178,16 +182,18 @@ function EventNavigationDropdown({group, event, isDisabled}: GroupEventNavigatio
       size="sm"
       disabled={isDisabled}
       options={eventNavDropdownOptions}
-      value={!selectedValue ? EventNavDropdownOption.CUSTOM : selectedValue}
+      value={selectedValue ? selectedValue : EventNavDropdownOption.CUSTOM}
       triggerLabel={
-        !selectedValue ? (
+        selectedValue ? (
+          selectedValue === EventNavDropdownOption.RECOMMENDED ? (
+            t('Recommended')
+          ) : undefined
+        ) : (
           <TimeSince
             date={event.dateCreated ?? event.dateReceived}
             disabledAbsoluteTooltip
           />
-        ) : selectedValue === EventNavDropdownOption.RECOMMENDED ? (
-          t('Recommended')
-        ) : undefined
+        )
       }
       menuWidth={232}
       onChange={selectedOption => {
@@ -203,22 +209,23 @@ function EventNavigationDropdown({group, event, isDisabled}: GroupEventNavigatio
           case EventNavDropdownOption.RECOMMENDED:
           case EventNavDropdownOption.LATEST:
           case EventNavDropdownOption.OLDEST:
-            browserHistory.push({
+            navigate({
               pathname: normalizeUrl(
                 makeBaseEventsPath({organization, group}) + selectedOption.value + '/'
               ),
               query: {...location.query, referrer: `${selectedOption.value}-event`},
             });
             break;
-          case EventNavDropdownOption.ALL:
+          case EventNavDropdownOption.ALL: {
             const searchTermWithoutQuery = omit(location.query, 'query');
-            browserHistory.push({
+            navigate({
               pathname: normalizeUrl(
                 `/organizations/${organization.slug}/issues/${group.id}/events/`
               ),
               query: searchTermWithoutQuery,
             });
             break;
+          }
           default:
             break;
         }
@@ -233,7 +240,7 @@ type GroupEventActionsProps = {
   projectSlug: string;
 };
 
-export function GroupEventActions({event, group, projectSlug}: GroupEventActionsProps) {
+function GroupEventActions({event, group, projectSlug}: GroupEventActionsProps) {
   const theme = useTheme();
   const xlargeViewport = useMedia(`(min-width: ${theme.breakpoints.xlarge})`);
   const organization = useOrganization();
@@ -241,7 +248,7 @@ export function GroupEventActions({event, group, projectSlug}: GroupEventActions
   const hasReplay = Boolean(getReplayIdFromEvent(event));
   const isReplayEnabled =
     organization.features.includes('session-replay') &&
-    projectCanLinkToReplay(group.project);
+    projectCanLinkToReplay(organization, group.project);
 
   const downloadJson = () => {
     const host = organization.links.regionUrl;
@@ -250,6 +257,7 @@ export function GroupEventActions({event, group, projectSlug}: GroupEventActions
     trackAnalytics('issue_details.event_json_clicked', {
       organization,
       group_id: parseInt(`${event.groupID}`, 10),
+      streamline: false,
     });
   };
 
@@ -263,12 +271,20 @@ export function GroupEventActions({event, group, projectSlug}: GroupEventActions
         organization,
         ...getAnalyticsDataForGroup(group),
         ...getAnalyticsDataForEvent(event),
+        streamline: false,
       }),
   });
 
   const {onClick: copyEventId} = useCopyToClipboard({
     successMessage: t('Event ID copied to clipboard'),
     text: event.id,
+    onCopy: () =>
+      trackAnalytics('issue_details.copy_event_id_clicked', {
+        organization,
+        ...getAnalyticsDataForGroup(group),
+        ...getAnalyticsDataForEvent(event),
+        streamline: false,
+      }),
   });
 
   return (
@@ -305,7 +321,7 @@ export function GroupEventActions({event, group, projectSlug}: GroupEventActions
             hidden: !organization.features.includes('discover-basic'),
             to: eventDetailsRoute({
               eventSlug: generateEventSlug({project: projectSlug, id: event.id}),
-              orgSlug: organization.slug,
+              organization,
             }),
             onAction: () => {
               trackAnalytics('issue_details.event_details_clicked', {
@@ -370,8 +386,6 @@ export function GroupEventCarousel({event, group, projectSlug}: GroupEventCarous
     text: event.id,
   });
 
-  const issueTypeConfig = getConfigForIssueType(group, group.project);
-
   return (
     <CarouselAndButtonsWrapper>
       <div>
@@ -381,6 +395,13 @@ export function GroupEventCarousel({event, group, projectSlug}: GroupEventCarous
               <strong>Event ID:</strong>
               <Button
                 aria-label={t('Copy')}
+                analyticsEventKey="issue_details.copy_event_id_clicked"
+                analyticsEventName="Issue Details: Copy Event ID Clicked"
+                analyticsParams={{
+                  ...getAnalyticsDataForGroup(group),
+                  ...getAnalyticsDataForEvent(event),
+                  streamline: false,
+                }}
                 borderless
                 onClick={copyEventId}
                 size="zero"
@@ -420,7 +441,6 @@ export function GroupEventCarousel({event, group, projectSlug}: GroupEventCarous
             )}
           </EventIdAndTimeContainer>
         </EventHeading>
-        {issueTypeConfig.traceTimeline ? <TraceLink event={event} /> : null}
       </div>
       <ActionsWrapper>
         <GroupEventActions event={event} group={group} projectSlug={projectSlug} />
@@ -478,7 +498,7 @@ const ActionsWrapper = styled('div')`
   gap: ${space(0.5)};
 `;
 
-const StyledNavButton = styled(Button)`
+const StyledNavButton = styled(LinkButton)`
   border-radius: 0;
 `;
 
@@ -532,7 +552,7 @@ const StyledIconWarning = styled(IconWarning)`
 
 const EventId = styled('span')`
   position: relative;
-  font-weight: normal;
+  font-weight: ${p => p.theme.fontWeightNormal};
   font-size: ${p => p.theme.fontSizeLarge};
   &:hover {
     > span {

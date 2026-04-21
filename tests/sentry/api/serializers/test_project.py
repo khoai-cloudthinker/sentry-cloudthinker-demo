@@ -29,7 +29,7 @@ from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
 from sentry.models.userreport import UserReport
 from sentry.testutils.cases import SnubaTestCase, TestCase
 from sentry.testutils.helpers import with_feature
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.utils.samples import load_data
 
 TEAM_CONTRIBUTOR = settings.SENTRY_TEAM_ROLES[0]
@@ -172,7 +172,7 @@ class ProjectSerializerTest(TestCase):
         req.user = self.user
         req.superuser.set_logged_in(req.user)
 
-        with mock.patch.object(env, "request", req):
+        with env.active_request(req):
             result = serialize(self.project, self.user)
             assert result["access"] == TEAM_ADMIN["scopes"]
             assert result["hasAccess"] is True
@@ -231,7 +231,7 @@ class ProjectSerializerTest(TestCase):
             class ProjectColorFeatureHandler(features.FeatureHandler):
                 features = {color_flag}
 
-                def has(self, feature, actor):
+                def has(self, feature, actor, skip_entity: bool | None = False):
                     return feature.project in included_projects
 
                 def batch_has(self, *a, **k):
@@ -288,8 +288,10 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         self.date = datetime.datetime(2018, 1, 12, 3, 8, 25, tzinfo=UTC)
         self.user = self.create_user(username="foo")
         self.organization = self.create_organization(owner=self.user)
-        team = self.create_team(organization=self.organization)
-        self.project = self.create_project(teams=[team], organization=self.organization, name="foo")
+        self.team = self.create_team(organization=self.organization)
+        self.project = self.create_project(
+            teams=[self.team], organization=self.organization, name="foo"
+        )
         self.project.flags.has_releases = True
         self.project.save()
 
@@ -335,14 +337,17 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         assert result["environments"] == ["production", "staging"]
 
     def test_first_event_properties(self):
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        project = self.create_project(
+            teams=[self.team], organization=self.organization, name="foobar", flags=None
+        )
+        result = serialize(project, self.user, ProjectSummarySerializer())
         assert result["firstEvent"] is None
         assert result["firstTransactionEvent"] is False
 
-        self.project.first_event = timezone.now()
-        self.project.update(flags=F("flags").bitor(Project.flags.has_transactions))
+        project.first_event = timezone.now()
+        project.update(flags=F("flags").bitor(Project.flags.has_transactions))
 
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        result = serialize(project, self.user, ProjectSummarySerializer())
         assert result["firstEvent"]
         assert result["firstTransactionEvent"] is True
 
@@ -418,16 +423,6 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasNewFeedbacks"] is True
 
-    def test_has_custom_metrics_flag(self):
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
-        assert result["hasCustomMetrics"] is False
-
-        self.project.first_event = timezone.now()
-        self.project.update(flags=F("flags").bitor(Project.flags.has_custom_metrics))
-
-        result = serialize(self.project, self.user, ProjectSummarySerializer())
-        assert result["hasCustomMetrics"] is True
-
     def test_has_monitors_flag(self):
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMonitors"] is False
@@ -447,6 +442,51 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
 
         result = serialize(self.project, self.user, ProjectSummarySerializer())
         assert result["hasMinifiedStackTrace"] is True
+
+    def test_has_insight_module_flags(self):
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+
+        assert result["hasInsightsHttp"] is False
+        assert result["hasInsightsDb"] is False
+        assert result["hasInsightsAssets"] is False
+        assert result["hasInsightsAppStart"] is False
+        assert result["hasInsightsScreenLoad"] is False
+        assert result["hasInsightsVitals"] is False
+        assert result["hasInsightsCaches"] is False
+        assert result["hasInsightsQueues"] is False
+        assert result["hasInsightsLlmMonitoring"] is False
+
+        self.project.first_event = timezone.now()
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_http))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_db))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_assets))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_app_start))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_screen_load))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_vitals))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_caches))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_queues))
+        self.project.update(flags=F("flags").bitor(Project.flags.has_insights_llm_monitoring))
+
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        assert result["hasInsightsHttp"] is True
+        assert result["hasInsightsDb"] is True
+        assert result["hasInsightsAssets"] is True
+        assert result["hasInsightsAppStart"] is True
+        assert result["hasInsightsScreenLoad"] is True
+        assert result["hasInsightsVitals"] is True
+        assert result["hasInsightsCaches"] is True
+        assert result["hasInsightsQueues"] is True
+        assert result["hasInsightsLlmMonitoring"] is True
+
+    def test_has_flags_flag(self):
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        assert result["hasFlags"] is False
+
+        self.project.first_event = timezone.now()
+        self.project.update(flags=F("flags").bitor(Project.flags.has_flags))
+
+        result = serialize(self.project, self.user, ProjectSummarySerializer())
+        assert result["hasFlags"] is True
 
     def test_no_environments(self):
         # remove environments and related models
@@ -565,7 +605,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
     def test_stats_errors(self):
         two_min_ago = before_now(minutes=2)
         self.store_event(
-            data={"event_id": "d" * 32, "message": "oh no", "timestamp": iso_format(two_min_ago)},
+            data={"event_id": "d" * 32, "message": "oh no", "timestamp": two_min_ago.isoformat()},
             project_id=self.project.id,
         )
         serializer = ProjectSummarySerializer(stats_period="24h")
@@ -577,7 +617,7 @@ class ProjectSummarySerializerTest(SnubaTestCase, TestCase):
     def test_stats_with_transactions(self):
         two_min_ago = before_now(minutes=2)
         self.store_event(
-            data={"event_id": "d" * 32, "message": "oh no", "timestamp": iso_format(two_min_ago)},
+            data={"event_id": "d" * 32, "message": "oh no", "timestamp": two_min_ago.isoformat()},
             project_id=self.project.id,
         )
         transaction = load_data("transaction", timestamp=two_min_ago)
@@ -747,6 +787,46 @@ class DetailedProjectSerializerTest(TestCase):
         self.project.update_option("sentry:replay_rage_click_issues", False)
         result = serialize(self.project, self.user, DetailedProjectSerializer())
         assert result["options"]["sentry:replay_rage_click_issues"] is False
+
+    def test_replay_hydration_error_flag(self):
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        # default should be true
+        assert result["options"]["sentry:replay_hydration_error_issues"] is True
+
+        self.project.update_option("sentry:replay_hydration_error_issues", False)
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["options"]["sentry:replay_hydration_error_issues"] is False
+
+    def test_toolbar_allowed_origins(self):
+        # Does not allow trailing newline or extra whitespace.
+        # Default is empty:
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["options"]["sentry:toolbar_allowed_origins"] == ""
+
+        origins = ["*.sentry.io", "example.net", "nugettrends.com"]
+        self.project.update_option("sentry:toolbar_allowed_origins", origins)
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["options"]["sentry:toolbar_allowed_origins"].split("\n") == origins
+
+    def test_autofix_automation_tuning_flag(self):
+        # Default is "off"
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["autofixAutomationTuning"] == "off"
+
+        # Update the value
+        self.project.update_option("sentry:autofix_automation_tuning", "high")
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["autofixAutomationTuning"] == "high"
+
+    def test_seer_scanner_automation_flag(self):
+        # Default is "off"
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["seerScannerAutomation"] is False
+
+        # Update the value
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        result = serialize(self.project, self.user, DetailedProjectSerializer())
+        assert result["seerScannerAutomation"] is True
 
 
 class BulkFetchProjectLatestReleases(TestCase):

@@ -14,9 +14,7 @@ const {organization} = initializeOrg();
 function TestContext({children}: {children?: ReactNode}) {
   return (
     <QueryClientProvider client={makeTestQueryClient()}>
-      <OrganizationContext.Provider value={organization}>
-        {children}
-      </OrganizationContext.Provider>
+      <OrganizationContext value={organization}>{children}</OrganizationContext>
     </QueryClientProvider>
   );
 }
@@ -26,45 +24,15 @@ describe('useProfileEvents', function () {
     MockApiClient.clearMockResponses();
   });
 
-  it('handles querying the api', async function () {
-    const fields = ['count()'];
-
-    const body: EventsResults<(typeof fields)[number]> = {
-      data: [],
-      meta: {fields: {}, units: {}},
-    };
-
-    MockApiClient.addMockResponse({
-      url: `/organizations/${organization.slug}/events/`,
-      body,
-      match: [MockApiClient.matchQuery({dataset: 'profiles', query: 'transaction:foo'})],
-    });
-
-    const {result} = renderHook(useProfileEvents, {
-      wrapper: TestContext,
-      initialProps: {
-        fields,
-        query: 'transaction:foo',
-        sort: {key: 'count()', order: 'desc' as const},
-        referrer: '',
-      },
-    });
-
-    await waitFor(() => result.current.isSuccess);
-    expect(result.current.data).toEqual(body);
-  });
-
   it('handles querying the api using discover', async function () {
-    const {organization: organizationUsingTransactions} = initializeOrg({
-      organization: {features: ['profiling-using-transactions']},
-    });
+    const {organization: organizationUsingTransactions} = initializeOrg();
 
     function TestContextUsingTransactions({children}: {children?: ReactNode}) {
       return (
         <QueryClientProvider client={makeTestQueryClient()}>
-          <OrganizationContext.Provider value={organizationUsingTransactions}>
+          <OrganizationContext value={organizationUsingTransactions}>
             {children}
-          </OrganizationContext.Provider>
+          </OrganizationContext>
         </QueryClientProvider>
       );
     }
@@ -82,7 +50,7 @@ describe('useProfileEvents', function () {
       match: [
         MockApiClient.matchQuery({
           dataset: 'discover',
-          query: 'has:profile.id (transaction:foo)',
+          query: '(has:profile.id OR (has:profiler.id has:thread.id)) (transaction:foo)',
         }),
       ],
     });
@@ -108,7 +76,7 @@ describe('useProfileEvents', function () {
       url: `/organizations/${organization.slug}/events/`,
       status: 400,
       statusCode: 400,
-      match: [MockApiClient.matchQuery({dataset: 'profiles'})],
+      match: [MockApiClient.matchQuery({dataset: 'discover'})],
     });
 
     const {result} = renderHook(useProfileEvents, {
@@ -121,7 +89,7 @@ describe('useProfileEvents', function () {
     });
 
     await waitFor(() => result.current.isError);
-    await waitFor(() => expect(result.current.status).toEqual('error'));
+    await waitFor(() => expect(result.current.status).toBe('error'));
   });
 });
 

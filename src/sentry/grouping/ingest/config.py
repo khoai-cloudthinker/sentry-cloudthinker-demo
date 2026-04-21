@@ -8,86 +8,134 @@ from typing import Any
 from django.conf import settings
 from django.core.cache import cache
 
-from sentry import features
+from sentry import audit_log, options
+from sentry.grouping.strategies.configurations import CONFIGURATIONS
 from sentry.locks import locks
+from sentry.models.options.project_option import ProjectOption
 from sentry.models.project import Project
 from sentry.projectoptions.defaults import BETA_GROUPING_CONFIG, DEFAULT_GROUPING_CONFIG
+from sentry.utils import metrics
+from sentry.utils.audit import create_system_audit_entry
+from sentry.utils.locking import UnableToAcquireLock
 
 logger = logging.getLogger("sentry.events.grouping")
 
 Job = MutableMapping[str, Any]
 
-
-def update_grouping_config_if_needed(project: Project) -> None:
-    if _project_should_update_grouping(project):
-        _auto_update_grouping(project)
-
-
-def _project_should_update_grouping(project: Project) -> bool:
-    should_update_org = (
-        project.organization_id % 1000 < float(settings.SENTRY_GROUPING_AUTO_UPDATE_ENABLED) * 1000
-    )
-    return bool(project.get_option("sentry:grouping_auto_update")) and should_update_org
+# Used to migrate projects that have no activity via getsentry scripts
+CONFIGS_TO_DEPRECATE = set(CONFIGURATIONS.keys()) - {
+    DEFAULT_GROUPING_CONFIG,
+}
 
 
-def _config_update_happened_recently(project: Project, tolerance: int) -> bool:
+def update_or_set_grouping_config_if_needed(project: Project, source: str) -> str:
     """
-    Determine whether an auto-upate happened within the last `tolerance` seconds.
-
-    We can use this test to compensate for the delay between config getting updated and Relay
-    picking up the change.
+    Ensure that the given project has its grouping config set to the current default. Will create a
+    `ProjectOption` record for any project missing one. Returns a string indicating what it did, for
+    use by scripts.
     """
-    project_transition_expiry = project.get_option("sentry:secondary_grouping_expiry") or 0
-    last_config_update = project_transition_expiry - settings.SENTRY_GROUPING_UPDATE_MIGRATION_PHASE
-    now = int(time.time())
-    time_since_update = now - last_config_update
-
-    return time_since_update < 60
-
-
-def _auto_update_grouping(project: Project) -> None:
     current_config = project.get_option("sentry:grouping_config")
-    new_config = DEFAULT_GROUPING_CONFIG
 
-    if current_config == new_config or current_config == BETA_GROUPING_CONFIG:
-        return
+    if current_config == BETA_GROUPING_CONFIG:
+        return "skipped - beta config"
 
-    # Because the way the auto grouping upgrading happening is racy, we want to
-    # try to write the audit log entry and project option change just once.
-    # For this a cache key is used.  That's not perfect, but should reduce the
-    # risk significantly.
+    if current_config == DEFAULT_GROUPING_CONFIG:
+        # If the project's current config comes back as the default one, it might be because that's
+        # actually what's set in the database for that project, or it might be relying on the
+        # default value of that project option. In the latter case, we can use this upgrade check as
+        # a chance to set it. (We want projects to have their own record of the config they're
+        # using, so that when we introduce a new one, we know to transition them.)
+        project_option_exists = ProjectOption.objects.filter(
+            key="sentry:grouping_config", project_id=project.id
+        ).exists()
+
+        if project_option_exists:
+            return "skipped - up-to-date record exists"
+
+    # We want to try to write the audit log entry and project option change just once, so we use a
+    # cache key to avoid raciness. It's not perfect, but it reduces the risk significantly.
     cache_key = f"grouping-config-update:{project.id}:{current_config}"
     lock_key = f"grouping-update-lock:{project.id}"
     if cache.get(cache_key) is not None:
-        return
+        return "skipped - race condition"
 
-    with locks.get(lock_key, duration=60, name="grouping-update-lock").acquire():
-        if cache.get(cache_key) is None:
-            cache.set(cache_key, "1", 60 * 5)
-        else:
-            return
+    try:
+        with locks.get(lock_key, duration=60, name="grouping-update-lock").acquire():
+            if cache.get(cache_key) is not None:
+                return "skipped - race condition"
+            else:
+                cache.set(cache_key, "1", 60 * 5)
 
-        from sentry import audit_log
-        from sentry.utils.audit import create_system_audit_entry
+            changes: dict[str, str | int] = {"sentry:grouping_config": DEFAULT_GROUPING_CONFIG}
 
-        # This is when we will stop calculating both old hashes (which we do in an effort to
-        # preserve group continuity).
-        expiry = int(time.time()) + settings.SENTRY_GROUPING_UPDATE_MIGRATION_PHASE
+            # If the current config is out of date but still valid, start a transition period
+            if (
+                current_config != DEFAULT_GROUPING_CONFIG
+                and current_config in CONFIGURATIONS.keys()
+            ):
+                # This is when we will stop calculating the old hash in cases where we don't find the
+                # new hash (which we do in an effort to preserve group continuity).
+                transition_expiry = (
+                    int(time.time()) + settings.SENTRY_GROUPING_UPDATE_MIGRATION_PHASE
+                )
 
-        changes = {
-            "sentry:secondary_grouping_config": current_config,
-            "sentry:secondary_grouping_expiry": expiry,
-            "sentry:grouping_config": new_config,
-        }
-        for key, value in changes.items():
-            project.update_option(key, value)
+                changes.update(
+                    {
+                        "sentry:secondary_grouping_config": current_config,
+                        "sentry:secondary_grouping_expiry": transition_expiry,
+                    }
+                )
 
-        create_system_audit_entry(
-            organization=project.organization,
-            target_object=project.id,
-            event=audit_log.get_event_id("PROJECT_EDIT"),
-            data={**changes, **project.get_audit_log_data()},
-        )
+            project_option_exists = ProjectOption.objects.filter(
+                key="sentry:grouping_config", project_id=project.id
+            ).exists()
+
+            for key, value in changes.items():
+                project.update_option(key, value)
+
+            create_system_audit_entry(
+                organization=project.organization,
+                target_object=project.id,
+                event=audit_log.get_event_id("PROJECT_EDIT"),
+                data={**changes, **project.get_audit_log_data()},
+            )
+
+            if current_config == DEFAULT_GROUPING_CONFIG:
+                metrics.incr(
+                    "grouping.default_config_set",
+                    sample_rate=options.get("grouping.config_transition.metrics_sample_rate"),
+                    tags={
+                        "source": source,
+                        "reason": "new_project" if not project.first_event else "backfill",
+                    },
+                )
+                outcome = "record created"
+            else:
+                metrics.incr(
+                    "grouping.outdated_config_updated",
+                    sample_rate=options.get("grouping.config_transition.metrics_sample_rate"),
+                    tags={
+                        "source": source,
+                        "current_config": current_config,
+                    },
+                )
+                # TODO: Temporary log to debug how we're still landing in this branch even though
+                # theoretically there are no projects on outdated configs
+                logger.info(
+                    "grouping.outdated_config_updated",
+                    extra={
+                        "project_id": project.id,
+                        "source": source,
+                        "current_config": current_config,
+                        "project_option_exists": project_option_exists,
+                        "options_epoch": project.get_option("sentry:option-epoch"),
+                    },
+                )
+                outcome = "record updated"
+
+            return outcome
+    except UnableToAcquireLock:
+        return "skipped - race condition"
 
 
 def is_in_transition(project: Project) -> bool:
@@ -95,14 +143,3 @@ def is_in_transition(project: Project) -> bool:
     secondary_grouping_expiry = project.get_option("sentry:secondary_grouping_expiry")
 
     return bool(secondary_grouping_config) and (secondary_grouping_expiry or 0) >= time.time()
-
-
-def project_uses_optimized_grouping(project: Project) -> bool:
-    primary_grouping_config = project.get_option("sentry:grouping_config")
-    secondary_grouping_config = project.get_option("sentry:secondary_grouping_config")
-    has_mobile_config = "mobile:2021-02-12" in [primary_grouping_config, secondary_grouping_config]
-
-    return not has_mobile_config and features.has(
-        "organizations:grouping-suppress-unnecessary-secondary-hash",
-        project.organization,
-    )

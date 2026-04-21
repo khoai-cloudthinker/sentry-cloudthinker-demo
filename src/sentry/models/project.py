@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
-from typing import TYPE_CHECKING, ClassVar
+from collections.abc import Callable, Collection, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid1
 
 import sentry_sdk
@@ -16,45 +16,45 @@ from django.utils.http import urlencode
 from django.utils.translation import gettext_lazy as _
 
 from bitfield import TypedClassBitField
-from sentry import projectoptions
 from sentry.backup.dependencies import PrimaryKeyMap
 from sentry.backup.helpers import ImportFlags
 from sentry.backup.scopes import ImportScope, RelocationScope
-from sentry.constants import RESERVED_PROJECT_SLUGS, ObjectStatus
-from sentry.db.mixin import PendingDeletionMixin, delete_pending_deletion_option
+from sentry.constants import PROJECT_SLUG_MAX_LENGTH, RESERVED_PROJECT_SLUGS, ObjectStatus
 from sentry.db.models import (
-    BaseManager,
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
     Model,
-    OptionManager,
-    Value,
     region_silo_model,
     sane_repr,
 )
 from sentry.db.models.fields.slug import SentrySlugField
+from sentry.db.models.manager.base import BaseManager
 from sentry.db.models.utils import slugify_instance
+from sentry.db.pending_deletion import (
+    delete_pending_deletion_option,
+    rename_on_pending_deletion,
+    reset_pending_deletion_field_names,
+)
+from sentry.hybridcloud.models.outbox import RegionOutbox, outbox_context
+from sentry.hybridcloud.outbox.category import OutboxCategory, OutboxScope
 from sentry.locks import locks
 from sentry.models.grouplink import GroupLink
-from sentry.models.options.option import OptionMixin
-from sentry.models.outbox import OutboxCategory, OutboxScope, RegionOutbox, outbox_context
 from sentry.models.team import Team
 from sentry.monitors.models import MonitorEnvironment, MonitorStatus
-from sentry.services.hybrid_cloud.notifications import notifications_service
-from sentry.services.hybrid_cloud.user import RpcUser
-from sentry.services.hybrid_cloud.user.service import user_service
-from sentry.snuba.models import SnubaQuery
+from sentry.notifications.services import notifications_service
+from sentry.users.services.user import RpcUser
+from sentry.users.services.user.service import user_service
 from sentry.utils import metrics
 from sentry.utils.colors import get_hashed_color
 from sentry.utils.iterators import chunked
 from sentry.utils.query import RangeQuerySetWrapper
 from sentry.utils.retries import TimedRetryPolicy
-from sentry.utils.snowflake import SnowflakeIdMixin
+from sentry.utils.snowflake import save_with_snowflake_id, snowflake_id_model
 
 if TYPE_CHECKING:
-    from sentry.models.user import User
-
-SENTRY_USE_SNOWFLAKE = getattr(settings, "SENTRY_USE_SNOWFLAKE", False)
+    from sentry.models.options.project_option import ProjectOptionManager
+    from sentry.models.options.project_template_option import ProjectTemplateOptionManager
+    from sentry.users.models.user import User
 
 # NOTE:
 # - When you modify this list, ensure that the platform IDs listed in "sentry/static/app/data/platforms.tsx" match.
@@ -85,11 +85,13 @@ GETTING_STARTED_DOCS_PLATFORMS = [
     "go",
     "go-echo",
     "go-fasthttp",
+    "go-fiber",
     "go-gin",
     "go-http",
     "go-iris",
     "go-martini",
     "go-negroni",
+    "godot",
     "ionic",
     "java",
     "java-log4j2",
@@ -104,8 +106,12 @@ GETTING_STARTED_DOCS_PLATFORMS = [
     "javascript-nextjs",
     "javascript-react",
     "javascript-remix",
+    "javascript-solid",
+    "javascript-solidstart",
     "javascript-svelte",
     "javascript-sveltekit",
+    "javascript-tanstackstart-react",
+    "javascript-nuxt",
     "javascript-vue",
     "kotlin",
     "minidump",
@@ -115,6 +121,8 @@ GETTING_STARTED_DOCS_PLATFORMS = [
     "node",
     "node-awslambda",
     "node-azurefunctions",
+    "node-cloudflare-pages",
+    "node-cloudflare-workers",
     "node-connect",
     "node-express",
     "node-fastify",
@@ -173,7 +181,8 @@ class ProjectManager(BaseManager["Project"]):
 
         projects_by_user_id = defaultdict(set)
         for project_id, user_id in project_rows:
-            projects_by_user_id[user_id].add(project_id)
+            if user_id is not None:
+                projects_by_user_id[user_id].add(project_id)
         return projects_by_user_id
 
     def get_for_user_ids(self, user_ids: Collection[int]) -> QuerySet:
@@ -214,8 +223,9 @@ class ProjectManager(BaseManager["Project"]):
         return sorted(project_list, key=lambda x: x.name.lower())
 
 
+@snowflake_id_model
 @region_silo_model
-class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
+class Project(Model):
     from sentry.models.projectteam import ProjectTeam
 
     """
@@ -225,7 +235,7 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
 
     __relocation_scope__ = RelocationScope.Organization
 
-    slug = SentrySlugField(null=True)
+    slug = SentrySlugField(max_length=PROJECT_SLUG_MAX_LENGTH)
     # DEPRECATED do not use, prefer slug
     name = models.CharField(max_length=200)
     forced_color = models.CharField(max_length=6, null=True, blank=True)
@@ -246,6 +256,9 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
     # will have their first_event field set to date_added
     first_event = models.DateTimeField(null=True)
     template = FlexibleForeignKey("sentry.ProjectTemplate", null=True)
+
+    # external_id for the projects managed/provisioned through the 3rd party
+    external_id = models.CharField(max_length=256, null=True)
 
     class flags(TypedClassBitField):
         # WARNING: Only add flags to the bottom of this list
@@ -302,6 +315,36 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         # This Project has enough issue volume to use high priority alerts
         has_high_priority_alerts: bool
 
+        # This Project has sent insight request spans
+        has_insights_http: bool
+
+        # This Project has sent insight db spans
+        has_insights_db: bool
+
+        # This Project has sent insight assets spans
+        has_insights_assets: bool
+
+        # This Project has sent insight app starts spans
+        has_insights_app_start: bool
+
+        # This Project has sent insight screen load spans
+        has_insights_screen_load: bool
+
+        # This Project has sent insight vitals spans
+        has_insights_vitals: bool
+
+        # This Project has sent insight caches spans
+        has_insights_caches: bool
+
+        # This Project has sent insight queues spans
+        has_insights_queues: bool
+
+        # This Project has sent insight llm monitoring spans
+        has_insights_llm_monitoring: bool
+
+        # This Project has sent feature flags
+        has_flags: bool
+
         bitfield_default = 10
         bitfield_null = True
 
@@ -311,11 +354,9 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
     class Meta:
         app_label = "sentry"
         db_table = "sentry_project"
-        unique_together = (("organization", "slug"),)
+        unique_together = (("organization", "slug"), ("organization", "external_id"))
 
     __repr__ = sane_repr("team_id", "name", "slug", "organization_id")
-
-    _rename_fields_on_pending_delete = frozenset(["slug"])
 
     def __str__(self):
         return f"{self.name} ({self.slug})"
@@ -331,12 +372,27 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
             span.set_data("project_slug", self.slug)
             return Counter.increment(self, delta)
 
-    def save(self, *args, **kwargs):
-        if not self.slug:
-            lock = locks.get(
-                f"slug:project:{self.organization_id}", duration=5, name="project_slug"
+    def _save_project(self, *args, **kwargs):
+        if settings.SENTRY_USE_SNOWFLAKE:
+            snowflake_redis_key = "project_snowflake_key"
+            save_with_snowflake_id(
+                instance=self,
+                snowflake_redis_key=snowflake_redis_key,
+                save_callback=lambda: super(Project, self).save(*args, **kwargs),
             )
-            with TimedRetryPolicy(10)(lock.acquire):
+        else:
+            super().save(*args, **kwargs)
+
+    def save(self, *args, **kwargs):
+        if getattr(self, "id", None) is not None:
+            # no need to acquire lock if we're updating an existing project
+            self._save_project(*args, **kwargs)
+            return
+
+        # when project is created, we need to acquire a lock to ensure that the generated slug is unique
+        lock = locks.get(f"slug:project:{self.organization_id}", duration=5, name="project_slug")
+        with TimedRetryPolicy(10)(lock.acquire):
+            if not self.slug:
                 slugify_instance(
                     self,
                     self.name,
@@ -344,15 +400,7 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
                     reserved=RESERVED_PROJECT_SLUGS,
                     max_length=50,
                 )
-
-        if SENTRY_USE_SNOWFLAKE:
-            snowflake_redis_key = "project_snowflake_key"
-            self.save_with_snowflake_id(
-                snowflake_redis_key, lambda: super(Project, self).save(*args, **kwargs)
-            )
-        else:
-            super().save(*args, **kwargs)
-        self.update_rev_for_option()
+            self._save_project(*args, **kwargs)
 
     def get_absolute_url(self, params=None):
         path = f"/organizations/{self.organization.slug}/issues/"
@@ -370,21 +418,31 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         return False
 
     @property
-    def option_manager(self) -> OptionManager:
+    def option_manager(self) -> ProjectOptionManager:
         from sentry.models.options.project_option import ProjectOption
 
         return ProjectOption.objects
 
-    def update_option(self, key: str, value: Value) -> bool:
-        projectoptions.update_rev_for_option(self)
-        return super().update_option(key, value)
+    @property
+    def template_manager(self) -> ProjectTemplateOptionManager:
+        from sentry.models.options.project_template_option import ProjectTemplateOption
+
+        return ProjectTemplateOption.objects
+
+    def get_option(
+        self, key: str, default: Any | None = None, validate: Callable[[object], bool] | None = None
+    ) -> Any:
+        # if the option is not set, check the template
+        if not self.option_manager.isset(self, key) and self.template is not None:
+            return self.template_manager.get_value(self.template, key, default, validate)
+
+        return self.option_manager.get_value(self, key, default, validate)
+
+    def update_option(self, key: str, value: Any) -> bool:
+        return self.option_manager.set_value(self, key, value)
 
     def delete_option(self, key: str) -> None:
-        projectoptions.update_rev_for_option(self)
-        super().delete_option(key)
-
-    def update_rev_for_option(self):
-        return projectoptions.update_rev_for_option(self)
+        self.option_manager.unset_value(self, key)
 
     @property
     def color(self):
@@ -409,7 +467,7 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
 
     def get_members_as_rpc_users(self) -> Iterable[RpcUser]:
         member_ids = self.member_set.values_list("user_id", flat=True)
-        return user_service.get_many(filter=dict(user_ids=list(member_ids)))
+        return user_service.get_many_by_id(ids=list(member_ids))
 
     def get_audit_log_data(self):
         return {
@@ -424,15 +482,16 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         return self.slug
 
     def transfer_to(self, organization):
+        from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
         from sentry.incidents.models.alert_rule import AlertRule
+        from sentry.integrations.models.external_issue import ExternalIssue
         from sentry.models.environment import Environment, EnvironmentProject
-        from sentry.models.integrations.external_issue import ExternalIssue
         from sentry.models.projectteam import ProjectTeam
         from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
         from sentry.models.releases.release_project import ReleaseProject
         from sentry.models.rule import Rule
-        from sentry.models.scheduledeletion import RegionScheduledDeletion
         from sentry.monitors.models import Monitor
+        from sentry.snuba.models import SnubaQuery
 
         old_org_id = self.organization_id
         org_changed = old_org_id != organization.id
@@ -468,6 +527,7 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         for rule_id, environment_id in Rule.objects.filter(
             project_id=self.id, environment_id__isnull=False
         ).values_list("id", "environment_id"):
+            assert environment_id is not None
             rules_by_environment_id[environment_id].add(rule_id)
 
         environment_names = dict(
@@ -502,29 +562,31 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         alert_rules = AlertRule.objects.fetch_for_project(self).filter(
             Q(user_id__isnull=False) | Q(team_id__isnull=False)
         )
-        for rule in alert_rules:
+        for alert_rule in alert_rules:
             is_member = False
-            if rule.user_id:
-                is_member = organization.member_set.filter(user_id=rule.user_id).exists()
-            if rule.team_id:
+            if alert_rule.user_id:
+                is_member = organization.member_set.filter(user_id=alert_rule.user_id).exists()
+            if alert_rule.team_id:
                 is_member = Team.objects.filter(
-                    organization_id=organization.id, id=rule.team_id
+                    organization_id=organization.id, id=alert_rule.team_id
                 ).exists()
             if not is_member:
-                rule.update(team_id=None, user_id=None)
-        rules = Rule.objects.filter(
+                alert_rule.update(team_id=None, user_id=None)
+        rule_models = Rule.objects.filter(
             Q(owner_team_id__isnull=False) | Q(owner_user_id__isnull=False), project=self
         )
-        for rule in rules:
+        for rule_model in rule_models:
             is_member = False
-            if rule.owner_user_id:
-                is_member = organization.member_set.filter(user_id=rule.owner_user_id).exists()
-            if rule.owner_team_id:
+            if rule_model.owner_user_id:
+                is_member = organization.member_set.filter(
+                    user_id=rule_model.owner_user_id
+                ).exists()
+            if rule_model.owner_team_id:
                 is_member = Team.objects.filter(
-                    organization_id=organization.id, id=rule.owner_team_id
+                    organization_id=organization.id, id=rule_model.owner_team_id
                 ).exists()
             if not is_member:
-                rule.update(owner_user_id=None, owner_team_id=None)
+                rule_model.update(owner_user_id=None, owner_team_id=None)
 
         # [Rule, AlertRule(SnubaQuery->Environment)]
         # id -> name
@@ -601,7 +663,7 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
     def get_lock_key(self):
         return f"project_token:{self.id}"
 
-    def copy_settings_from(self, project_id):
+    def copy_settings_from(self, project_id: int) -> bool:
         """
         Copies project level settings of the inputted project
         - General Settings
@@ -620,7 +682,13 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
         from sentry.models.projectteam import ProjectTeam
         from sentry.models.rule import Rule
 
-        model_list = [EnvironmentProject, ProjectOwnership, ProjectTeam, Rule]
+        # XXX: this type sucks but it helps the type checker understand
+        model_list: tuple[type[EnvironmentProject | ProjectOwnership | ProjectTeam | Rule], ...] = (
+            EnvironmentProject,
+            ProjectOwnership,
+            ProjectTeam,
+            Rule,
+        )
 
         project = Project.objects.get(id=project_id)
         try:
@@ -664,13 +732,13 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
             object_identifier=project_identifier,
         )
 
-    def delete(self, **kwargs):
+    def delete(self, *args, **kwargs):
         # There is no foreign key relationship so we have to manually cascade.
         notifications_service.remove_notification_settings_for_project(project_id=self.id)
 
         with outbox_context(transaction.atomic(router.db_for_write(Project))):
             Project.outbox_for_update(self.id, self.organization_id).save()
-            return super().delete(**kwargs)
+            return super().delete(*args, **kwargs)
 
     def normalize_before_relocation_import(
         self, pk_map: PrimaryKeyMap, scope: ImportScope, flags: ImportFlags
@@ -685,5 +753,21 @@ class Project(Model, PendingDeletionMixin, OptionMixin, SnowflakeIdMixin):
 
         return old_pk
 
+    # pending deletion implementation
+    _pending_fields = ("slug",)
 
-pre_delete.connect(delete_pending_deletion_option, sender=Project, weak=False)
+    def rename_on_pending_deletion(self) -> None:
+        rename_on_pending_deletion(self.organization_id, self, self._pending_fields)
+
+    def reset_pending_deletion_field_names(self) -> bool:
+        return reset_pending_deletion_field_names(self.organization_id, self, self._pending_fields)
+
+    def delete_pending_deletion_option(self) -> None:
+        delete_pending_deletion_option(self.organization_id, self)
+
+
+pre_delete.connect(
+    lambda instance, **k: instance.delete_pending_deletion_option(),
+    sender=Project,
+    weak=False,
+)

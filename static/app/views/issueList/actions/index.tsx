@@ -1,4 +1,5 @@
 import {Fragment, useEffect, useState} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import {AnimatePresence, type AnimationProps, motion} from 'framer-motion';
 
@@ -8,8 +9,10 @@ import {
   addLoadingMessage,
   clearIndicators,
 } from 'sentry/actionCreators/indicator';
-import {Alert} from 'sentry/components/alert';
-import Checkbox from 'sentry/components/checkbox';
+import {Alert} from 'sentry/components/core/alert';
+import {Checkbox} from 'sentry/components/core/checkbox';
+import {Flex} from 'sentry/components/core/layout';
+import IssueStreamHeaderLabel from 'sentry/components/IssueStreamHeaderLabel';
 import {Sticky} from 'sentry/components/sticky';
 import {t, tct, tn} from 'sentry/locale';
 import GroupStore from 'sentry/stores/groupStore';
@@ -19,10 +22,10 @@ import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import {space} from 'sentry/styles/space';
 import type {PageFilters} from 'sentry/types/core';
 import type {Group} from 'sentry/types/group';
+import {defined} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {uniq} from 'sentry/utils/array/uniq';
 import {useQueryClient} from 'sentry/utils/queryClient';
-import theme from 'sentry/utils/theme';
 import useApi from 'sentry/utils/useApi';
 import useMedia from 'sentry/utils/useMedia';
 import useOrganization from 'sentry/utils/useOrganization';
@@ -32,7 +35,6 @@ import {SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY} from 'sentry/views/issueLi
 
 import ActionSet from './actionSet';
 import Headers from './headers';
-import IssueListSortOptions from './sortOptions';
 import {BULK_LIMIT, BULK_LIMIT_STR, ConfirmAction} from './utils';
 
 type IssueListActionsProps = {
@@ -41,11 +43,9 @@ type IssueListActionsProps = {
   groupIds: string[];
   onDelete: () => void;
   onSelectStatsPeriod: (period: string) => void;
-  onSortChange: (sort: string) => void;
   query: string;
   queryCount: number;
   selection: PageFilters;
-  sort: string;
   statsPeriod: string;
   onActionTaken?: (itemIds: string[], data: IssueUpdateData) => void;
 };
@@ -70,9 +70,7 @@ function ActionsBarPriority({
   handleDelete,
   handleMerge,
   handleUpdate,
-  sort,
   selectedProjectSlug,
-  onSortChange,
   onSelectStatsPeriod,
   isSavedSearchesOpen,
   statsPeriod,
@@ -88,14 +86,12 @@ function ActionsBarPriority({
   multiSelected: boolean;
   narrowViewport: boolean;
   onSelectStatsPeriod: (period: string) => void;
-  onSortChange: (sort: string) => void;
   pageSelected: boolean;
   query: string;
   queryCount: number;
   selectedIdsSet: Set<string>;
   selectedProjectSlug: string | undefined;
   selection: PageFilters;
-  sort: string;
   statsPeriod: string;
 }) {
   const shouldDisplayActions = anySelected && !narrowViewport;
@@ -107,13 +103,14 @@ function ActionsBarPriority({
           <Checkbox
             onChange={() => SelectedGroupStore.toggleSelectAll()}
             checked={pageSelected || (anySelected ? 'indeterminate' : false)}
+            aria-label={pageSelected ? t('Deselect all') : t('Select all')}
             disabled={displayReprocessingActions}
           />
         </ActionsCheckbox>
       )}
       {!displayReprocessingActions && (
         <AnimatePresence initial={false} mode="wait">
-          {shouldDisplayActions && (
+          {shouldDisplayActions ? (
             <HeaderButtonsWrapper key="actions" {...animationProps}>
               <ActionSet
                 queryCount={queryCount}
@@ -131,16 +128,15 @@ function ActionsBarPriority({
                 onUpdate={handleUpdate}
               />
             </HeaderButtonsWrapper>
-          )}
-          {!anySelected && (
-            <HeaderButtonsWrapper key="sort" {...animationProps}>
-              <IssueListSortOptions sort={sort} query={query} onSelect={onSortChange} />
-            </HeaderButtonsWrapper>
+          ) : (
+            <NarrowHeaderButtonsWrapper>
+              <IssueStreamHeaderLabel hideDivider>{t('Issue')}</IssueStreamHeaderLabel>
+            </NarrowHeaderButtonsWrapper>
           )}
         </AnimatePresence>
       )}
       <AnimatePresence initial={false} mode="wait">
-        {!anySelected ? (
+        {anySelected ? null : (
           <AnimatedHeaderItemsContainer key="headers" {...animationProps}>
             <Headers
               onSelectStatsPeriod={onSelectStatsPeriod}
@@ -150,12 +146,6 @@ function ActionsBarPriority({
               isSavedSearchesOpen={isSavedSearchesOpen}
             />
           </AnimatedHeaderItemsContainer>
-        ) : (
-          <motion.div key="sort" {...animationProps}>
-            <SortDropdownMargin>
-              <IssueListSortOptions sort={sort} query={query} onSelect={onSortChange} />
-            </SortDropdownMargin>
-          </motion.div>
         )}
       </AnimatePresence>
     </ActionsBarContainer>
@@ -169,11 +159,9 @@ function IssueListActions({
   onActionTaken,
   onDelete,
   onSelectStatsPeriod,
-  onSortChange,
   queryCount,
   query,
   selection,
-  sort,
   statsPeriod,
 }: IssueListActionsProps) {
   const api = useApi();
@@ -192,8 +180,7 @@ function IssueListActions({
     SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY,
     false
   );
-
-  const hasIssuePriority = organization.features.includes('issue-priority-ui');
+  const theme = useTheme();
 
   const disableActions = useMedia(
     `(max-width: ${
@@ -264,6 +251,26 @@ function IssueListActions({
     });
   }
 
+  // If all selected groups are from the same project, return the project ID.
+  // Otherwise, return the global selection projects. This is important because
+  // resolution in release requires that a project is specified, but the global
+  // selection may not have that information if My Projects is selected.
+  function getSelectedProjectIds(selectedGroupIds: string[] | undefined) {
+    if (!selectedGroupIds) {
+      return selection.projects;
+    }
+
+    const groups = selectedGroupIds.map(id => GroupStore.get(id));
+
+    const projectIds = new Set(groups.map(group => group?.project?.id).filter(defined));
+
+    if (projectIds.size === 1) {
+      return [...projectIds];
+    }
+
+    return selection.projects;
+  }
+
   function handleUpdate(data: IssueUpdateData) {
     if ('status' in data && data.status === 'ignored') {
       const statusDetails =
@@ -295,7 +302,7 @@ function IssueListActions({
       // We need to always respect the projects selected in the global selection header:
       // * users with no global views requires a project to be specified
       // * users with global views need to be explicit about what projects the query will run against
-      const projectConstraints = {project: selection.projects};
+      const projectConstraints = {project: getSelectedProjectIds(itemIds)};
 
       if (itemIds?.length) {
         addLoadingMessage(t('Saving changes\u2026'));
@@ -348,73 +355,28 @@ function IssueListActions({
 
   return (
     <StickyActions>
-      {hasIssuePriority ? (
-        <ActionsBarPriority
-          query={query}
-          queryCount={queryCount}
-          selection={selection}
-          statsPeriod={statsPeriod}
-          onSortChange={onSortChange}
-          allInQuerySelected={allInQuerySelected}
-          pageSelected={pageSelected}
-          selectedIdsSet={selectedIdsSet}
-          displayReprocessingActions={displayReprocessingActions}
-          handleDelete={handleDelete}
-          handleMerge={handleMerge}
-          handleUpdate={handleUpdate}
-          multiSelected={multiSelected}
-          narrowViewport={disableActions}
-          selectedProjectSlug={selectedProjectSlug}
-          isSavedSearchesOpen={isSavedSearchesOpen}
-          sort={sort}
-          anySelected={anySelected}
-          onSelectStatsPeriod={onSelectStatsPeriod}
-        />
-      ) : (
-        <ActionsBarContainer>
-          {!disableActions && (
-            <ActionsCheckbox isReprocessingQuery={displayReprocessingActions}>
-              <Checkbox
-                onChange={() => SelectedGroupStore.toggleSelectAll()}
-                checked={pageSelected || (anySelected ? 'indeterminate' : false)}
-                disabled={displayReprocessingActions}
-              />
-            </ActionsCheckbox>
-          )}
-          {!displayReprocessingActions && (
-            <HeaderButtonsWrapper>
-              {!disableActions && (
-                <ActionSet
-                  queryCount={queryCount}
-                  query={query}
-                  issues={selectedIdsSet}
-                  allInQuerySelected={allInQuerySelected}
-                  anySelected={anySelected}
-                  multiSelected={multiSelected}
-                  selectedProjectSlug={selectedProjectSlug}
-                  onShouldConfirm={action =>
-                    shouldConfirm(action, {pageSelected, selectedIdsSet})
-                  }
-                  onDelete={handleDelete}
-                  onMerge={handleMerge}
-                  onUpdate={handleUpdate}
-                />
-              )}
-              <IssueListSortOptions sort={sort} query={query} onSelect={onSortChange} />
-            </HeaderButtonsWrapper>
-          )}
-          <Headers
-            onSelectStatsPeriod={onSelectStatsPeriod}
-            selection={selection}
-            statsPeriod={statsPeriod}
-            isReprocessingQuery={displayReprocessingActions}
-            isSavedSearchesOpen={isSavedSearchesOpen}
-          />
-        </ActionsBarContainer>
-      )}
+      <ActionsBarPriority
+        query={query}
+        queryCount={queryCount}
+        selection={selection}
+        statsPeriod={statsPeriod}
+        allInQuerySelected={allInQuerySelected}
+        pageSelected={pageSelected}
+        selectedIdsSet={selectedIdsSet}
+        displayReprocessingActions={displayReprocessingActions}
+        handleDelete={handleDelete}
+        handleMerge={handleMerge}
+        handleUpdate={handleUpdate}
+        multiSelected={multiSelected}
+        narrowViewport={disableActions}
+        selectedProjectSlug={selectedProjectSlug}
+        isSavedSearchesOpen={isSavedSearchesOpen}
+        anySelected={anySelected}
+        onSelectStatsPeriod={onSelectStatsPeriod}
+      />
       {!allResultsVisible && pageSelected && (
-        <Alert type="warning" system>
-          <SelectAllNotice data-test-id="issue-list-select-all-notice">
+        <Alert system type="warning">
+          <Flex justify="center" wrap="wrap">
             {allInQuerySelected ? (
               queryCount >= BULK_LIMIT ? (
                 tct(
@@ -435,10 +397,7 @@ function IssueListActions({
                   '%s issues on this page selected.',
                   numIssues
                 )}
-                <SelectAllLink
-                  onClick={() => setAllInQuerySelected(true)}
-                  data-test-id="issue-list-select-all-notice-link"
-                >
+                <SelectAllLink onClick={() => setAllInQuerySelected(true)}>
                   {queryCount >= BULK_LIMIT
                     ? tct(
                         'Select the first [count] issues that match this search query.',
@@ -452,7 +411,7 @@ function IssueListActions({
                 </SelectAllLink>
               </Fragment>
             )}
-          </SelectAllNotice>
+          </Flex>
         </Alert>
       )}
     </StickyActions>
@@ -461,10 +420,10 @@ function IssueListActions({
 
 function useSelectedGroupsState() {
   const [allInQuerySelected, setAllInQuerySelected] = useState(false);
-  const selectedIds = useLegacyStore(SelectedGroupStore);
+  const selectedGroupState = useLegacyStore(SelectedGroupStore);
+  const selectedIds = SelectedGroupStore.getSelectedIds();
 
-  const selected = SelectedGroupStore.getSelectedIds();
-  const projects = [...selected]
+  const projects = [...selectedIds]
     .map(id => GroupStore.get(id))
     .filter((group): group is Group => !!group?.project)
     .map(group => group.project.slug);
@@ -482,7 +441,7 @@ function useSelectedGroupsState() {
 
   useEffect(() => {
     setAllInQuerySelected(false);
-  }, [selectedIds]);
+  }, [selectedGroupState]);
 
   return {
     pageSelected,
@@ -524,19 +483,20 @@ const StickyActions = styled(Sticky)`
   &[data-stuck] > div {
     border-radius: 0;
   }
+
+  border-bottom: 1px solid ${p => p.theme.border};
+  border-top: none;
+  border-radius: ${p => p.theme.borderRadius} ${p => p.theme.borderRadius} 0 0;
 `;
 
 const ActionsBarContainer = styled('div')`
   display: flex;
-  min-height: 45px;
-  padding-top: ${space(1)};
-  padding-bottom: ${space(1)};
+  min-height: 36px;
+  padding-top: ${space(0.5)};
+  padding-bottom: ${space(0.5)};
   align-items: center;
   background: ${p => p.theme.backgroundSecondary};
-  border: 1px solid ${p => p.theme.border};
-  border-top: none;
-  border-radius: ${p => p.theme.panelBorderRadius} ${p => p.theme.panelBorderRadius} 0 0;
-  margin: 0 -1px -1px;
+  border-radius: 6px 6px 0 0;
 `;
 
 const ActionsCheckbox = styled('div')<{isReprocessingQuery: boolean}>`
@@ -560,23 +520,22 @@ const HeaderButtonsWrapper = styled(motion.div)`
   white-space: nowrap;
 `;
 
-const SelectAllNotice = styled('div')`
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-
-  a:not([role='button']) {
-    color: ${p => p.theme.linkColor};
-    border-bottom: none;
+const NarrowHeaderButtonsWrapper = styled(motion.div)`
+  @media (min-width: ${p => p.theme.breakpoints.large}) {
+    width: 50%;
   }
+  flex: 1;
+  margin-left: ${space(1)};
+  margin-right: ${space(2)};
+  display: grid;
+  gap: ${space(0.5)};
+  grid-auto-flow: column;
+  justify-content: space-between;
+  white-space: nowrap;
 `;
 
 const SelectAllLink = styled('a')`
   margin-left: ${space(1)};
-`;
-
-const SortDropdownMargin = styled('div')`
-  margin-right: ${space(1)};
 `;
 
 const AnimatedHeaderItemsContainer = styled(motion.div)`

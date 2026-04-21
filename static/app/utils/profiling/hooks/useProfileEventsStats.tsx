@@ -1,7 +1,7 @@
 import {useMemo} from 'react';
 
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import type {PageFilters} from 'sentry/types';
+import type {PageFilters} from 'sentry/types/core';
 import {transformStatsResponse} from 'sentry/utils/profiling/hooks/utils';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import useOrganization from 'sentry/utils/useOrganization';
@@ -31,15 +31,12 @@ export function useProfileEventsStats<F extends string>({
 
   // when using the profiles dataset and the feature flag is enabled,
   // switch over to the discover dataset under the hood
-  if (
-    dataset === 'profiles' &&
-    organization.features.includes('profiling-using-transactions')
-  ) {
+  if (dataset === 'profiles') {
     dataset = 'discover';
   }
 
   if (dataset === 'discover') {
-    query = `has:profile.id ${query ? `(${query})` : ''}`;
+    query = `(has:profile.id OR (has:profiler.id has:thread.id)) ${query ? `(${query})` : ''}`;
   }
 
   const path = `/organizations/${organization.slug}/events-stats/`;
@@ -53,6 +50,7 @@ export function useProfileEventsStats<F extends string>({
       yAxis: yAxes,
       interval,
       query,
+      partial: 1,
     },
   };
 

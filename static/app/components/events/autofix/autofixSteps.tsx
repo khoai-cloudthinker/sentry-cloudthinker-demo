@@ -1,82 +1,49 @@
-import {Fragment, useEffect, useState} from 'react';
+import {Fragment, useEffect, useRef} from 'react';
 import styled from '@emotion/styled';
+import {AnimatePresence, type AnimationProps, motion} from 'framer-motion';
 
-import {Button} from 'sentry/components/button';
-import DateTime from 'sentry/components/dateTime';
 import {AutofixChanges} from 'sentry/components/events/autofix/autofixChanges';
-import {AutofixRootCause} from 'sentry/components/events/autofix/autofixRootCause';
+import AutofixInsightCards from 'sentry/components/events/autofix/autofixInsightCards';
+import {AutofixOutputStream} from 'sentry/components/events/autofix/autofixOutputStream';
+import {
+  AutofixRootCause,
+  replaceHeadersWithBold,
+} from 'sentry/components/events/autofix/autofixRootCause';
+import {AutofixSolution} from 'sentry/components/events/autofix/autofixSolution';
 import {
   type AutofixData,
   type AutofixProgressItem,
   type AutofixStep,
   AutofixStepType,
 } from 'sentry/components/events/autofix/types';
-import LoadingIndicator from 'sentry/components/loadingIndicator';
-import Panel from 'sentry/components/panels/panel';
-import {
-  IconCheckmark,
-  IconChevron,
-  IconClose,
-  IconCode,
-  IconFatal,
-  IconQuestion,
-} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import usePrevious from 'sentry/utils/usePrevious';
+import testableTransition from 'sentry/utils/testableTransition';
 
-function StepIcon({step}: {step: AutofixStep}) {
-  if (step.type === AutofixStepType.CHANGES) {
-    return <IconCode size="sm" color="gray300" />;
-  }
-
-  if (step.type === AutofixStepType.ROOT_CAUSE_ANALYSIS) {
-    return step.selection ? (
-      <IconCheckmark size="sm" color="green300" isCircled />
-    ) : (
-      <IconQuestion size="sm" color="gray300" />
-    );
-  }
-
-  switch (step.status) {
-    case 'PROCESSING':
-      return <ProcessingStatusIndicator size={14} mini hideMessage />;
-    case 'CANCELLED':
-      return <IconClose size="sm" isCircled color="gray300" />;
-    case 'ERROR':
-      return <IconFatal size="sm" color="red300" />;
-    case 'COMPLETED':
-      return <IconCheckmark size="sm" color="green300" isCircled />;
-    default:
-      return null;
-  }
-}
-
-function stepShouldBeginExpanded(step: AutofixStep) {
-  if (step.type === AutofixStepType.CHANGES) {
-    return true;
-  }
-
-  if (step.type === AutofixStepType.ROOT_CAUSE_ANALYSIS) {
-    return step.selection ? false : true;
-  }
-
-  return step.status !== 'COMPLETED';
-}
-
+const animationProps: AnimationProps = {
+  exit: {opacity: 0},
+  initial: {opacity: 0},
+  animate: {opacity: 1},
+  transition: testableTransition({duration: 0.3}),
+};
 interface StepProps {
   groupId: string;
-  onRetry: () => void;
+  hasErroredStepBefore: boolean;
+  hasStepAbove: boolean;
+  hasStepBelow: boolean;
   runId: string;
   step: AutofixStep;
-  isChild?: boolean;
-  stepNumber?: number;
+  isChangesFirstAppearance?: boolean;
+  isRootCauseFirstAppearance?: boolean;
+  isSolutionFirstAppearance?: boolean;
+  previousDefaultStepIndex?: number;
+  previousInsightCount?: number;
+  shouldCollapseByDefault?: boolean;
 }
 
 interface AutofixStepsProps {
   data: AutofixData;
   groupId: string;
-  onRetry: () => void;
   runId: string;
 }
 
@@ -86,141 +53,199 @@ function isProgressLog(
   return 'message' in item && 'timestamp' in item;
 }
 
-function Progress({
-  progress,
+function Step({
+  step,
   groupId,
   runId,
-  onRetry,
-}: {
-  groupId: string;
-  onRetry: () => void;
-  progress: AutofixProgressItem | AutofixStep;
-  runId: string;
-}) {
-  if (isProgressLog(progress)) {
-    return (
-      <Fragment>
-        <DateTime date={progress.timestamp} format="HH:mm:ss:SSS" />
-        <div>{progress.message}</div>
-      </Fragment>
-    );
-  }
-
+  hasStepBelow,
+  hasStepAbove,
+  hasErroredStepBefore,
+  previousDefaultStepIndex,
+  previousInsightCount,
+  isRootCauseFirstAppearance,
+  isSolutionFirstAppearance,
+  isChangesFirstAppearance,
+}: StepProps) {
   return (
-    <ProgressStepContainer>
-      <Step step={progress} isChild groupId={groupId} runId={runId} onRetry={onRetry} />
-    </ProgressStepContainer>
-  );
-}
-
-export function Step({step, isChild, groupId, runId, onRetry}: StepProps) {
-  const previousStepStatus = usePrevious(step.status);
-  const isActive = step.status !== 'PENDING' && step.status !== 'CANCELLED';
-  const [isExpanded, setIsExpanded] = useState(() => stepShouldBeginExpanded(step));
-
-  useEffect(() => {
-    if (
-      previousStepStatus &&
-      previousStepStatus !== step.status &&
-      step.status === 'COMPLETED'
-    ) {
-      setIsExpanded(false);
-    }
-  }, [previousStepStatus, step.status]);
-
-  const logs: AutofixProgressItem[] = step.progress?.filter(isProgressLog) ?? [];
-  const activeLog = step.completedMessage ?? logs.at(-1)?.message ?? null;
-  const hasContent = Boolean(
-    step.completedMessage ||
-      step.progress?.length ||
-      step.type !== AutofixStepType.DEFAULT
-  );
-  const canToggle = Boolean(isActive && hasContent);
-
-  return (
-    <StepCard active={isActive}>
-      <StepHeader
-        canToggle={canToggle}
-        isChild={isChild}
-        onClick={() => {
-          if (canToggle) {
-            setIsExpanded(value => !value);
-          }
-        }}
-      >
-        <StepHeaderLeft>
-          <StepIconContainer>
-            <StepIcon step={step} />
-          </StepIconContainer>
-          <StepTitle>{step.title}</StepTitle>
-          {activeLog && !isExpanded && (
-            <StepHeaderDescription>{activeLog}</StepHeaderDescription>
-          )}
-        </StepHeaderLeft>
-        <StepHeaderRight>
-          {canToggle ? (
-            <Button
-              icon={<IconChevron size="xs" direction={isExpanded ? 'down' : 'right'} />}
-              aria-label={t('Toggle step details')}
-              aria-expanded={isExpanded}
-              size="zero"
-              borderless
-            />
-          ) : null}
-        </StepHeaderRight>
-      </StepHeader>
-      {isExpanded && (
-        <Fragment>
-          {step.completedMessage && <StepBody>{step.completedMessage}</StepBody>}
-          {step.progress && step.progress.length > 0 ? (
-            <ProgressContainer>
-              {step.progress.map((progress, i) => (
-                <Progress
-                  progress={progress}
-                  key={i}
+    <StepCard id={`autofix-step-${step.id}`} data-step-type={step.type}>
+      <ContentWrapper>
+        <AnimatePresence initial={false}>
+          <AnimationWrapper key="content" {...animationProps}>
+            <Fragment>
+              {hasErroredStepBefore && hasStepAbove && (
+                <StepMessage>
+                  {t('Seer encountered an error. Restarting step from scratch...')}
+                </StepMessage>
+              )}
+              {step.type === AutofixStepType.DEFAULT && (
+                <AutofixInsightCards
+                  insights={step.insights}
+                  hasStepBelow={hasStepBelow}
+                  hasStepAbove={hasStepAbove}
+                  stepIndex={step.index}
                   groupId={groupId}
                   runId={runId}
-                  onRetry={onRetry}
                 />
-              ))}
-            </ProgressContainer>
-          ) : null}
-          {step.type === AutofixStepType.ROOT_CAUSE_ANALYSIS && (
-            <AutofixRootCause
-              groupId={groupId}
-              runId={runId}
-              causes={step.causes}
-              rootCauseSelection={step.selection}
-            />
-          )}
-          {step.type === AutofixStepType.CHANGES && (
-            <AutofixChanges step={step} groupId={groupId} onRetry={onRetry} />
-          )}
-        </Fragment>
-      )}
+              )}
+              {step.type === AutofixStepType.ROOT_CAUSE_ANALYSIS && (
+                <AutofixRootCause
+                  groupId={groupId}
+                  runId={runId}
+                  causes={step.causes}
+                  rootCauseSelection={step.selection}
+                  terminationReason={step.termination_reason}
+                  agentCommentThread={step.agent_comment_thread ?? undefined}
+                  previousDefaultStepIndex={previousDefaultStepIndex}
+                  previousInsightCount={previousInsightCount}
+                  isRootCauseFirstAppearance={isRootCauseFirstAppearance}
+                />
+              )}
+              {step.type === AutofixStepType.SOLUTION && (
+                <AutofixSolution
+                  groupId={groupId}
+                  runId={runId}
+                  solution={step.solution}
+                  description={step.description}
+                  solutionSelected={step.solution_selected}
+                  customSolution={step.custom_solution}
+                  previousDefaultStepIndex={previousDefaultStepIndex}
+                  previousInsightCount={previousInsightCount}
+                  agentCommentThread={step.agent_comment_thread ?? undefined}
+                  isSolutionFirstAppearance={isSolutionFirstAppearance}
+                />
+              )}
+              {step.type === AutofixStepType.CHANGES && (
+                <AutofixChanges
+                  step={step}
+                  groupId={groupId}
+                  runId={runId}
+                  previousDefaultStepIndex={previousDefaultStepIndex}
+                  previousInsightCount={previousInsightCount}
+                  agentCommentThread={step.agent_comment_thread ?? undefined}
+                  isChangesFirstAppearance={isChangesFirstAppearance}
+                />
+              )}
+            </Fragment>
+          </AnimationWrapper>
+        </AnimatePresence>
+      </ContentWrapper>
     </StepCard>
   );
 }
 
-export function AutofixSteps({data, groupId, runId, onRetry}: AutofixStepsProps) {
+export function AutofixSteps({data, groupId, runId}: AutofixStepsProps) {
+  const steps = data.steps;
+  const isMountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  if (!steps?.length) {
+    return null;
+  }
+
+  const lastStep = steps[steps.length - 1];
+  const logs: AutofixProgressItem[] = lastStep!.progress?.filter(isProgressLog) ?? [];
+  const activeLog =
+    lastStep!.completedMessage ??
+    replaceHeadersWithBold(logs.at(-1)?.message ?? '') ??
+    '';
+
+  const isInitialMount = !isMountedRef.current;
+
   return (
     <div>
-      {data.steps?.map((step, index) => (
-        <Step
-          step={step}
-          key={step.id}
-          stepNumber={index + 1}
-          groupId={groupId}
-          runId={runId}
-          onRetry={onRetry}
-        />
-      ))}
+      {steps.map((step, index) => {
+        const previousDefaultStepIndex = steps
+          .slice(0, index)
+          .findLastIndex(s => s.type === AutofixStepType.DEFAULT);
+        const previousDefaultStep =
+          previousDefaultStepIndex >= 0 ? steps[previousDefaultStepIndex] : undefined;
+        const previousInsightCount =
+          previousDefaultStep?.type === AutofixStepType.DEFAULT
+            ? previousDefaultStep.insights.length
+            : undefined;
+
+        const previousStep = index > 0 ? steps[index - 1] : null;
+        const previousStepErrored =
+          previousStep !== null &&
+          previousStep?.type === step.type &&
+          previousStep.status === 'ERROR';
+        const nextStep = index + 1 < steps.length ? steps[index + 1] : null;
+        const twoInsightStepsInARow =
+          nextStep?.type === AutofixStepType.DEFAULT &&
+          step.type === AutofixStepType.DEFAULT &&
+          step.insights.length > 0 &&
+          nextStep.insights.length > 0;
+        const stepBelowProcessingAndEmpty =
+          nextStep?.type === AutofixStepType.DEFAULT &&
+          nextStep?.status === 'PROCESSING' &&
+          nextStep?.insights?.length === 0;
+
+        return (
+          <div key={step.id}>
+            <Step
+              step={step}
+              hasStepBelow={
+                index + 1 < steps.length &&
+                !twoInsightStepsInARow &&
+                !stepBelowProcessingAndEmpty
+              }
+              hasStepAbove
+              groupId={groupId}
+              runId={runId}
+              hasErroredStepBefore={previousStepErrored}
+              shouldCollapseByDefault={
+                step.type === AutofixStepType.DEFAULT &&
+                nextStep !== null &&
+                !twoInsightStepsInARow
+              }
+              previousDefaultStepIndex={
+                previousDefaultStepIndex >= 0 ? previousDefaultStepIndex : undefined
+              }
+              previousInsightCount={previousInsightCount}
+              isRootCauseFirstAppearance={
+                step.type === AutofixStepType.ROOT_CAUSE_ANALYSIS && !isInitialMount
+              }
+              isSolutionFirstAppearance={
+                step.type === AutofixStepType.SOLUTION && !isInitialMount
+              }
+              isChangesFirstAppearance={
+                step.type === AutofixStepType.CHANGES && !isInitialMount
+              }
+            />
+          </div>
+        );
+      })}
+      {((activeLog && lastStep!.status === 'PROCESSING') || lastStep!.output_stream) &&
+        lastStep!.type !== AutofixStepType.CHANGES && (
+          <AutofixOutputStream
+            stream={lastStep!.output_stream ?? ''}
+            activeLog={activeLog}
+            groupId={groupId}
+            runId={runId}
+            responseRequired={lastStep!.status === 'WAITING_FOR_USER_RESPONSE'}
+            autofixData={data}
+          />
+        )}
     </div>
   );
 }
 
-const StepCard = styled(Panel)<{active?: boolean}>`
-  opacity: ${p => (p.active ? 1 : 0.6)};
+const StepMessage = styled('div')`
+  overflow: hidden;
+  padding: ${space(1)};
+  color: ${p => p.theme.subText};
+  font-size: ${p => p.theme.fontSizeSmall};
+  justify-content: flex-start;
+  text-align: left;
+`;
+
+const StepCard = styled('div')`
   overflow: hidden;
 
   :last-child {
@@ -228,87 +253,17 @@ const StepCard = styled(Panel)<{active?: boolean}>`
   }
 `;
 
-const StepHeader = styled('div')<{canToggle: boolean; isChild?: boolean}>`
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: ${space(2)};
-  gap: ${space(1)};
-  font-size: ${p => p.theme.fontSizeMedium};
-  font-family: ${p => p.theme.text.family};
-  cursor: ${p => (p.canToggle ? 'pointer' : 'default')};
-
-  &:last-child {
-    padding-bottom: ${space(2)};
-  }
-`;
-
-const StepHeaderLeft = styled('div')`
-  display: flex;
-  align-items: center;
-  flex: 1;
-  overflow: hidden;
-`;
-
-const StepHeaderDescription = styled('div')`
-  font-size: ${p => p.theme.fontSizeSmall};
-  color: ${p => p.theme.subText};
-  padding: 0 ${space(2)} 0 ${space(1)};
-  margin-left: ${space(1)};
-  border-left: 1px solid ${p => p.theme.border};
-  flex-grow: 1;
-  ${p => p.theme.overflowEllipsis};
-`;
-
-const StepIconContainer = styled('div')`
-  display: flex;
-  align-items: center;
-  margin-right: ${space(1)};
-`;
-
-const StepHeaderRight = styled('div')`
-  display: flex;
-  align-items: center;
-  gap: ${space(1)};
-`;
-
-const StepTitle = styled('div')`
-  font-weight: bold;
-  white-space: nowrap;
-  display: flex;
-  flex-shrink: 1;
-  align-items: center;
-  flex-grow: 0;
-
-  span {
-    margin-right: ${space(1)};
-  }
-`;
-
-const StepBody = styled('p')`
-  padding: 0 ${space(2)} ${space(2)} ${space(2)};
-  margin: -${space(1)} 0 0 0;
-`;
-
-const ProcessingStatusIndicator = styled(LoadingIndicator)`
-  && {
-    margin: 0;
-    height: 14px;
-    width: 14px;
-  }
-`;
-
-const ProgressContainer = styled('div')`
-  background: ${p => p.theme.backgroundSecondary};
-  border-top: 1px solid ${p => p.theme.border};
-  padding: ${space(2)};
+const ContentWrapper = styled(motion.div)`
   display: grid;
-  gap: ${space(1)} ${space(2)};
-  grid-template-columns: auto 1fr;
-  font-size: ${p => p.theme.fontSizeSmall};
-  font-family: ${p => p.theme.text.familyMono};
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 300ms;
+  will-change: grid-template-rows;
+
+  > div {
+    /* So that focused element outlines don't get cut off */
+    padding: 0 1px;
+    overflow: hidden;
+  }
 `;
 
-const ProgressStepContainer = styled('div')`
-  grid-column: 1/-1;
-`;
+const AnimationWrapper = styled(motion.div)``;

@@ -1,13 +1,14 @@
-import {Fragment, useState} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
-import ReplayRageClickSdkVersionBanner from 'sentry/components/replays/replayRageClickSdkVersionBanner';
+import {Button} from 'sentry/components/core/button';
+import LoadingIndicator from 'sentry/components/loadingIndicator';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import {useHaveSelectedProjectsSentAnyReplayEvents} from 'sentry/utils/replays/hooks/useReplayOnboarding';
 import {MIN_DEAD_RAGE_CLICK_SDK} from 'sentry/utils/replays/sdkVersions';
 import useRouteAnalyticsParams from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
+import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
 import useProjectSdkNeedsUpdate from 'sentry/utils/useProjectSdkNeedsUpdate';
@@ -32,9 +33,15 @@ export default function ListContent() {
     projectId: projects.map(String),
   });
 
-  const {allMobileProj} = useAllMobileProj();
+  const {allMobileProj} = useAllMobileProj({replayPlatforms: true});
+  const [widgetIsOpen, setWidgetIsOpen] = useLocalStorageState(
+    `replay-dead-rage-widget-open`,
+    true
+  );
 
-  const [widgetIsOpen, setWidgetIsOpen] = useState(true);
+  const isLoading = hasSentReplays.fetching || rageClicksSdkVersion.isFetching;
+  const showDeadRageClickCards =
+    !rageClicksSdkVersion.needsUpdate && !allMobileProj && !isLoading;
 
   useRouteAnalyticsParams({
     hasSessionReplay,
@@ -42,10 +49,7 @@ export default function ListContent() {
     hasRageClickMinSDK: !rageClicksSdkVersion.needsUpdate,
   });
 
-  if (hasSentReplays.fetching || rageClicksSdkVersion.isFetching) {
-    return null;
-  }
-
+  // show onboarding
   if (!hasSessionReplay || !hasSentReplays.hasSentOneReplay) {
     return (
       <Fragment>
@@ -58,34 +62,21 @@ export default function ListContent() {
     );
   }
 
-  if (rageClicksSdkVersion.needsUpdate) {
-    return (
-      <Fragment>
-        <FiltersContainer>
-          <ReplaysFilters />
-          <ReplaysSearch />
-        </FiltersContainer>
-        <ReplayRageClickSdkVersionBanner />
-        <ReplaysList />
-      </Fragment>
-    );
-  }
-
   return (
     <Fragment>
       <FiltersContainer>
         <ReplaysFilters />
         <SearchWrapper>
           <ReplaysSearch />
-          {!allMobileProj && (
+          {showDeadRageClickCards && (
             <Button onClick={() => setWidgetIsOpen(!widgetIsOpen)}>
               {widgetIsOpen ? t('Hide Widgets') : t('Show Widgets')}
             </Button>
           )}
         </SearchWrapper>
       </FiltersContainer>
-      {widgetIsOpen && !allMobileProj ? <DeadRageSelectorCards /> : null}
-      <ReplaysList />
+      {widgetIsOpen && showDeadRageClickCards ? <DeadRageSelectorCards /> : null}
+      {isLoading ? <LoadingIndicator /> : <ReplaysList />}
     </Fragment>
   );
 }
@@ -98,6 +89,7 @@ const FiltersContainer = styled('div')`
 `;
 
 const SearchWrapper = styled(FiltersContainer)`
-  flex-grow: 1;
+  flex: 1;
+  min-width: 0;
   flex-wrap: nowrap;
 `;

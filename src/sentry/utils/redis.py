@@ -129,8 +129,7 @@ class RedisClusterManager:
         hosts: list[dict[Any, Any]] | dict[Any, Any] | None = None,
         client_args: dict[str, Any] | None = None,
         **config: Any,
-    ) -> RedisCluster[bytes] | StrictRedis[bytes]:
-        ...
+    ) -> RedisCluster[bytes] | StrictRedis[bytes]: ...
 
     @overload
     def _factory(
@@ -142,8 +141,7 @@ class RedisClusterManager:
         hosts: list[dict[Any, Any]] | dict[Any, Any] | None = None,
         client_args: dict[str, Any] | None = None,
         **config: Any,
-    ) -> RedisCluster[str] | StrictRedis[str]:
-        ...
+    ) -> RedisCluster[str] | StrictRedis[str]: ...
 
     def _factory(
         self,
@@ -171,9 +169,9 @@ class RedisClusterManager:
 
         # Redis cluster does not wait to attempt to connect. We'd prefer to not
         # make TCP connections on boot. Wrap the client in a lazy proxy object.
-        def cluster_factory() -> RedisCluster[
-            bytes
-        ] | StrictRedis[bytes] | RedisCluster[str] | StrictRedis[str]:
+        def cluster_factory() -> (
+            RedisCluster[bytes] | StrictRedis[bytes] | RedisCluster[str] | StrictRedis[str]
+        ):
             if is_redis_cluster:
                 return RetryingRedisCluster(
                     # Intentionally copy hosts here because redis-cluster-py
@@ -323,7 +321,7 @@ def validate_dynamic_cluster(
         else:
             raise AssertionError("unreachable")
     except Exception as e:
-        raise InvalidConfiguration(str(e))
+        raise InvalidConfiguration(str(e)) from e
 
 
 def check_cluster_versions(
@@ -338,7 +336,7 @@ def check_cluster_versions(
         cluster.disconnect_pools()
     except Exception as e:
         # Any connection issues should be caught here.
-        raise InvalidConfiguration(str(e))
+        raise InvalidConfiguration(str(e)) from e
 
     versions = {}
     for id, info in results.value.items():

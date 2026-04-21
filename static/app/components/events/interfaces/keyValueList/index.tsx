@@ -3,10 +3,10 @@ import styled from '@emotion/styled';
 import classNames from 'classnames';
 import sortBy from 'lodash/sortBy';
 
+import {ValueLink} from 'sentry/components/keyValueData';
 import {space} from 'sentry/styles/space';
-import type {KeyValueListData} from 'sentry/types';
+import type {KeyValueListData} from 'sentry/types/group';
 import {defined} from 'sentry/utils';
-import theme from 'sentry/utils/theme';
 
 import type {ValueProps} from './value';
 import {Value} from './value';
@@ -33,7 +33,7 @@ function KeyValueList({
     return null;
   }
 
-  const keyValueData = shouldSort ? sortBy(data, [({key}) => key.toLowerCase()]) : data;
+  const keyValueData = shouldSort ? sortBy(data, [({key}) => key?.toLowerCase()]) : data;
 
   return (
     <Table
@@ -51,6 +51,7 @@ function KeyValueList({
               meta,
               subjectIcon,
               subjectDataTestId,
+              action,
               actionButton,
               isContextData: valueIsContextData,
               isMultiValue,
@@ -65,11 +66,17 @@ function KeyValueList({
               raw,
             };
 
+            const valueItem = action?.link ? (
+              <ValueLink to={action.link}>{<Value {...valueProps} />}</ValueLink>
+            ) : (
+              <Value {...valueProps} />
+            );
+
             const valueContainer =
               isMultiValue && Array.isArray(value) ? (
                 <MultiValueContainer values={value} />
               ) : (
-                <Value {...valueProps} />
+                valueItem
               );
 
             return (
@@ -98,7 +105,7 @@ function KeyValueList({
   );
 }
 
-function MultiValueContainer({values}: {values: string[]}): JSX.Element {
+function MultiValueContainer({values}: {values: string[]}): React.JSX.Element {
   return (
     <Fragment>
       {values.map((val, idx) => (
@@ -111,7 +118,7 @@ function MultiValueContainer({values}: {values: string[]}): JSX.Element {
 export default KeyValueList;
 
 const TableSubject = styled('td')<{wide?: boolean}>`
-  @media (min-width: ${theme.breakpoints.large}) {
+  @media (min-width: ${p => p.theme.breakpoints.large}) {
     max-width: ${p => (p.wide ? '620px !important' : 'none')};
   }
 `;

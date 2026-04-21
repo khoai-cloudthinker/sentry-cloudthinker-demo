@@ -1,8 +1,8 @@
+import orjson
 from django.utils.functional import cached_property
 
 from sentry.interfaces.base import Interface
 from sentry.security import csp
-from sentry.utils import json
 from sentry.web.helpers import render_to_string
 
 __all__ = ("Csp", "Hpkp", "ExpectCT", "ExpectStaple")
@@ -15,10 +15,12 @@ DEFAULT_DISALLOWED_SOURCES = (
     "ms-browser-extension",
     "chrome://*",
     "chrome-extension://*",
+    "chrome-extension",
     "chromeinvokeimmediate://*",
     "chromenull://*",
     "data:text/html,chromewebdata",
     "safari-extension://*",
+    "safari-web-extension://*",
     "mxaddon-pkg://*",
     "jar://*",
     "webviewprogressproxy://*",
@@ -149,7 +151,7 @@ class Csp(SecurityReport):
     """
     A CSP violation report.
 
-    See also: http://www.w3.org/TR/CSP/#violation-reports
+    See also: https://www.w3.org/TR/CSP/#violation-events
 
     >>> {
     >>>     "document_uri": "http://example.com/",
@@ -172,8 +174,11 @@ class Csp(SecurityReport):
         data.setdefault("effective_directive", None)
         return super().to_python(data, **kwargs)
 
-    def to_string(self, is_public=False, **kwargs):
-        return json.dumps({"csp-report": self.get_api_context()})
+    def to_string(self, event) -> str:
+        return orjson.dumps(
+            {"csp-report": self.get_api_context()},
+            option=orjson.OPT_UTC_Z | orjson.OPT_NON_STR_KEYS,
+        ).decode()
 
     def to_email_html(self, event, **kwargs):
         return render_to_string(

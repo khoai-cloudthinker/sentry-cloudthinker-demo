@@ -7,6 +7,7 @@ from django.urls import reverse
 
 from sentry.replays.lib.storage import FilestoreBlob, RecordingSegmentStorageMeta, StorageBlob
 from sentry.replays.testutils import mock_replay
+from sentry.replays.usecases.pack import pack
 from sentry.testutils.cases import APITestCase, ReplaysSnubaTestCase, TransactionTestCase
 from sentry.testutils.helpers.response import close_streaming_response
 
@@ -101,6 +102,18 @@ class FilestoreProjectReplayRecordingSegmentIndexTestCase(TransactionTestCase):
         assert response.get("Content-Type") == "application/json"
         assert b'[[{"test":"hello 1"}],[{"test":"hello 2"}]]' == close_streaming_response(response)
 
+    def test_index_download_packed(self):
+        """Test packed segment data is readable."""
+        self.save_recording_segment(0, pack(b'[{"test":"hello 0"}]', b"video-bytes"))
+        self.save_recording_segment(1, pack(b'[{"test":"hello 1"}]', None))
+
+        with self.feature("organizations:session-replay"):
+            response = self.client.get(self.url + "?download=true")
+
+        assert response.status_code == 200
+        assert response.get("Content-Type") == "application/json"
+        assert b'[[{"test":"hello 0"}],[{"test":"hello 1"}]]' == close_streaming_response(response)
+
 
 class StorageProjectReplayRecordingSegmentIndexTestCase(
     FilestoreProjectReplayRecordingSegmentIndexTestCase, APITestCase, ReplaysSnubaTestCase
@@ -161,6 +174,36 @@ class StorageProjectReplayRecordingSegmentIndexTestCase(
         assert response.status_code == 200
         assert response.get("Content-Type") == "application/json"
         assert close_streaming_response(response) == b"[]"
+
+    def test_delayed_ingestion_returns_empty_lists(self):
+        """Assert archived segment metadata returns no results."""
+        self.store_replays(
+            mock_replay(
+                datetime.datetime.now() - datetime.timedelta(seconds=22),
+                self.project.id,
+                self.replay_id,
+                segment_id=0,
+                retention_days=30,
+                is_archived=False,
+            )
+        )
+        self.store_replays(
+            mock_replay(
+                datetime.datetime.now() - datetime.timedelta(seconds=22),
+                self.project.id,
+                self.replay_id,
+                segment_id=1,
+                retention_days=30,
+                is_archived=False,
+            )
+        )
+
+        with self.feature("organizations:session-replay"):
+            response = self.client.get(self.url + "?download=true")
+
+        assert response.status_code == 200
+        assert response.get("Content-Type") == "application/json"
+        assert close_streaming_response(response) == b"[[],[]]"
 
     def test_blob_does_not_exist(self):
         """Assert missing blobs return default value."""

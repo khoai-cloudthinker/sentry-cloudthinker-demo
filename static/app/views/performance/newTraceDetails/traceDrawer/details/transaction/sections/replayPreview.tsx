@@ -1,22 +1,27 @@
 import styled from '@emotion/styled';
 
-import {REPLAY_CLIP_OFFSETS} from 'sentry/components/events/eventReplay';
 import ReplayClipPreview from 'sentry/components/events/eventReplay/replayClipPreview';
-import {LazyRender} from 'sentry/components/lazyRender';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {EventTransaction, Organization} from 'sentry/types';
+import type {EventTransaction} from 'sentry/types/event';
+import type {Organization} from 'sentry/types/organization';
 import {getAnalyticsDataForEvent} from 'sentry/utils/events';
 import {getReplayIdFromEvent} from 'sentry/utils/replays/getReplayIdFromEvent';
+import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
 
-import {TraceDrawerComponents} from '../../styles';
+const REPLAY_CLIP_OFFSETS = {
+  durationAfterMs: 5_000,
+  durationBeforeMs: 5_000,
+};
 
 function ReplaySection({
   event,
   organization,
+  showTitle = false,
 }: {
   event: EventTransaction;
   organization: Organization;
+  showTitle?: boolean;
 }) {
   const replayId = getReplayIdFromEvent(event);
   const startTimestampMS =
@@ -26,7 +31,7 @@ function ReplaySection({
 
   return replayId ? (
     <ReplaySectionContainer>
-      <ReplaySectionTitle>{t('Session Replay')}</ReplaySectionTitle>
+      {showTitle ? <ReplaySectionTitle>{t('Session Replay')}</ReplaySectionTitle> : null}
       <ReplayClipPreview
         analyticsContext="trace-view"
         replaySlug={replayId}
@@ -46,7 +51,7 @@ function ReplaySection({
   ) : null;
 }
 
-function ReplayPreview({
+export default function ReplayPreview({
   event,
   organization,
 }: {
@@ -60,9 +65,13 @@ function ReplayPreview({
   }
 
   return (
-    <LazyRender {...TraceDrawerComponents.LAZY_RENDER_PROPS} containerHeight={480}>
+    <InterimSection
+      title={t('Session Replay')}
+      type="trace_session_replay"
+      disableCollapsePersistence
+    >
       <ReplaySection event={event} organization={organization} />
-    </LazyRender>
+    </InterimSection>
   );
 }
 
@@ -73,8 +82,6 @@ const ReplaySectionContainer = styled('div')`
 
 const ReplaySectionTitle = styled('div')`
   font-size: ${p => p.theme.fontSizeMedium};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
   margin-bottom: ${space(2)};
 `;
-
-export default ReplayPreview;

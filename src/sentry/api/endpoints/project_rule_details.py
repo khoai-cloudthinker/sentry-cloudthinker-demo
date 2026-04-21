@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import logging
 
+from django.db import router, transaction
 from drf_spectacular.utils import extend_schema
 from rest_framework import serializers, status
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from sentry import analytics, audit_log, features
+from sentry import analytics, audit_log
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
 from sentry.api.bases.rule import RuleEndpoint
-from sentry.api.endpoints.project_rules import find_duplicate_rule, send_confirmation_notification
+from sentry.api.endpoints.project_rules import find_duplicate_rule
 from sentry.api.fields.actor import ActorField
 from sentry.api.serializers import serialize
 from sentry.api.serializers.models.rule import RuleSerializer
@@ -25,26 +26,18 @@ from sentry.apidocs.constants import (
 )
 from sentry.apidocs.examples.issue_alert_examples import IssueAlertExamples
 from sentry.apidocs.parameters import GlobalParams, IssueAlertParams
-from sentry.constants import ObjectStatus, SentryAppStatus
+from sentry.constants import ObjectStatus
+from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
 from sentry.integrations.jira.actions.create_ticket import JiraCreateTicketAction
 from sentry.integrations.jira_server.actions.create_ticket import JiraServerCreateTicketAction
-from sentry.integrations.slack.utils import RedisRuleStatus
-from sentry.mediators.project_rules.updater import Updater
-from sentry.models.apiapplication import ApiApplication
-from sentry.models.integrations.sentry_app import SentryApp
-from sentry.models.integrations.sentry_app_component import SentryAppComponent
-from sentry.models.integrations.sentry_app_installation import (
-    SentryAppInstallation,
-    prepare_ui_component,
-)
-from sentry.models.rule import NeglectedRule, RuleActivity, RuleActivityType
-from sentry.models.scheduledeletion import RegionScheduledDeletion
+from sentry.integrations.slack.tasks.find_channel_id_for_rule import find_channel_id_for_rule
+from sentry.integrations.slack.utils.rule_status import RedisRuleStatus
+from sentry.models.rule import NeglectedRule, Rule, RuleActivity, RuleActivityType
+from sentry.projects.project_rules.updater import ProjectRuleUpdater
 from sentry.rules.actions import trigger_sentry_app_action_creators_for_issues
-from sentry.rules.actions.utils import get_changed_data, get_updated_rule_data
+from sentry.sentry_apps.utils.errors import SentryAppBaseError
 from sentry.signals import alert_rule_edited
-from sentry.tasks.integrations.slack import find_channel_id_for_rule
 from sentry.types.actor import Actor
-from sentry.utils import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -128,65 +121,14 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
         - Actions - specify what should happen when the trigger conditions are met and the filters match.
         """
         # Serialize Rule object
-        serialized_rule = serialize(
-            rule, request.user, RuleSerializer(request.GET.getlist("expand", []))
+        rule_serializer = RuleSerializer(
+            expand=request.GET.getlist("expand", []),
+            prepare_component_fields=True,
+            project_slug=project.slug,
         )
-
-        errors = []
+        serialized_rule = serialize(rule, request.user, rule_serializer)
         # Prepare Rule Actions that are SentryApp components using the meta fields
         for action in serialized_rule.get("actions", []):
-            if action.get("_sentry_app_installation") and action.get("_sentry_app_component"):
-                # TODO(hybridcloud) This is nasty and should be fixed.
-                # Because all of the prepare_* functions currently operate on ORM
-                # records we need to convert our RpcSentryApp and dict data into detached
-                # ORM models and stitch together relations used in preparing UI components.
-                installation = SentryAppInstallation(
-                    **action.get("_sentry_app_installation", {}),
-                )
-                # The api_token_id field is nulled out to prevent relation traversal as these
-                # ORM objects are turned back into RPC objects.
-                installation.api_token_id = None
-
-                rpc_app = action.get("_sentry_app")
-                installation.sentry_app = SentryApp(
-                    id=rpc_app.id,
-                    scope_list=rpc_app.scope_list,
-                    application_id=rpc_app.application_id,
-                    application=ApiApplication(
-                        id=rpc_app.application.id,
-                        client_id=rpc_app.application.client_id,
-                        client_secret=rpc_app.application.client_secret,
-                    ),
-                    proxy_user_id=rpc_app.proxy_user_id,
-                    owner_id=rpc_app.owner_id,
-                    name=rpc_app.name,
-                    slug=rpc_app.slug,
-                    uuid=rpc_app.uuid,
-                    events=rpc_app.events,
-                    webhook_url=rpc_app.webhook_url,
-                    status=SentryAppStatus.as_int(rpc_app.status),
-                    metadata=rpc_app.metadata,
-                )
-                component = prepare_ui_component(
-                    installation,
-                    SentryAppComponent(**action.get("_sentry_app_component")),
-                    project.slug,
-                    action.get("settings"),
-                )
-
-                if component is None:
-                    errors.append(
-                        {"detail": f"Could not fetch details from {installation.sentry_app.name}"}
-                    )
-                    action["disabled"] = True
-                    continue
-
-                action["formFields"] = component.schema.get("settings", {})
-
-                # Delete meta fields
-                del action["_sentry_app_installation"]
-                del action["_sentry_app_component"]
-
             # TODO(nisanthan): This is a temporary fix. We need to save both the label and value of
             #                  the selected choice and not save all the choices.
             if action.get("id") in (JiraCreateTicketAction.id, JiraServerCreateTicketAction.id):
@@ -197,9 +139,6 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
                             for p in field.get("choices", [])
                             if isinstance(p[0], str) and isinstance(p[1], str)
                         ]
-
-        if len(errors):
-            serialized_rule["errors"] = errors
 
         return Response(serialized_rule)
 
@@ -305,7 +244,8 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
             kwargs = {
                 "name": data["name"],
                 "environment": data.get("environment"),
-                "project": project,
+                "project": None,
+                "project_id": project.id,
                 "action_match": data["actionMatch"],
                 "filter_match": data.get("filterMatch"),
                 "conditions": conditions,
@@ -346,9 +286,27 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
                 context = {"uuid": client.uuid}
                 return Response(context, status=202)
 
-            trigger_sentry_app_action_creators_for_issues(actions=kwargs["actions"])
+            try:
+                trigger_sentry_app_action_creators_for_issues(actions=kwargs["actions"])
+            except SentryAppBaseError as e:
+                response = e.response_from_exception()
+                response.data["actions"] = [response.data.pop("detail")]
 
-            updated_rule = Updater.run(rule=rule, request=request, **kwargs)
+                return response
+
+            updated_rule = ProjectRuleUpdater(
+                rule=rule,
+                project=project,
+                name=kwargs["name"],
+                owner=owner,
+                environment=kwargs["environment"],
+                action_match=kwargs["action_match"],
+                filter_match=kwargs["filter_match"],
+                actions=kwargs["actions"],
+                conditions=conditions,
+                frequency=kwargs["frequency"],
+                request=request,
+            ).run()
 
             RuleActivity.objects.create(
                 rule=updated_rule, user_id=request.user.id, type=RuleActivityType.UPDATED.value
@@ -368,16 +326,7 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
                 sender=self,
                 is_api_token=request.auth is not None,
             )
-            if features.has(
-                "organizations:rule-create-edit-confirm-notification", project.organization
-            ):
-                new_rule_data = get_updated_rule_data(rule)
-                changed_data = get_changed_data(rule, new_rule_data, rule_data_before)
-                send_confirmation_notification(rule=rule, new=False, changed=changed_data)
-                metrics.incr(
-                    "rule_confirmation.edit.notification.sent",
-                    skip_internal=False,
-                )
+
             return Response(serialize(updated_rule, request.user))
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -405,11 +354,13 @@ class ProjectRuleDetailsEndpoint(RuleEndpoint):
         - Filters: help control noise by triggering an alert only if the issue matches the specified criteria.
         - Actions: specify what should happen when the trigger conditions are met and the filters match.
         """
-        rule.update(status=ObjectStatus.PENDING_DELETION)
-        RuleActivity.objects.create(
-            rule=rule, user_id=request.user.id, type=RuleActivityType.DELETED.value
-        )
-        scheduled = RegionScheduledDeletion.schedule(rule, days=0, actor=request.user)
+        with transaction.atomic(router.db_for_write(Rule)):
+            rule.update(status=ObjectStatus.PENDING_DELETION)
+            RuleActivity.objects.create(
+                rule=rule, user_id=request.user.id, type=RuleActivityType.DELETED.value
+            )
+            scheduled = RegionScheduledDeletion.schedule(rule, days=0, actor=request.user)
+
         self.create_audit_entry(
             request=request,
             organization=project.organization,

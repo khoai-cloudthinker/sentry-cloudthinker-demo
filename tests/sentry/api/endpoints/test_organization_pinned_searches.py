@@ -1,6 +1,8 @@
 from functools import cached_property
 
 from sentry.api.endpoints.organization_pinned_searches import PINNED_SEARCH_NAME
+from sentry.models.groupsearchview import GroupSearchView
+from sentry.models.groupsearchviewstarred import GroupSearchViewStarred
 from sentry.models.savedsearch import SavedSearch, SortOptions, Visibility
 from sentry.models.search_common import SearchType
 from sentry.testutils.cases import APITestCase
@@ -33,6 +35,21 @@ class CreateOrganizationPinnedSearchTest(APITestCase):
             query=query,
             sort=sort,
             visibility=Visibility.OWNER_PINNED,
+        ).exists()
+
+        # Errors out if no default view is found, inherently verifying existence.
+        default_view = GroupSearchView.objects.get(
+            organization=self.organization,
+            name="Default Search",
+            user_id=self.member.id,
+            query=query,
+            query_sort=sort,
+        )
+        assert GroupSearchViewStarred.objects.filter(
+            organization=self.organization,
+            user_id=self.member.id,
+            group_search_view=default_view,
+            position=0,
         ).exists()
 
         query = "test_2"
@@ -160,6 +177,23 @@ class DeleteOrganizationPinnedSearchTest(APITestCase):
         # delete
         self.get_success_response(type=saved_search.type, status_code=204)
         assert SavedSearch.objects.filter(id=other_saved_search.id).exists()
+
+    def test_views_deleted(self):
+        self.login_as(self.member)
+
+        saved_search = SavedSearch.objects.create(
+            organization=self.organization,
+            owner_id=self.member.id,
+            type=SearchType.ISSUE.value,
+            query="wat",
+            visibility=Visibility.OWNER_PINNED,
+        )
+
+        self.get_success_response(type=saved_search.type, status_code=204)
+        assert not SavedSearch.objects.filter(id=saved_search.id).exists()
+        assert not GroupSearchView.objects.filter(
+            organization=self.organization, user_id=self.member.id
+        ).exists()
 
     def test_invalid_type(self):
         self.login_as(self.member)

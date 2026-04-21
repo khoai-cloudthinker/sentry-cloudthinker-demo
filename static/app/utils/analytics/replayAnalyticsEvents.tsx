@@ -3,11 +3,9 @@ import type {Output} from 'sentry/views/replays/detail/network/details/getOutput
 import type {ReferrerTableType} from 'sentry/views/replays/replayTable/tableCell';
 
 export type ReplayEventParameters = {
-  'replay.accessibility-issue-clicked': {
-    issue_description: string;
-    issue_impact: string | undefined;
+  'replay.canvas-detected-banner-clicked': {
+    sdk_needs_update?: boolean;
   };
-  'replay.canvas-detected-banner-clicked': {};
   'replay.details-data-loaded': {
     be_errors: number;
     fe_errors: number;
@@ -51,12 +49,28 @@ export type ReplayEventParameters = {
     title: string;
   };
   'replay.details-tab-changed': {
+    mobile: boolean;
     tab: string;
   };
   'replay.details-time-spent': {
     seconds: number;
     user_email: string;
   };
+  'replay.frame-after-background': {
+    frame: string;
+  };
+
+  'replay.gaps_detected': {
+    gaps: number;
+    max_gap: number;
+    replay_duration: number;
+  };
+  'replay.hydration-error.issue-details-opened': Record<string, unknown>;
+  'replay.hydration-modal.slider-interaction': Record<string, unknown>;
+  'replay.hydration-modal.tab-change': {
+    tabKey: string;
+  };
+
   // similar purpose as "replay.details-viewed", however we're capturing the navigation action
   // in order to also include a project platform
   'replay.list-navigate-to-details': {
@@ -75,9 +89,10 @@ export type ReplayEventParameters = {
     seconds: number;
     user_email: string;
   };
-  'replay.list-view-setup-sidebar': {};
+  'replay.list-view-setup-sidebar': Record<string, unknown>;
   'replay.play-pause': {
     context: string;
+    mobile: boolean;
     play: boolean;
     user_email: string;
   };
@@ -92,30 +107,27 @@ export type ReplayEventParameters = {
     platform: string | undefined;
     project_id: string | undefined;
   };
-  'replay.render-player': {
-    aspect_ratio: 'portrait' | 'landscape';
-    context: string;
-    // What scale is the video as a percent, bucketed into ranges of 10% increments
-    // example:
-    //  - The video is shown at 25% the normal size
-    //  - in CSS we use the statement `transform: scale(0.25);`
-    //  - The logged value is `20`, because the scale is in the range of 20% to 30%.
-    scale_bucket: 0 | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100;
+  'replay.render-missing-replay-alert': {
+    surface: string;
   };
   'replay.search': {
     search_keys: string;
   };
+  'replay.timeline.zoom-in': Record<string, unknown>;
+  'replay.timeline.zoom-out': Record<string, unknown>;
   'replay.toggle-fullscreen': {
     context: string;
     fullscreen: boolean;
     user_email: string;
   };
+  'replay.view-html': {
+    breadcrumb_type: string;
+  };
 };
 
-export type ReplayEventKey = keyof ReplayEventParameters;
+type ReplayEventKey = keyof ReplayEventParameters;
 
 export const replayEventMap: Record<ReplayEventKey, string | null> = {
-  'replay.accessibility-issue-clicked': 'Clicked Replay Accessibility Issue',
   'replay.canvas-detected-banner-clicked': 'Clicked Canvas Detected in Replay Banner',
   'replay.details-data-loaded': 'Replay Details Data Loaded',
   'replay.details-has-hydration-error': 'Replay Details Has Hydration Error',
@@ -127,16 +139,24 @@ export const replayEventMap: Record<ReplayEventKey, string | null> = {
   'replay.details-resource-docs-clicked': 'Replay Details Resource Docs Clicked',
   'replay.details-tab-changed': 'Changed Replay Details Tab',
   'replay.details-time-spent': 'Time Spent Viewing Replay Details',
+  'replay.frame-after-background': 'Replay Frame Following Background Frame',
+  'replay.hydration-error.issue-details-opened': 'Hydration Issue Details Opened',
+  'replay.hydration-modal.slider-interaction': 'Hydration Modal Slider Clicked',
+  'replay.hydration-modal.tab-change': 'Hydration Modal Tab Changed',
   'replay.list-navigate-to-details': 'Replays List Navigate to Replay Details',
   'replay.list-paginated': 'Paginated Replay List',
   'replay.list-sorted': 'Sorted Replay List',
   'replay.list-time-spent': 'Time Spent Viewing Replay List',
   'replay.list-view-setup-sidebar': 'Views Set Up Replays Sidebar',
+  'replay.gaps_detected': 'Number of Gaps in Replay Timeline',
   'replay.play-pause': 'Played/Paused Replay',
   'replay.rage-click-sdk-banner.dismissed': 'Replay Rage Click SDK Banner Dismissed',
   'replay.rage-click-sdk-banner.rendered': 'Replay Rage Click SDK Banner Rendered',
   'replay.render-issues-group-list': 'Render Issues Detail Replay List',
-  'replay.render-player': 'Rendered ReplayPlayer',
+  'replay.render-missing-replay-alert': 'Render Missing Replay Alert',
   'replay.search': 'Searched Replay',
+  'replay.timeline.zoom-in': 'Zoomed In Replay Timeline',
+  'replay.timeline.zoom-out': 'Zoomed Out Replay Timeline',
   'replay.toggle-fullscreen': 'Toggled Replay Fullscreen',
+  'replay.view-html': 'Clicked "View HTML" in Replay Breadcrumb',
 };

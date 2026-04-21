@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import itertools
 from collections import defaultdict
-from datetime import timedelta
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, TypedDict
 
 from django.conf import settings
 from django.db import models
+from django.db.models import BigIntegerField, F
+from django.db.models import JSONField as DjangoJSONField
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
 from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
@@ -46,7 +51,7 @@ GROUP_OWNER_TYPE = {
 class OwnersSerialized(TypedDict):
     type: str
     owner: str
-    date_added: models.DateTimeField
+    date_added: datetime
 
 
 @region_silo_model
@@ -68,15 +73,27 @@ class GroupOwner(Model):
         )
     )
     context: models.Field[dict[str, Any], dict[str, Any]] = JSONField(null=True)
-    user_id: models.Field[int | None, int | None] = HybridCloudForeignKey(
-        settings.AUTH_USER_MODEL, on_delete="CASCADE", null=True
-    )
+    user_id = HybridCloudForeignKey(settings.AUTH_USER_MODEL, on_delete="CASCADE", null=True)
     team = FlexibleForeignKey("sentry.Team", null=True)
     date_added = models.DateTimeField(default=timezone.now)
 
     class Meta:
         app_label = "sentry"
         db_table = "sentry_groupowner"
+
+        indexes = [
+            models.Index(
+                F("type"),
+                Cast(
+                    KeyTextTransform(
+                        "commitId",
+                        Cast(F("context"), DjangoJSONField()),
+                    ),
+                    BigIntegerField(),
+                ),
+                name="groupowner_type_json_commitid",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         keys = [k for k in (self.user_id, self.team_id) if k is not None]
@@ -108,12 +125,15 @@ class GroupOwner(Model):
         """
         Non-cached read access to find the autoassigned GroupOwner.
         """
+
+        # Ordered by date_added as well to ensure that the first GroupOwner is returned
+        # Multiple GroupOwners can be created but they are created in the correct evaluation order, so the first one takes precedence
         issue_owner = (
             cls.objects.filter(
                 group_id=group_id, project_id=project_id, type__in=autoassignment_types
             )
             .exclude(user_id__isnull=True, team_id__isnull=True)
-            .order_by("type")
+            .order_by("type", "date_added")
             .first()
         )
         # should return False if no owner
@@ -176,7 +196,7 @@ class GroupOwner(Model):
             cache.delete_many(cache_keys)
 
 
-def get_owner_details(group_list: list[Group], user: Any) -> dict[int, list[OwnersSerialized]]:
+def get_owner_details(group_list: Sequence[Group]) -> dict[int, list[OwnersSerialized]]:
     group_ids = [g.id for g in group_list]
     group_owners = GroupOwner.objects.filter(group__in=group_ids).exclude(
         user_id__isnull=True, team_id__isnull=True

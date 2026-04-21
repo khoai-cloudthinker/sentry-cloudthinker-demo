@@ -29,20 +29,23 @@ def dispatch_check_timeout(ts: datetime):
 
     This will dispatch MarkTimeout messages into monitors-clock-tasks.
     """
-    missed_checkins = list(
-        MonitorCheckIn.objects.filter(status=CheckInStatus.IN_PROGRESS, timeout_at__lte=ts,).values(
+    timed_out_checkins = list(
+        MonitorCheckIn.objects.filter(
+            status=CheckInStatus.IN_PROGRESS,
+            timeout_at__lte=ts,
+        ).values(
             "id", "monitor_environment_id"
         )[:CHECKINS_LIMIT]
     )
 
     metrics.gauge(
         "sentry.monitors.tasks.check_timeout.count",
-        len(missed_checkins),
+        len(timed_out_checkins),
         sample_rate=1.0,
     )
 
     # check for any monitors which are still running and have exceeded their maximum runtime
-    for checkin in missed_checkins:
+    for checkin in timed_out_checkins:
         message: MarkTimeout = {
             "type": "mark_timeout",
             "ts": ts.timestamp(),
@@ -61,7 +64,7 @@ def dispatch_check_timeout(ts: datetime):
         produce_task(payload)
 
 
-def mark_checkin_timeout(checkin_id: int, ts: datetime):
+def mark_checkin_timeout(checkin_id: int, ts: datetime) -> None:
     logger.info("checkin_timeout", extra={"checkin_id": checkin_id})
 
     try:
@@ -95,6 +98,10 @@ def mark_checkin_timeout(checkin_id: int, ts: datetime):
         status__in=[CheckInStatus.OK, CheckInStatus.ERROR],
     ).exists()
     if not has_newer_result:
+        # The status was updated in the database. Update the field without
+        # needing to reload the check-in
+        checkin.status = CheckInStatus.TIMEOUT
+
         # Similar to mark_missed we compute when the most recent check-in should
         # have happened to use as our reference time for mark_failed.
         #
@@ -111,4 +118,9 @@ def mark_checkin_timeout(checkin_id: int, ts: datetime):
             monitor.schedule,
         )
 
-        mark_failed(checkin, ts=most_recent_expected_ts)
+        mark_failed(
+            checkin,
+            failed_at=most_recent_expected_ts,
+            received=ts,
+            clock_tick=ts,
+        )

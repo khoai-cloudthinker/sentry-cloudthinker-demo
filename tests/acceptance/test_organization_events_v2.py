@@ -7,9 +7,9 @@ import pytest
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from sentry.discover.models import DiscoverSavedQuery
+from sentry.discover.models import DiscoverSavedQuery, DiscoverSavedQueryTypes
 from sentry.testutils.cases import AcceptanceTestCase, SnubaTestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format, timestamp_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.silo import no_silo_test
 from sentry.utils.samples import load_data
 
@@ -38,6 +38,8 @@ def errors_query(**kwargs):
         "name": ["Errors"],
         "field": ["title", "count(id)", "count_unique(user)", "project"],
         "query": ["event.type:error"],
+        "dataset": "errors",
+        "queryDataset": "error-events",
     }
     options.update(kwargs)
 
@@ -51,6 +53,8 @@ def transactions_query(**kwargs):
         "field": ["transaction", "project", "count()"],
         "statsPeriod": ["14d"],
         "query": ["event.type:transaction"],
+        "dataset": "transactions",
+        "queryDataset": "transaction-like",
     }
     options.update(kwargs)
 
@@ -65,6 +69,8 @@ def transactions_sorted_query(**kwargs):
         "field": ["transaction", "project", "count()"],
         "statsPeriod": ["14d"],
         "query": ["event.type:transaction"],
+        "dataset": "transactions",
+        "queryDataset": "transaction-like",
     }
     options.update(kwargs)
 
@@ -117,8 +123,8 @@ def generate_transaction(trace=None, span=None):
             (start_delta, span_length) = time_offsets.get(span_id, (timedelta(), timedelta()))
 
             span_start_time = start_datetime + start_delta
-            span["start_timestamp"] = timestamp_format(span_start_time)
-            span["timestamp"] = timestamp_format(span_start_time + span_length)
+            span["start_timestamp"] = span_start_time.timestamp()
+            span["timestamp"] = (span_start_time + span_length).timestamp()
             spans.append(span)
 
             if isinstance(child, dict):
@@ -135,8 +141,8 @@ def generate_transaction(trace=None, span=None):
                 (start_delta, span_length) = time_offsets.get(span_id, (timedelta(), timedelta()))
 
                 span_start_time = start_datetime + start_delta
-                span["start_timestamp"] = timestamp_format(span_start_time)
-                span["timestamp"] = timestamp_format(span_start_time + span_length)
+                span["start_timestamp"] = span_start_time.timestamp()
+                span["timestamp"] = (span_start_time + span_length).timestamp()
                 spans.append(span)
 
         return spans
@@ -183,8 +189,8 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
     def test_all_events_query(self, mock_now):
         now = before_now()
         mock_now.return_value = now
-        five_mins_ago = iso_format(now - timedelta(minutes=5))
-        ten_mins_ago = iso_format(now - timedelta(minutes=10))
+        five_mins_ago = (now - timedelta(minutes=5)).isoformat()
+        ten_mins_ago = (now - timedelta(minutes=10)).isoformat()
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -238,7 +244,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
     def test_errors_query(self, mock_now):
         now = before_now()
         mock_now.return_value = now
-        ten_mins_ago = iso_format(now - timedelta(minutes=10))
+        ten_mins_ago = (now - timedelta(minutes=10)).isoformat()
         self.store_event(
             data={
                 "event_id": "a" * 32,
@@ -306,7 +312,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
     def test_event_detail_view_from_all_events(self, mock_now):
         now = before_now()
         mock_now.return_value = now
-        ten_mins_ago = iso_format(now - timedelta(minutes=10))
+        ten_mins_ago = (now - timedelta(minutes=10)).isoformat()
 
         event_data = load_data("python")
         event_data.update(
@@ -346,7 +352,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
         event_data = load_data("javascript")
         event_data.update(
             {
-                "timestamp": iso_format(now - timedelta(minutes=5)),
+                "timestamp": (now - timedelta(minutes=5)).isoformat(),
                 "event_id": "d" * 32,
                 "fingerprint": ["group-1"],
             }
@@ -534,7 +540,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
 
             # Fill out name and submit form.
             self.browser.element('input[name="query_name"]').send_keys(query_name)
-            self.browser.element('[aria-label="Save for Org"]').click()
+            self.browser.element('[aria-label="Save for Organization"]').click()
 
             self.browser.wait_until(f'[data-test-id="discover2-query-name-{query_name}"]')
 
@@ -551,7 +557,11 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
             name="Custom query",
             organization=self.org,
             version=2,
-            query={"fields": ["title", "project.id", "count()"], "query": "event.type:error"},
+            dataset=DiscoverSavedQueryTypes.TRANSACTION_LIKE,
+            query={
+                "fields": ["title", "project.id", "count()"],
+                "query": "event.type:error",
+            },
         )
         with self.feature(FEATURE_NAMES):
             # View the query list
@@ -615,6 +625,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
             name="Custom query",
             organization=self.org,
             version=2,
+            dataset=DiscoverSavedQueryTypes.TRANSACTION_LIKE,
             query={"fields": ["title", "project.id", "count()"], "query": "event.type:error"},
         )
         with self.feature(FEATURE_NAMES):
@@ -646,7 +657,7 @@ class OrganizationEventsV2Test(AcceptanceTestCase, SnubaTestCase):
     def test_drilldown_result(self, mock_now):
         now = before_now()
         mock_now.return_value = now
-        ten_mins_ago = iso_format(now - timedelta(minutes=10))
+        ten_mins_ago = (now - timedelta(minutes=10)).isoformat()
         events = (
             ("a" * 32, "oh no", "group-1"),
             ("b" * 32, "oh no", "group-1"),

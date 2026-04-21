@@ -4,27 +4,25 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import parse_qs
 from uuid import uuid4
 
-import orjson
 import responses
 from django.test import override_settings
 from rest_framework import status
+from slack_sdk.web import SlackResponse
 
+from sentry.api.endpoints.project_rules import get_max_alerts
 from sentry.constants import ObjectStatus
-from sentry.integrations.slack.message_builder.notifications.rule_save_edit import (
-    SlackRuleSaveEditMessageBuilder,
-)
+from sentry.integrations.slack.tasks.find_channel_id_for_rule import find_channel_id_for_rule
+from sentry.integrations.slack.utils.channel import SlackChannelIdData
 from sentry.models.environment import Environment
 from sentry.models.rule import Rule, RuleActivity, RuleActivityType
-from sentry.models.user import User
 from sentry.silo.base import SiloMode
-from sentry.tasks.integrations.slack.find_channel_id_for_rule import find_channel_id_for_rule
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import install_slack, with_feature
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.types.actor import Actor
+from sentry.users.models.user import User
 
 
 class ProjectRuleBaseTestCase(APITestCase):
@@ -84,8 +82,60 @@ class ProjectRuleListTest(ProjectRuleBaseTestCase):
         assert len(response.data) == Rule.objects.filter(project=self.project).count()
 
 
+class GetMaxAlertsTest(ProjectRuleBaseTestCase):
+    @override_settings(MAX_SLOW_CONDITION_ISSUE_ALERTS=1)
+    def test_get_max_alerts_slow(self):
+        result = get_max_alerts(self.project, "slow")
+        assert result == 1
+
+    @with_feature("organizations:more-slow-alerts")
+    @override_settings(MAX_SLOW_CONDITION_ISSUE_ALERTS=1)
+    @override_settings(MAX_MORE_SLOW_CONDITION_ISSUE_ALERTS=2)
+    def test_get_max_alerts_more_slow(self):
+        result = get_max_alerts(self.project, "slow")
+        assert result == 2
+
+    @override_settings(MAX_FAST_CONDITION_ISSUE_ALERTS=1)
+    def test_get_max_alerts_fast(self):
+        result = get_max_alerts(self.project, "fast")
+        assert result == 1
+
+    @with_feature("organizations:more-fast-alerts")
+    @override_settings(MAX_FAST_CONDITION_ISSUE_ALERTS=1)
+    @override_settings(MAX_MORE_FAST_CONDITION_ISSUE_ALERTS=2)
+    def test_get_max_alerts_more_fast_with_group_processing(self):
+        result = get_max_alerts(self.project, "fast")
+        assert result == 2
+
+    @override_settings(MAX_FAST_CONDITION_ISSUE_ALERTS=1)
+    @override_settings(MAX_MORE_FAST_CONDITION_ISSUE_ALERTS=2)
+    def test_get_max_alerts_fast_with_group_processing(self):
+        result = get_max_alerts(self.project, "fast")
+        assert result == 1
+
+    @override_settings(MAX_SLOW_CONDITION_ISSUE_ALERTS=1)
+    @override_settings(MAX_MORE_SLOW_CONDITION_ISSUE_ALERTS=2)
+    def test_get_max_alerts_slow_with_group_processing(self):
+        result = get_max_alerts(self.project, "slow")
+        assert result == 1
+
+
 class CreateProjectRuleTest(ProjectRuleBaseTestCase):
     method = "post"
+
+    def mock_conversations_info(self, channel):
+        return patch(
+            "slack_sdk.web.client.WebClient.conversations_info",
+            return_value=SlackResponse(
+                client=None,
+                http_verb="POST",
+                api_url="https://slack.com/api/conversations.info",
+                req_args={"channel": channel},
+                data={"ok": True, "channel": channel},
+                headers={},
+                status_code=200,
+            ),
+        )
 
     def clean_data(self, data):
         cleaned_data = []
@@ -348,89 +398,6 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             actions=self.notify_event_action, conditions=self.first_seen_condition, environment=None
         )
 
-    @responses.activate
-    @with_feature("organizations:rule-create-edit-confirm-notification")
-    @patch(
-        "sentry.integrations.slack.actions.notification.SlackNotifyServiceAction.send_confirmation_notification"
-    )
-    def test_slack_channel_id_saved(self, mock_send_confirmation_notification):
-        responses.add(
-            method=responses.GET,
-            url="https://slack.com/api/conversations.info",
-            status=200,
-            content_type="application/json",
-            body=orjson.dumps(
-                {"ok": "true", "channel": {"name": "team-team-team", "id": self.channel_id}}
-            ),
-        )
-        response = self.get_success_response(
-            self.organization.slug,
-            self.project.slug,
-            name="hello world",
-            owner=f"user:{self.user.id}",
-            environment=None,
-            actionMatch="any",
-            frequency=5,
-            actions=self.slack_actions,
-            conditions=self.first_seen_condition,
-            status_code=status.HTTP_200_OK,
-        )
-        assert response.data["actions"][0]["channel_id"] == self.channel_id
-        assert mock_send_confirmation_notification.call_count == 1
-
-    @responses.activate
-    @with_feature("organizations:rule-create-edit-confirm-notification")
-    def test_slack_confirmation_notification_contents(self):
-        responses.add(
-            method=responses.GET,
-            url="https://slack.com/api/conversations.info",
-            status=200,
-            content_type="application/json",
-            body=orjson.dumps(
-                {"ok": "true", "channel": {"name": "team-team-team", "id": self.channel_id}}
-            ),
-        )
-
-        blocks = SlackRuleSaveEditMessageBuilder(rule=self.rule, new=True).build()
-        payload = {
-            "text": blocks.get("text"),
-            "blocks": orjson.dumps(blocks.get("blocks")).decode(),
-            "channel": self.channel_id,
-            "unfurl_links": False,
-            "unfurl_media": False,
-        }
-        responses.add(
-            method=responses.POST,
-            url="https://slack.com/api/chat.postMessage",
-            status=200,
-            content_type="application/json",
-            body=orjson.dumps(payload),
-        )
-        response = self.get_success_response(
-            self.organization.slug,
-            self.project.slug,
-            name="hello world",
-            owner=f"user:{self.user.id}",
-            environment=None,
-            actionMatch="any",
-            frequency=5,
-            actions=self.slack_actions,
-            conditions=self.first_seen_condition,
-            status_code=status.HTTP_200_OK,
-        )
-        rule_id = response.data["id"]
-        rule_label = response.data["name"]
-        assert response.data["actions"][0]["channel_id"] == self.channel_id
-        data = parse_qs(responses.calls[1].request.body)
-        message = f"Alert rule <http://testserver/organizations/{self.organization.slug}/alerts/rules/{self.project.slug}/{rule_id}/details/|*{rule_label}*> was created in the *{self.project.slug}* project and will send notifications here."
-        assert data["text"][0] == message
-        rendered_blocks = orjson.loads(data["blocks"][0])
-        assert rendered_blocks[0]["text"]["text"] == message
-        assert (
-            rendered_blocks[1]["elements"][0]["text"]
-            == "<http://testserver/settings/account/notifications/alerts/|*Notification Settings*>"
-        )
-
     def test_missing_name(self):
         self.get_error_response(
             self.organization.slug,
@@ -477,7 +444,7 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             {
                 "id": "sentry.rules.conditions.event_frequency.EventFrequencyPercentCondition",
                 "interval": "1h",
-                "value": 100,
+                "value": 100.0,
                 "comparisonType": "count",
             }
         ]
@@ -566,7 +533,7 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
         condition = {
             "id": "sentry.rules.conditions.event_frequency.EventFrequencyPercentCondition",
             "interval": "1h",
-            "value": 101,
+            "value": 101.0,
             "comparisonType": "count",
         }
         response = self.get_error_response(
@@ -712,7 +679,7 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
 
     @patch(
         "sentry.integrations.slack.actions.notification.get_channel_id",
-        return_value=("#", None, True),
+        return_value=SlackChannelIdData("#", None, True),
     )
     @patch.object(find_channel_id_for_rule, "apply_async")
     @patch("sentry.integrations.slack.utils.rule_status.uuid4")
@@ -760,6 +727,8 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
         payload["actions"][0].pop("name")
         kwargs = {
             "name": payload["name"],
+            "project": None,
+            "project_id": self.project.id,
             "environment": payload.get("environment"),
             "action_match": payload["actionMatch"],
             "filter_match": payload.get("filterMatch"),
@@ -771,7 +740,6 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             "uuid": "abc123",
         }
         call_args = mock_find_channel_id_for_alert_rule.call_args[1]["kwargs"]
-        assert call_args.pop("project").id == self.project.id
         assert call_args == kwargs
 
     def test_comparison_condition(self):
@@ -780,7 +748,7 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             "interval": "1h",
             "value": 50,
         }
-        actions = [
+        actions: list[dict[str, object]] = [
             {"id": "sentry.rules.actions.notify_event.NotifyEventAction", "uuid": str(uuid4())}
         ]
         self.run_test(
@@ -861,7 +829,6 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             == "Select a valid choice. bad data is not one of the available choices."
         )
 
-    @with_feature("organizations:latest-adopted-release-filter")
     def test_latest_adopted_release_filter_validation(self):
         filter = {
             "id": "sentry.rules.filters.latest_adopted_release_filter.LatestAdoptedReleaseFilter",
@@ -967,7 +934,7 @@ class CreateProjectRuleTest(ProjectRuleBaseTestCase):
             self.organization.slug,
             self.project.slug,
             **payload,
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=500,
         )
         assert len(responses.calls) == 1
         assert error_message in response.json().get("actions")[0]

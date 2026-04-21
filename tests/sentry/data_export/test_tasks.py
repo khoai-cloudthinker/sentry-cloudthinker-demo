@@ -9,7 +9,7 @@ from sentry.exceptions import InvalidSearchQuery
 from sentry.models.files.file import File
 from sentry.search.events.constants import TIMEOUT_ERROR_MESSAGE
 from sentry.testutils.cases import SnubaTestCase, TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.utils.samples import load_data
 from sentry.utils.snuba import (
     DatasetSelectionError,
@@ -38,7 +38,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
             data={
                 "tags": {"foo": "bar"},
                 "fingerprint": ["group-1"],
-                "timestamp": iso_format(before_now(minutes=3)),
+                "timestamp": before_now(minutes=3).isoformat(),
                 "environment": "dev",
             },
             project_id=self.project.id,
@@ -47,7 +47,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
             data={
                 "tags": {"foo": "bar2"},
                 "fingerprint": ["group-1"],
-                "timestamp": iso_format(before_now(minutes=2)),
+                "timestamp": before_now(minutes=2).isoformat(),
                 "environment": "prod",
             },
             project_id=self.project.id,
@@ -56,7 +56,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
             data={
                 "tags": {"foo": "bar2"},
                 "fingerprint": ["group-1"],
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
                 "environment": "prod",
             },
             project_id=self.project.id,
@@ -391,7 +391,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
 
         assert emailer.called
 
-    @patch("sentry.search.events.builder.discover.raw_snql_query")
+    @patch("sentry.search.events.builder.base.raw_snql_query")
     @patch("sentry.data_export.models.ExportedData.email_failure")
     def test_discover_outside_retention(self, emailer, mock_query):
         """
@@ -441,7 +441,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
         error = emailer.call_args[1]["message"]
         assert error == "Invalid query. Please fix the query and try again."
 
-    @patch("sentry.search.events.builder.discover.raw_snql_query")
+    @patch("sentry.search.events.builder.base.raw_snql_query")
     def test_retries_on_recoverable_snuba_errors(self, mock_query):
         de = ExportedData.objects.create(
             user_id=self.user.id,
@@ -457,7 +457,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
             },
         ]
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         de = ExportedData.objects.get(id=de.id)
         assert de.date_finished is not None
         assert de.date_expired is not None
@@ -470,7 +470,7 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
         with file.getfile() as f:
             header, row = f.read().strip().split(b"\r\n")
 
-    @patch("sentry.search.events.builder.discover.raw_snql_query")
+    @patch("sentry.search.events.builder.base.raw_snql_query")
     @patch("sentry.data_export.models.ExportedData.email_failure")
     def test_discover_snuba_error(self, emailer, mock_query):
         de = ExportedData.objects.create(
@@ -482,87 +482,87 @@ class AssembleDownloadTest(TestCase, SnubaTestCase):
 
         mock_query.side_effect = QueryIllegalTypeOfArgument("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Invalid query. Argument to function is wrong type."
 
         # unicode
         mock_query.side_effect = QueryIllegalTypeOfArgument("\xfc")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Invalid query. Argument to function is wrong type."
 
         mock_query.side_effect = SnubaError("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Please try again."
 
         # unicode
         mock_query.side_effect = SnubaError("\xfc")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Please try again."
 
         mock_query.side_effect = RateLimitExceeded("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == TIMEOUT_ERROR_MESSAGE
 
         mock_query.side_effect = QueryMemoryLimitExceeded("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == TIMEOUT_ERROR_MESSAGE
 
         mock_query.side_effect = QueryExecutionTimeMaximum("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == TIMEOUT_ERROR_MESSAGE
 
         mock_query.side_effect = QueryTooManySimultaneous("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == TIMEOUT_ERROR_MESSAGE
 
         mock_query.side_effect = DatasetSelectionError("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
         mock_query.side_effect = QueryConnectionFailed("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
         mock_query.side_effect = QuerySizeExceeded("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
         mock_query.side_effect = QueryExecutionError("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
         mock_query.side_effect = SchemaValidationError("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
         mock_query.side_effect = UnqualifiedQueryError("test")
         with self.tasks():
-            assemble_download(de.id, count_down=0)
+            assemble_download(de.id)
         error = emailer.call_args[1]["message"]
         assert error == "Internal error. Your query failed to run."
 
@@ -632,8 +632,8 @@ class AssembleDownloadLargeTest(TestCase, SnubaTestCase):
             event.update(
                 {
                     "transaction": f"/event/{i:03d}/",
-                    "timestamp": iso_format(before_now(minutes=1, seconds=i)),
-                    "start_timestamp": iso_format(before_now(minutes=1, seconds=i + 1)),
+                    "timestamp": before_now(minutes=1, seconds=i).isoformat(),
+                    "start_timestamp": before_now(minutes=1, seconds=i + 1).isoformat(),
                 }
             )
             self.store_event(event, project_id=self.project.id)
@@ -663,8 +663,8 @@ class AssembleDownloadLargeTest(TestCase, SnubaTestCase):
             event.update(
                 {
                     "transaction": string,
-                    "timestamp": iso_format(before_now(minutes=1, seconds=0)),
-                    "start_timestamp": iso_format(before_now(minutes=1, seconds=1)),
+                    "timestamp": before_now(minutes=1, seconds=0).isoformat(),
+                    "start_timestamp": before_now(minutes=1, seconds=1).isoformat(),
                 }
             )
             self.store_event(event, project_id=self.project.id)

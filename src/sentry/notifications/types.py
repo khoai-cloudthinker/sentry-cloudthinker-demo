@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING
 
-from sentry.services.hybrid_cloud import ValueEqualityEnum
+from sentry.hybridcloud.rpc import ValueEqualityEnum
 
 if TYPE_CHECKING:
     from sentry.models.organization import Organization
@@ -27,13 +27,16 @@ class NotificationSettingEnum(ValueEqualityEnum):
     QUOTA_ATTACHMENTS = "quotaAttachments"
     QUOTA_REPLAYS = "quotaReplays"
     QUOTA_MONITOR_SEATS = "quotaMonitorSeats"
+    QUTOA_UPTIME = "quotaUptime"
     QUOTA_SPANS = "quotaSpans"
     QUOTA_PROFILE_DURATION = "quotaProfileDuration"
-    QUOTA_METRIC_SECONDS = "quotaMetricSeconds"
+    QUOTA_PROFILE_DURATION_UI = "quotaProfileDurationUI"
+    QUOTA_SEER_BUDGET = "quotaSeerBudget"
     QUOTA_SPEND_ALLOCATIONS = "quotaSpendAllocations"
     SPIKE_PROTECTION = "spikeProtection"
     MISSING_MEMBERS = "missingMembers"
     REPORTS = "reports"
+    BROKEN_MONITORS = "brokenMonitors"
 
 
 class NotificationSettingsOptionEnum(ValueEqualityEnum):
@@ -114,6 +117,10 @@ VALID_VALUES_FOR_KEY = {
         NotificationSettingsOptionEnum.ALWAYS,
         NotificationSettingsOptionEnum.NEVER,
     },
+    NotificationSettingEnum.QUTOA_UPTIME: {
+        NotificationSettingsOptionEnum.ALWAYS,
+        NotificationSettingsOptionEnum.NEVER,
+    },
     NotificationSettingEnum.QUOTA_SPANS: {
         NotificationSettingsOptionEnum.ALWAYS,
         NotificationSettingsOptionEnum.NEVER,
@@ -122,7 +129,11 @@ VALID_VALUES_FOR_KEY = {
         NotificationSettingsOptionEnum.ALWAYS,
         NotificationSettingsOptionEnum.NEVER,
     },
-    NotificationSettingEnum.QUOTA_METRIC_SECONDS: {
+    NotificationSettingEnum.QUOTA_PROFILE_DURATION_UI: {
+        NotificationSettingsOptionEnum.ALWAYS,
+        NotificationSettingsOptionEnum.NEVER,
+    },
+    NotificationSettingEnum.QUOTA_SEER_BUDGET: {
         NotificationSettingsOptionEnum.ALWAYS,
         NotificationSettingsOptionEnum.NEVER,
     },
@@ -148,6 +159,10 @@ VALID_VALUES_FOR_KEY = {
         NotificationSettingsOptionEnum.NEVER,
     },
     NotificationSettingEnum.REPORTS: {
+        NotificationSettingsOptionEnum.ALWAYS,
+        NotificationSettingsOptionEnum.NEVER,
+    },
+    NotificationSettingEnum.BROKEN_MONITORS: {
         NotificationSettingsOptionEnum.ALWAYS,
         NotificationSettingsOptionEnum.NEVER,
     },
@@ -218,7 +233,7 @@ FALLTHROUGH_CHOICES = [
 ]
 
 
-class AssigneeTargetType(Enum):
+class AssigneeTargetType(StrEnum):
     UNASSIGNED = "Unassigned"
     TEAM = "Team"
     MEMBER = "Member"

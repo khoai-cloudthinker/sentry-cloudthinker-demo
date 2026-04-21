@@ -12,16 +12,21 @@ FRONTEND = {
     "javascript-ember",
     "javascript-gatsby",
     "javascript-vue",
+    "javascript-nuxt",
     "javascript-nextjs",
     "javascript-remix",
+    "javascript-solid",
+    "javascript-solidstart",
     "javascript-svelte",
     "javascript-sveltekit",
+    "javascript-tanstackstart-react",
     "javascript-astro",
     "unity",
 }
 
 # Mirrors `const mobile` in sentry/static/app/data/platformCategories.tsx
 # When changing this file, make sure to keep sentry/static/app/data/platformCategories.tsx in sync.
+
 MOBILE = {
     "android",
     "apple-ios",
@@ -55,6 +60,7 @@ BACKEND = {
     "go",
     "go-echo",
     "go-fasthttp",
+    "go-fiber",
     "go-gin",
     "go-http",
     "go-iris",
@@ -71,6 +77,8 @@ BACKEND = {
     "kotlin",
     "native",
     "node",
+    "node-cloudflare-pages",
+    "node-cloudflare-workers",
     "node-connect",
     "node-express",
     "node-fastify",
@@ -117,6 +125,8 @@ SERVERLESS = {
     "node-awslambda",
     "node-azurefunctions",
     "node-gcpfunctions",
+    "node-cloudflare-pages",
+    "node-cloudflare-workers",
     "python-awslambda",
     "python-azurefunctions",
     "python-gcpfunctions",
@@ -133,6 +143,7 @@ DESKTOP = {
     "dotnet-wpf",
     "electron",
     "flutter",
+    "godot",
     "java",
     "javascript-electron",
     "kotlin",
@@ -158,3 +169,12 @@ CATEGORY_LIST = [
     {id: "serverless", "name": _("Serverless"), "platforms": SERVERLESS},
     {id: "temporary", "name": _("Temporary"), "platforms": TEMPORARY},
 ]
+
+# Mirrors `const sourceMaps` in sentry/static/app/data/platformCategories.tsx
+# When changing this file, make sure to keep sentry/static/app/data/platformCategories.tsx in sync.
+SOURCE_MAPS = {
+    *FRONTEND,
+    "react-native",
+    "cordova",
+    "electron",
+}

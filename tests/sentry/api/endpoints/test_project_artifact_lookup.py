@@ -57,8 +57,8 @@ def make_compressed_zip_file(files):
     return compressed.getvalue()
 
 
-def upload_bundle(bundle_file, project, release=None, dist=None, upload_as_artifact_bundle=True):
-    blob1 = FileBlob.from_file(ContentFile(bundle_file))
+def upload_bundle(bundle_file, project, release=None, dist=None):
+    blob1 = FileBlob.from_file_with_organization(ContentFile(bundle_file), project.organization)
     total_checksum = sha1(bundle_file).hexdigest()
 
     return assemble_artifacts(
@@ -68,7 +68,6 @@ def upload_bundle(bundle_file, project, release=None, dist=None, upload_as_artif
         dist=dist,
         checksum=total_checksum,
         chunks=[blob1.checksum],
-        upload_as_artifact_bundle=upload_as_artifact_bundle,
     )
 
 
@@ -650,7 +649,7 @@ class ArtifactLookupTest(APITestCase):
 
         # legacy `File`-based download does not work
         response = self.client.get(f"{url}?download={file_a.id}")
-        assert response.status_code == 404
+        assert response.status_code == 400
 
         # with another user on a different org
         other_user = self.create_user()
@@ -670,3 +669,18 @@ class ArtifactLookupTest(APITestCase):
         assert response.status_code == 404
         response = self.client.get(f"{url}?download=artifact_bundle/{artifact_bundle.id}")
         assert response.status_code == 404
+
+    def test_download_invalid_id(self):
+        self.login_as(user=self.user)
+
+        url = reverse(
+            "sentry-api-0-project-artifact-lookup",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+
+        # Try to download a file with a non-integer ID
+        response = self.client.get(f"{url}?download=release_file/abcde")
+        assert response.status_code == 400

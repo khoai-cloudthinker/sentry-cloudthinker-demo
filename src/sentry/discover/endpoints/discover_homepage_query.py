@@ -1,6 +1,5 @@
 from rest_framework import status
 from rest_framework.exceptions import ParseError
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
@@ -10,10 +9,11 @@ from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
 from sentry.api.bases import NoProjects, OrganizationEndpoint
 from sentry.api.exceptions import ResourceDoesNotExist
+from sentry.api.permissions import SentryIsAuthenticated
 from sentry.api.serializers import serialize
 from sentry.discover.endpoints.bases import DiscoverSavedQueryPermission
 from sentry.discover.endpoints.serializers import DiscoverSavedQuerySerializer
-from sentry.discover.models import DiscoverSavedQuery
+from sentry.discover.models import DatasetSourcesTypes, DiscoverSavedQuery, DiscoverSavedQueryTypes
 
 
 def get_homepage_query(organization, user):
@@ -25,14 +25,14 @@ def get_homepage_query(organization, user):
 @region_silo_endpoint
 class DiscoverHomepageQueryEndpoint(OrganizationEndpoint):
     publish_status = {
-        "DELETE": ApiPublishStatus.UNKNOWN,
-        "GET": ApiPublishStatus.UNKNOWN,
-        "PUT": ApiPublishStatus.UNKNOWN,
+        "DELETE": ApiPublishStatus.PRIVATE,
+        "GET": ApiPublishStatus.PRIVATE,
+        "PUT": ApiPublishStatus.PRIVATE,
     }
     owner = ApiOwner.PERFORMANCE
 
     permission_classes = (
-        IsAuthenticated,
+        SentryIsAuthenticated,
         DiscoverSavedQueryPermission,
     )
 
@@ -71,18 +71,25 @@ class DiscoverHomepageQueryEndpoint(OrganizationEndpoint):
         serializer = DiscoverSavedQuerySerializer(
             # HACK: To ensure serializer data is valid, pass along a name temporarily
             data={**request.data, "name": "New Query"},
-            context={"params": params},
+            context={"params": params, "organization": organization, "user": request.user},
         )
         if not serializer.is_valid():
             raise ParseError(serializer.errors)
 
         data = serializer.validated_data
+        user_selected_dataset = data["query_dataset"] != DiscoverSavedQueryTypes.DISCOVER
         if previous_homepage:
             previous_homepage.update(
                 organization=organization,
                 name="",
                 query=data["query"],
                 version=data["version"],
+                dataset=data["query_dataset"],
+                dataset_source=(
+                    DatasetSourcesTypes.USER.value
+                    if user_selected_dataset
+                    else DatasetSourcesTypes.UNKNOWN.value
+                ),
             )
             previous_homepage.set_projects(data["project_ids"])
             return Response(serialize(previous_homepage), status=status.HTTP_200_OK)
@@ -92,6 +99,12 @@ class DiscoverHomepageQueryEndpoint(OrganizationEndpoint):
             name="",
             query=data["query"],
             version=data["version"],
+            dataset=data["query_dataset"],
+            dataset_source=(
+                DatasetSourcesTypes.USER.value
+                if user_selected_dataset
+                else DatasetSourcesTypes.UNKNOWN.value
+            ),
             created_by_id=request.user.id,
             is_homepage=True,
         )

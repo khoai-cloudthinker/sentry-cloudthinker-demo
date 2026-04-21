@@ -1,19 +1,26 @@
+from __future__ import annotations
+
 import secrets
-from typing import Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeGuard
 
 from django.db import models
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
+from sentry.auth.services.auth import AuthenticatedToken
 from sentry.backup.dependencies import NormalizedModelName, get_model_name
 from sentry.backup.sanitize import SanitizableField, Sanitizer
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import BaseManager, BoundedPositiveIntegerField, control_silo_model, sane_repr
+from sentry.db.models import BoundedPositiveIntegerField, control_silo_model, sane_repr
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
-from sentry.db.models.outboxes import ReplicatedControlModel
+from sentry.db.models.manager.base import BaseManager
+from sentry.hybridcloud.outbox.base import ReplicatedControlModel
+from sentry.hybridcloud.outbox.category import OutboxCategory
+from sentry.hybridcloud.services.replica import region_replica_service
 from sentry.models.apiscopes import HasApiScopes
-from sentry.models.outbox import OutboxCategory
-from sentry.services.hybrid_cloud.replica import region_replica_service
+
+if TYPE_CHECKING:
+    from sentry.hybridcloud.models.apikeyreplica import ApiKeyReplica
 
 
 # TODO(dcramer): pull in enum library
@@ -48,14 +55,14 @@ class ApiKey(ReplicatedControlModel, HasApiScopes):
     __repr__ = sane_repr("organization_id", "key")
 
     def handle_async_replication(self, region_name: str, shard_identifier: int) -> None:
-        from sentry.services.hybrid_cloud.auth.serial import serialize_api_key
+        from sentry.auth.services.auth.serial import serialize_api_key
 
         region_replica_service.upsert_replicated_api_key(
             api_key=serialize_api_key(self), region_name=region_name
         )
 
     def __str__(self):
-        return str(self.key)
+        return f"api_key_id={self.id}, status={self.status}"
 
     @classmethod
     def generate_api_key(cls):
@@ -70,7 +77,7 @@ class ApiKey(ReplicatedControlModel, HasApiScopes):
             self.key = ApiKey.generate_api_key()
         super().save(*args, **kwargs)
 
-    def get_allowed_origins(self):
+    def get_allowed_origins(self) -> list[str]:
         if not self.allowed_origins:
             return []
         return list(filter(bool, self.allowed_origins.split("\n")))
@@ -95,10 +102,9 @@ class ApiKey(ReplicatedControlModel, HasApiScopes):
         sanitizer.set_name(json, SanitizableField(model_name, "label"))
 
 
-def is_api_key_auth(auth: object) -> bool:
+def is_api_key_auth(auth: object) -> TypeGuard[AuthenticatedToken | ApiKey | ApiKeyReplica]:
     """:returns True when an API Key is hitting the API."""
     from sentry.hybridcloud.models.apikeyreplica import ApiKeyReplica
-    from sentry.services.hybrid_cloud.auth import AuthenticatedToken
 
     if isinstance(auth, AuthenticatedToken):
         return auth.kind == "api_key"

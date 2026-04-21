@@ -2,47 +2,49 @@ from __future__ import annotations
 
 import datetime
 import logging
-import re
 import sys
 import traceback
-from collections.abc import Generator, Mapping, MutableMapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Literal, overload
-from urllib.parse import urlparse
 
 import sentry_sdk
 from django.conf import settings
-from django.http import HttpRequest, HttpResponseNotAllowed
+from django.db.utils import OperationalError
+from django.http import HttpRequest
 from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
-from rest_framework.exceptions import APIException, ParseError
-from rest_framework.request import Request
+from rest_framework.exceptions import APIException, ParseError, Throttled
 from sentry_sdk import Scope
-from urllib3.exceptions import MaxRetryError, ReadTimeoutError
+from urllib3.exceptions import MaxRetryError, ReadTimeoutError, TimeoutError
 
 from sentry import options
 from sentry.auth.staff import is_active_staff
 from sentry.auth.superuser import is_active_superuser
 from sentry.discover.arithmetic import ArithmeticError
 from sentry.exceptions import IncompatibleMetricsQuery, InvalidParams, InvalidSearchQuery
+from sentry.hybridcloud.rpc import extract_id_from
 from sentry.models.apikey import is_api_key_auth
 from sentry.models.apitoken import is_api_token_auth
 from sentry.models.organization import Organization
 from sentry.models.orgauthtoken import is_org_auth_token_auth
-from sentry.search.events.constants import TIMEOUT_ERROR_MESSAGE
-from sentry.search.utils import InvalidQuery, parse_datetime_string
-from sentry.services.hybrid_cloud import extract_id_from
-from sentry.services.hybrid_cloud.organization import (
+from sentry.organizations.services.organization import (
     RpcOrganization,
     RpcOrganizationMember,
     RpcUserOrganizationContext,
     organization_service,
 )
+from sentry.search.events.constants import (
+    RATE_LIMIT_ERROR_MESSAGE,
+    TIMEOUT_ERROR_MESSAGE,
+    TIMEOUT_RPC_ERROR_MESSAGE,
+)
+from sentry.search.events.types import SnubaParams
+from sentry.search.utils import InvalidQuery, parse_datetime_string
 from sentry.silo.base import SiloMode
 from sentry.types.region import get_local_region
 from sentry.utils.dates import parse_stats_period
-from sentry.utils.sdk import capture_exception, merge_context_into_scope
+from sentry.utils.sdk import capture_exception, merge_context_into_scope, set_span_attribute
 from sentry.utils.snuba import (
     DatasetSelectionError,
     QueryConnectionFailed,
@@ -59,6 +61,7 @@ from sentry.utils.snuba import (
     SnubaError,
     UnqualifiedQueryError,
 )
+from sentry.utils.snuba_rpc import SnubaRPCError
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +96,7 @@ def get_date_range_from_params(
     params: Mapping[str, Any],
     optional: Literal[False] = ...,
     default_stats_period: datetime.timedelta = ...,
-) -> tuple[datetime.datetime, datetime.datetime]:
-    ...
+) -> tuple[datetime.datetime, datetime.datetime]: ...
 
 
 @overload
@@ -102,8 +104,7 @@ def get_date_range_from_params(
     params: Mapping[str, Any],
     optional: bool = ...,
     default_stats_period: datetime.timedelta = ...,
-) -> tuple[None, None] | tuple[datetime.datetime, datetime.datetime]:
-    ...
+) -> tuple[None, None] | tuple[datetime.datetime, datetime.datetime]: ...
 
 
 def get_date_range_from_params(
@@ -166,8 +167,7 @@ def get_date_range_from_stats_period(
     params: dict[str, Any],
     optional: Literal[False] = ...,
     default_stats_period: datetime.timedelta = ...,
-) -> tuple[datetime.datetime, datetime.datetime]:
-    ...
+) -> tuple[datetime.datetime, datetime.datetime]: ...
 
 
 @overload
@@ -175,8 +175,7 @@ def get_date_range_from_stats_period(
     params: dict[str, Any],
     optional: bool = ...,
     default_stats_period: datetime.timedelta = ...,
-) -> tuple[None, None] | tuple[datetime.datetime, datetime.datetime]:
-    ...
+) -> tuple[None, None] | tuple[datetime.datetime, datetime.datetime]: ...
 
 
 def get_date_range_from_stats_period(
@@ -239,10 +238,39 @@ def get_date_range_from_stats_period(
     return start, end
 
 
+def clamp_date_range(
+    range: tuple[datetime.datetime, datetime.datetime], max_timedelta: datetime.timedelta
+) -> tuple[datetime.datetime, datetime.datetime]:
+    """
+    Accepts a date range and a maximum time delta. If the date range is shorter
+    than the max delta, returns the range as-is. If the date range is longer than the max delta, clamps the range range, anchoring to the end.
+
+    If any of the inputs are invalid (e.g., a negative range) returns the range
+    without modifying it.
+
+    :param range: A tuple of two `datetime.datetime` objects
+    :param max_timedelta: Maximum allowed range delta
+    :return: A tuple of two `datetime.datetime` objects
+    """
+
+    [start, end] = range
+    delta = end - start
+
+    # Ignore negative max time deltas
+    if max_timedelta < datetime.timedelta(0):
+        return (start, end)
+
+    # Ignore if delta is within acceptable range
+    if delta < max_timedelta:
+        return (start, end)
+
+    return (end - max_timedelta, end)
+
+
 # The wide typing allows us to move towards RpcUserOrganizationContext in the future to save RPC calls.
 # If you can use the wider more correct type, please do.
 def is_member_disabled_from_limit(
-    request: Request,
+    request: HttpRequest,
     organization: RpcUserOrganizationContext | RpcOrganization | Organization | int,
 ) -> bool:
     user = request.user
@@ -270,30 +298,10 @@ def is_member_disabled_from_limit(
         return member.flags.member_limit__restricted
 
 
-def generate_organization_hostname(org_slug: str) -> str:
-    url_prefix_hostname: str = urlparse(options.get("system.url-prefix")).netloc
-    org_base_hostname_template: str = options.get("system.organization-base-hostname")
-    if not org_base_hostname_template:
-        return url_prefix_hostname
-    has_org_slug_placeholder = "{slug}" in org_base_hostname_template
-    if not has_org_slug_placeholder:
-        return url_prefix_hostname
-    org_hostname = org_base_hostname_template.replace("{slug}", org_slug)
-    return org_hostname
-
-
-def generate_organization_url(org_slug: str) -> str:
-    org_url_template: str = options.get("system.organization-url-template")
-    if not org_url_template:
-        return options.get("system.url-prefix")
-    return org_url_template.replace("{hostname}", generate_organization_hostname(org_slug))
-
-
 def generate_region_url(region_name: str | None = None) -> str:
     region_url_template: str | None = options.get("system.region-api-url-template")
     if region_name is None and SiloMode.get_current_mode() == SiloMode.REGION:
         region_name = get_local_region().name
-    # TODO(hybridcloud) Remove this once the silo split is complete.
     if (
         region_name is None
         and SiloMode.get_current_mode() == SiloMode.MONOLITH
@@ -303,64 +311,6 @@ def generate_region_url(region_name: str | None = None) -> str:
     if not region_url_template or not region_name:
         return options.get("system.url-prefix")
     return region_url_template.replace("{region}", region_name)
-
-
-_path_patterns: list[tuple[re.Pattern[str], str]] = [
-    # /organizations/slug/section, but not /organizations/new
-    (re.compile(r"\/?organizations\/(?!new)[^\/]+\/(.*)"), r"/\1"),
-    # For /settings/:orgId/ -> /settings/organization/
-    (
-        re.compile(r"\/settings\/(?!account)(?!billing)(?!projects)(?!teams)[^\/]+\/?$"),
-        "/settings/organization/",
-    ),
-    # Move /settings/:orgId/:section -> /settings/:section
-    # but not /settings/organization or /settings/projects which is a new URL
-    (
-        re.compile(r"^\/?settings\/(?!account)(?!billing)(?!projects)(?!teams)[^\/]+\/(.*)"),
-        r"/settings/\1",
-    ),
-    (re.compile(r"^\/?join-request\/[^\/]+\/?.*"), r"/join-request/"),
-    (re.compile(r"^\/?onboarding\/[^\/]+\/(.*)"), r"/onboarding/\1"),
-    (
-        re.compile(r"^\/?(?!settings)[^\/]+\/([^\/]+)\/getting-started\/(.*)"),
-        r"/getting-started/\1/\2",
-    ),
-]
-
-
-def customer_domain_path(path: str) -> str:
-    """
-    Server side companion to path normalizations found in withDomainRequired
-    """
-    for pattern, replacement in _path_patterns:
-        updated = pattern.sub(replacement, path)
-        if updated != path:
-            return updated
-    return path
-
-
-def method_dispatch(**dispatch_mapping):
-    """
-    Dispatches an incoming request to a different handler based on the HTTP method
-
-    >>> re_path('^foo$', method_dispatch(POST = post_handler, GET = get_handler)))
-    """
-
-    def invalid_method(request, *args, **kwargs):
-        return HttpResponseNotAllowed(dispatch_mapping.keys())
-
-    def dispatcher(request, *args, **kwargs):
-        handler = dispatch_mapping.get(request.method, invalid_method)
-        return handler(request, *args, **kwargs)
-
-    # This allows us to surface the mapping when iterating through the URL patterns
-    # Check `test_id_or_slug_path_params.py` for usage
-    dispatcher.dispatch_mapping = dispatch_mapping  # type: ignore[attr-defined]
-
-    if dispatch_mapping.get("csrf_exempt"):
-        return csrf_exempt(dispatcher)
-
-    return dispatcher
 
 
 def print_and_capture_handler_exception(
@@ -394,7 +344,7 @@ def get_auth_api_token_type(auth: object) -> str | None:
 
 
 @contextmanager
-def handle_query_errors() -> Generator[None, None, None]:
+def handle_query_errors() -> Generator[None]:
     try:
         yield
     except InvalidSearchQuery as error:
@@ -422,13 +372,24 @@ def handle_query_errors() -> Generator[None, None, None]:
         message = str(error)
         sentry_sdk.set_tag("query.error_reason", f"Metric Error: {message}")
         raise ParseError(detail=message)
+    except SnubaRPCError as error:
+        message = "Internal error. Please try again."
+        arg = error.args[0] if len(error.args) > 0 else None
+        if isinstance(arg, TimeoutError):
+            sentry_sdk.set_tag("query.error_reason", "Timeout")
+            raise ParseError(detail=TIMEOUT_RPC_ERROR_MESSAGE)
+        sentry_sdk.capture_exception(error)
+        raise APIException(detail=message)
     except SnubaError as error:
         message = "Internal error. Please try again."
         arg = error.args[0] if len(error.args) > 0 else None
+        if isinstance(error, RateLimitExceeded):
+            sentry_sdk.set_tag("query.error_reason", "RateLimitExceeded")
+            sentry_sdk.capture_exception(error)
+            raise Throttled(detail=RATE_LIMIT_ERROR_MESSAGE)
         if isinstance(
             error,
             (
-                RateLimitExceeded,
                 QueryMemoryLimitExceeded,
                 QueryExecutionTimeMaximum,
                 QueryTooManySimultaneous,
@@ -464,50 +425,48 @@ def handle_query_errors() -> Generator[None, None, None]:
         else:
             sentry_sdk.capture_exception(error)
         raise APIException(detail=message)
-
-
-def id_or_slug_path_params_enabled(
-    convert_args_class: str | None = None, organization_id_or_slug: str | None = None
-) -> bool:
-    # GA option
-    if options.get("api.id-or-slug-enabled"):
-        return True
-
-    # Apigateway
-    if not convert_args_class and organization_id_or_slug:
-        # Return True if the organization is in the list of enabled organizations and the apigateway option is enabled
-        return organization_id_or_slug in options.get("api.id-or-slug-enabled-ea-org")
-
-    # EA option for endpoints where organization is available
-    if organization_id_or_slug and organization_id_or_slug not in options.get(
-        "api.id-or-slug-enabled-ea-org"
-    ):
-        return False
-
-    # EA option for endpoints where organization is not available
-    if convert_args_class:
-        return convert_args_class in options.get("api.id-or-slug-enabled-ea-endpoints")
-
-    return False
+    except OperationalError as error:
+        error_message = str(error)
+        is_timeout = "canceling statement due to statement timeout" in error_message
+        if is_timeout:
+            sentry_sdk.set_tag("query.error_reason", "Postgres statement timeout")
+            sentry_sdk.capture_exception(error, level="warning")
+            raise Throttled(
+                detail="Query timeout. Please try with a smaller date range or fewer conditions."
+            )
+        # Let other OperationalErrors propagate as normal
+        raise
 
 
 def update_snuba_params_with_timestamp(
-    request: HttpRequest, params: MutableMapping[str, Any], timestamp_key: str = "timestamp"
+    request: HttpRequest,
+    params: SnubaParams,
+    timestamp_key: str = "timestamp",
 ) -> None:
     """In some views we only want to query snuba data around a single event or trace. In these cases the frontend can
     send the timestamp of something in that event or trace and we'll query data near that event only which should be
     faster than the default 7d or 14d queries"""
     # during the transition this is optional but it will become required for the trace view
     sentry_sdk.set_tag("trace_view.used_timestamp", timestamp_key in request.GET)
-    if timestamp_key in request.GET and "start" in params and "end" in params:
+    has_dates = params.start is not None and params.end is not None
+    if timestamp_key in request.GET and has_dates:
         example_timestamp = parse_datetime_string(request.GET[timestamp_key])
         # While possible, the majority of traces shouldn't take more than a week
         # Starting with 3d for now, but potentially something we can increase if this becomes a problem
         time_buffer = options.get("performance.traces.transaction_query_timebuffer_days")
-        sentry_sdk.set_measurement("trace_view.transactions.time_buffer", time_buffer)
+        set_span_attribute("trace_view.transactions.time_buffer", time_buffer)
         example_start = example_timestamp - timedelta(days=time_buffer)
         example_end = example_timestamp + timedelta(days=time_buffer)
         # If timestamp is being passed it should always overwrite the statsperiod or start & end
         # the client should just not pass a timestamp if we need to overwrite this logic for any reason
-        params["start"] = max(params["start"], example_start)
-        params["end"] = min(params["end"], example_end)
+
+        params.start = max(params.start_date, example_start)
+        params.end = min(params.end_date, example_end)
+
+
+def reformat_timestamp_ms_to_isoformat(timestamp_ms: str) -> Any:
+    """
+    `timestamp_ms` arrives from Snuba in a slightly different format (no `T` and no timezone), so we convert to datetime and
+    back to isoformat to keep it standardized with other timestamp fields
+    """
+    return datetime.datetime.fromisoformat(timestamp_ms).astimezone().isoformat()

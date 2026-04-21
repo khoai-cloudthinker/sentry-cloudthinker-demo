@@ -1,5 +1,4 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {ProjectFixture} from 'sentry-fixture/project';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {generateSuspectSpansResponse} from 'sentry-test/performance/initializePerformanceData';
@@ -18,10 +17,7 @@ import SuspectSpans from 'sentry/views/performance/transactionSummary/transactio
 
 function initializeData({query} = {query: {}}) {
   const features = ['performance-view'];
-  const organization = OrganizationFixture({
-    features,
-    projects: [ProjectFixture()],
-  });
+  const organization = OrganizationFixture({features});
   const initialData = initializeOrg({
     organization,
     router: {
@@ -36,7 +32,7 @@ function initializeData({query} = {query: {}}) {
     projects: [],
   });
 
-  act(() => void ProjectsStore.loadInitialData(initialData.organization.projects));
+  act(() => void ProjectsStore.loadInitialData(initialData.projects));
   return {
     ...initialData,
     eventView: EventView.fromLocation(initialData.router.location),
@@ -61,7 +57,7 @@ describe('SuspectSpans', function () {
     it('renders basic UI elements', async function () {
       const initialData = initializeData();
       render(
-        <OrganizationContext.Provider value={initialData.organization}>
+        <OrganizationContext value={initialData.organization}>
           <MEPSettingProvider>
             <SuspectSpans
               organization={initialData.organization}
@@ -72,7 +68,7 @@ describe('SuspectSpans', function () {
               totals={{'count()': 1}}
             />
           </MEPSettingProvider>
-        </OrganizationContext.Provider>
+        </OrganizationContext>
       );
 
       expect(await screen.findByText('Suspect Spans')).toBeInTheDocument();
@@ -83,29 +79,5 @@ describe('SuspectSpans', function () {
       expect(await screen.findByText('P75 Self Time')).toBeInTheDocument();
       expect(await screen.findByText('Total Self Time')).toBeInTheDocument();
     });
-
-    // Due to the createHref being stubbed out (see link below),
-    // the anchors all have an empty href so we can't actually
-    // test this.
-    //
-    // https://github.com/getsentry/sentry/blob/28a2337ae902785d4d3e914c0ba484fa883cc17a/tests/js/setup.ts#L162
-    //
-    // it('allows sorting by some columns', async function () {
-    //   const initialData = initializeData();
-    //   render(
-    //     <SuspectSpans
-    //       organization={initialData.organization}
-    //       location={initialData.router.location}
-    //       eventView={initialData.eventView}
-    //       projectId="1"
-    //       transactionName="Test Transaction"
-    //     />,
-    //   );
-
-    //   await waitForElementToBeRemoved(() => screen.getByTestId('loading-indicator'));
-    //   expect(screen.getByText('P75 Self Time')).toHaveAttribute('href', null);
-    //   expect(screen.getByText('Total Occurrences')).toHaveAttribute('href', null);
-    //   expect(screen.getByText('Total Self Time')).toHaveAttribute('href', null);
-    // });
   });
 });

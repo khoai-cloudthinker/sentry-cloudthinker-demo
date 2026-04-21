@@ -1,5 +1,5 @@
 from sentry import http
-from sentry.integrations import FeatureDescription, IntegrationFeatures
+from sentry.integrations.base import FeatureDescription, IntegrationFeatures
 from sentry.plugins.bases.data_forwarding import DataForwardingPlugin
 from sentry_plugins.base import CorePluginMixin
 from sentry_plugins.utils import get_secret_field_config
@@ -30,7 +30,7 @@ class SegmentPlugin(CorePluginMixin, DataForwardingPlugin):
         )
     ]
 
-    def get_config(self, project, **kwargs):
+    def get_config(self, project, user=None, initial=None, add_additional_fields: bool = False):
         return [
             get_secret_field_config(
                 name="write_key",
@@ -42,32 +42,6 @@ class SegmentPlugin(CorePluginMixin, DataForwardingPlugin):
 
     def get_rate_limit(self):
         return (200, 1)
-
-    def get_event_props(self, event):
-        props = {
-            "eventId": event.event_id,
-            "transaction": event.get_tag("transaction") or "",
-            "release": event.get_tag("sentry:release") or "",
-            "level": event.get_tag("level") or "",
-            "environment": event.get_tag("environment") or "",
-        }
-        if "request" in event.interfaces:
-            http = event.interfaces["request"]
-            headers = http.headers
-            if not isinstance(headers, dict):
-                headers = dict(headers or ())
-
-            props.update(
-                {
-                    "requestUrl": http.url,
-                    "requestMethod": http.method,
-                    "requestReferer": headers.get("Referer", ""),
-                }
-            )
-        if "exception" in event.interfaces:
-            exc = event.interfaces["exception"].values[0]
-            props.update({"exceptionType": exc.type})
-        return props
 
     # https://segment.com/docs/spec/track/
     def get_event_payload(self, event):

@@ -1,74 +1,198 @@
 import {useMemo} from 'react';
-import type {Location} from 'history';
+import {useQuery} from '@tanstack/react-query';
 import * as qs from 'query-string';
 
+import type {Client} from 'sentry/api';
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
 import {DEFAULT_STATS_PERIOD} from 'sentry/constants';
 import type {PageFilters} from 'sentry/types/core';
-import type {TraceMeta} from 'sentry/utils/performance/quickTrace/types';
-import {useApiQuery, type UseApiQueryResult} from 'sentry/utils/queryClient';
+import type {Organization} from 'sentry/types/organization';
+import type {EAPTraceMeta, TraceMeta} from 'sentry/utils/performance/quickTrace/types';
+import type {QueryStatus} from 'sentry/utils/queryClient';
 import {decodeScalar} from 'sentry/utils/queryString';
+import useApi from 'sentry/utils/useApi';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
-import {useParams} from 'sentry/utils/useParams';
+import {useIsEAPTraceEnabled} from 'sentry/views/performance/newTraceDetails/useIsEAPTraceEnabled';
+import type {ReplayTrace} from 'sentry/views/replays/detail/trace/useReplayTraces';
 
-function getMetaQueryParams(
-  query: Location['query'],
-  filters: Partial<PageFilters> = {}
-):
+type TraceMetaQueryParams =
   | {
       // demo has the format ${projectSlug}:${eventId}
       // used to query a demo transaction event from the backend.
-      demo: string | undefined;
       statsPeriod: string;
     }
   | {
-      demo: string | undefined;
-      timestamp: string;
-    } {
-  const normalizedParams = normalizeDateTimeParams(query, {
-    allowAbsolutePageDatetime: true,
-  });
+      timestamp: number;
+    };
 
+function getMetaQueryParams(
+  row: ReplayTrace,
+  normalizedParams: any,
+  filters: Partial<PageFilters> = {}
+): TraceMetaQueryParams {
   const statsPeriod = decodeScalar(normalizedParams.statsPeriod);
-  const timestamp = decodeScalar(normalizedParams.timestamp);
 
-  if (timestamp) {
-    return {timestamp, demo: decodeScalar(normalizedParams.demo)};
+  if (row.timestamp) {
+    return {timestamp: row.timestamp};
   }
 
   return {
     statsPeriod: (statsPeriod || filters?.datetime?.period) ?? DEFAULT_STATS_PERIOD,
-    demo: decodeScalar(normalizedParams.demo),
   };
 }
 
-export function useTraceMeta(
-  traceSlug?: string
-): UseApiQueryResult<TraceMeta | null, any> {
+async function fetchSingleTraceMetaNew(
+  type: 'non-eap' | 'eap',
+  api: Client,
+  organization: Organization,
+  replayTrace: ReplayTrace,
+  queryParams: any
+) {
+  const url: string =
+    type === 'eap'
+      ? `/organizations/${organization.slug}/trace-meta/${replayTrace.traceSlug}/`
+      : `/organizations/${organization.slug}/events-trace-meta/${replayTrace.traceSlug}/`;
+
+  const data = await api.requestPromise(url, {
+    method: 'GET',
+    data: queryParams,
+  });
+  return data;
+}
+
+async function fetchTraceMetaInBatches(
+  type: 'non-eap' | 'eap',
+  api: Client,
+  organization: Organization,
+  replayTraces: ReplayTrace[],
+  normalizedParams: any,
+  filters: Partial<PageFilters> = {}
+) {
+  const clonedTraceIds = [...replayTraces];
+  const meta: TraceMeta | EAPTraceMeta =
+    type === 'eap'
+      ? {
+          errors: 0,
+          logs: 0,
+          performance_issues: 0,
+          span_count: 0,
+          span_count_map: {},
+          transaction_child_count_map: {},
+        }
+      : {
+          errors: 0,
+          performance_issues: 0,
+          projects: 0,
+          transactions: 0,
+          transaction_child_count_map: {},
+          span_count: 0,
+          span_count_map: {},
+        };
+
+  const apiErrors: Error[] = [];
+
+  while (clonedTraceIds.length > 0) {
+    const batch = clonedTraceIds.splice(0, 3);
+    const results = await Promise.allSettled<TraceMeta | EAPTraceMeta>(
+      batch.map(replayTrace => {
+        const queryParams = getMetaQueryParams(replayTrace, normalizedParams, filters);
+        return fetchSingleTraceMetaNew(type, api, organization, replayTrace, queryParams);
+      })
+    );
+
+    results.reduce((acc, result) => {
+      if (result.status === 'fulfilled') {
+        acc.errors += result.value.errors;
+        acc.performance_issues += result.value.performance_issues;
+
+        if ('projects' in acc && 'projects' in result.value) {
+          acc.projects = Math.max(acc.projects, result.value.projects);
+        }
+        if ('transactions' in acc && 'transactions' in result.value) {
+          acc.transactions += result.value.transactions;
+        }
+        if ('logs' in acc && 'logs' in result.value) {
+          acc.logs += result.value.logs;
+        }
+
+        // Turn the transaction_child_count_map array into a map of transaction id to child count
+        // for more efficient lookups.
+        if (Array.isArray(result.value.transaction_child_count_map)) {
+          result.value.transaction_child_count_map.forEach(
+            ({'transaction.id': id, count}: any) => {
+              acc.transaction_child_count_map[id] = count;
+            }
+          );
+        }
+
+        acc.span_count += result.value.span_count;
+        Object.entries(result.value.span_count_map).forEach(([span_op, count]: any) => {
+          acc.span_count_map[span_op] = (acc.span_count_map[span_op] ?? 0) + count;
+        });
+      } else {
+        apiErrors.push(new Error(result?.reason));
+      }
+      return acc;
+    }, meta);
+  }
+
+  return {meta, apiErrors};
+}
+
+export type TraceMetaQueryResults = {
+  data: TraceMeta | EAPTraceMeta | undefined;
+  errors: Error[];
+  status: QueryStatus;
+};
+
+export function useTraceMeta(replayTraces: ReplayTrace[]): TraceMetaQueryResults {
+  const api = useApi();
   const filters = usePageFilters();
   const organization = useOrganization();
-  const params = useParams<{traceSlug?: string}>();
+  const isEAP = useIsEAPTraceEnabled();
 
-  const queryParams = useMemo(() => {
+  const normalizedParams = useMemo(() => {
     const query = qs.parse(location.search);
-    return getMetaQueryParams(query, filters.selection);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return normalizeDateTimeParams(query, {
+      allowAbsolutePageDatetime: true,
+    });
   }, []);
 
-  const mode = queryParams.demo ? 'demo' : undefined;
-  const trace = traceSlug ?? params.traceSlug;
+  // demo has the format ${projectSlug}:${eventId}
+  // used to query a demo transaction event from the backend.
+  const mode = decodeScalar(normalizedParams.demo) ? 'demo' : undefined;
 
-  const traceMetaQueryResults = useApiQuery<TraceMeta>(
-    [
-      `/organizations/${organization.slug}/events-trace-meta/${trace ?? ''}/`,
-      {query: queryParams},
-    ],
+  const query = useQuery<
     {
-      staleTime: Infinity,
-      enabled: !!trace && !!organization.slug && mode !== 'demo',
-    }
-  );
+      apiErrors: Error[];
+      meta: TraceMeta | EAPTraceMeta;
+    },
+    Error
+  >({
+    // eslint-disable-next-line @tanstack/query/exhaustive-deps
+    queryKey: ['traceData', replayTraces.map(trace => trace.traceSlug)],
+    queryFn: () =>
+      fetchTraceMetaInBatches(
+        isEAP ? 'eap' : 'non-eap',
+        api,
+        organization,
+        replayTraces,
+        normalizedParams,
+        filters.selection
+      ),
+    staleTime: 1000 * 60 * 10,
+    enabled: replayTraces.length > 0,
+  });
+
+  const results = useMemo(() => {
+    return {
+      data: query.data?.meta,
+      errors: query.data?.apiErrors ?? [],
+      status:
+        query.data?.apiErrors?.length === replayTraces.length ? 'error' : query.status,
+    };
+  }, [query.data, query.status, replayTraces.length]);
 
   // When projects don't have performance set up, we allow them to view a sample transaction.
   // The backend creates the sample transaction, however the trace is created async, so when the
@@ -76,40 +200,30 @@ export function useTraceMeta(
   // When this happens, we assemble a fake trace response to only include the transaction that had already been
   // created and stored already so that the users can visualize in the context of a trace.
   // The trace meta query has to reflect this by returning a single transaction and project.
-  if (mode === 'demo') {
+  const demoResults = useMemo(() => {
     return {
-      data: {
-        errors: 0,
-        performance_issues: 0,
-        projects: 1,
-        transactions: 1,
-      },
-      failureCount: 0,
-      errorUpdateCount: 0,
-      failureReason: null,
-      error: null,
-      isError: false,
-      isFetched: true,
-      isFetchedAfterMount: true,
-      isFetching: false,
-      isLoading: false,
-      isLoadingError: false,
-      isInitialLoading: false,
-      isPaused: false,
-      isPlaceholderData: false,
-      isPreviousData: false,
-      isRefetchError: false,
-      isRefetching: false,
-      isStale: false,
-      isSuccess: true,
-      status: 'success',
-      fetchStatus: 'idle',
-      dataUpdatedAt: Date.now(),
-      errorUpdatedAt: Date.now(),
-      refetch: traceMetaQueryResults.refetch,
-      remove: traceMetaQueryResults.remove,
+      data: isEAP
+        ? {
+            errors: 0,
+            logs: 0,
+            performance_issues: 0,
+            span_count: 0,
+            span_count_map: {},
+            transaction_child_count_map: {},
+          }
+        : {
+            errors: 0,
+            performance_issues: 0,
+            projects: 1,
+            transactions: 1,
+            transaction_child_count_map: {},
+            span_count: 0,
+            span_count_map: {},
+          },
+      errors: [],
+      status: 'success' as QueryStatus,
     };
-  }
+  }, [isEAP]);
 
-  return traceMetaQueryResults;
+  return mode === 'demo' ? demoResults : results;
 }

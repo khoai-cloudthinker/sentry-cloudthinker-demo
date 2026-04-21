@@ -5,13 +5,17 @@ import responses
 from django.urls import reverse
 from rest_framework.test import APITestCase as BaseAPITestCase
 
-from sentry.eventstore.models import Event
-from sentry.integrations.github.integration import GitHubIntegration
-from sentry.integrations.github_enterprise import GitHubEnterpriseCreateTicketAction, client
-from sentry.models.integrations.external_issue import ExternalIssue
+from sentry.eventstore.models import GroupEvent
+from sentry.integrations.github_enterprise import client
+from sentry.integrations.github_enterprise.actions.create_ticket import (
+    GitHubEnterpriseCreateTicketAction,
+)
+from sentry.integrations.github_enterprise.integration import GitHubEnterpriseIntegration
+from sentry.integrations.models.external_issue import ExternalIssue
 from sentry.models.rule import Rule
 from sentry.rules import rules
 from sentry.testutils.cases import RuleTestCase
+from sentry.testutils.helpers.integrations import get_installation_of_type
 from sentry.testutils.skips import requires_snuba
 from sentry.types.rules import RuleFuture
 
@@ -49,7 +53,9 @@ class GitHubEnterpriseEnterpriseTicketRulesTestCase(RuleTestCase, BaseAPITestCas
             },
         )
 
-        self.installation: GitHubIntegration = self.integration.get_installation(self.organization.id)  # type: ignore[assignment]
+        self.installation = get_installation_of_type(
+            GitHubEnterpriseIntegration, self.integration, self.organization.id
+        )
 
         self.login_as(user=self.user)
         responses.add(
@@ -74,7 +80,7 @@ class GitHubEnterpriseEnterpriseTicketRulesTestCase(RuleTestCase, BaseAPITestCas
         rule_future = RuleFuture(rule=rule_object, kwargs=results[0].kwargs)
         return results[0].callback(event, futures=[rule_future])
 
-    def get_key(self, event: Event):
+    def get_key(self, event: GroupEvent):
         return ExternalIssue.objects.get_linked_issues(event, self.integration).values_list(
             "key", flat=True
         )[0]
@@ -141,7 +147,7 @@ class GitHubEnterpriseEnterpriseTicketRulesTestCase(RuleTestCase, BaseAPITestCas
 
         # Get the rule from DB
         rule_object = Rule.objects.get(id=response.data["id"])
-        event = self.get_event()
+        event = self.get_group_event()
 
         # Trigger its `after`
         self.trigger(event, rule_object)

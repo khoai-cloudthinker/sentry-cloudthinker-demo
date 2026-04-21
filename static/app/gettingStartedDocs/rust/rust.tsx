@@ -1,4 +1,3 @@
-import ExternalLink from 'sentry/components/links/externalLink';
 import {StepType} from 'sentry/components/onboarding/gettingStartedDoc/step';
 import type {
   Docs,
@@ -19,35 +18,28 @@ const getInstallSnippet = (params: Params) => `
 [dependencies]
 sentry = "${getPackageVersion(params, 'sentry.rust', '0.32.1')}"`;
 
-const getInstallSnippetMetrics = (params: Params) => `
-sentry = { version = "${getPackageVersion(
-  params,
-  'sentry.rust',
-  '0.32.1'
-)}", features = ["UNSTABLE_metrics"] }`;
-
 const getConfigureSnippet = (params: Params) => `
-let _guard = sentry::init(("${params.dsn}", sentry::ClientOptions {
+let _guard = sentry::init(("${params.dsn.public}", sentry::ClientOptions {
   release: sentry::release_name!(),
+  // Capture user IPs and potentially sensitive headers when using HTTP server integrations
+  // see https://docs.sentry.io/platforms/rust/data-management/data-collected for more info
+  send_default_pii: true,
   ..Default::default()
 }));`;
 
 const getVerifySnippet = (params: Params) => `
 fn main() {
-  let _guard = sentry::init(("${params.dsn}", sentry::ClientOptions {
+  let _guard = sentry::init(("${params.dsn.public}", sentry::ClientOptions {
     release: sentry::release_name!(),
+    // Capture user IPs and potentially sensitive headers when using HTTP server integrations
+    // see https://docs.sentry.io/platforms/rust/data-management/data-collected for more info
+    send_default_pii: true,
     ..Default::default()
   }));
 
   // Sentry will capture this
   panic!("Everything is on fire!");
 }`;
-
-const getVerifySnippetMetrics = () => `
-use sentry::metrics::Metric;
-
-// Add 1 to a counter named 'hits'
-Metric::count("hits").send();`;
 
 const onboarding: OnboardingConfig = {
   install: params => [
@@ -70,7 +62,7 @@ const onboarding: OnboardingConfig = {
     {
       type: StepType.CONFIGURE,
       description: tct(
-        '[code:Sentry.init()] will return you a guard that when freed, will prevent process exit until all events have been sent (within a timeout):',
+        '[code:sentry::init()] will return you a guard that when freed, will prevent process exit until all events have been sent (within a timeout):',
         {code: <code />}
       ),
       configurations: [
@@ -97,72 +89,6 @@ const onboarding: OnboardingConfig = {
   ],
 };
 
-const customMetricsOnboarding: OnboardingConfig = {
-  install: params => [
-    {
-      type: StepType.INSTALL,
-      description: tct(
-        'You need at least version 0.32.1 of the [codeSentry:sentry] or  [codeSentryCore:sentry-core] crates installed. Enable the [codeFeature:UNSTABLE_metrics] feature:',
-        {
-          codeSentry: <code />,
-          codeSentryCore: <code />,
-          codeSentryFeature: <code />,
-        }
-      ),
-      configurations: [
-        {
-          language: 'toml',
-          partialLoading: params.sourcePackageRegistries.isLoading,
-          code: getInstallSnippetMetrics(params),
-        },
-      ],
-    },
-  ],
-  configure: () => [],
-  verify: () => [
-    {
-      type: StepType.VERIFY,
-      description: tct(
-        "Then you'll be able to add metrics as [codeCounters:counters], [codeSets:sets], [codeDistribution:distributions], and [codeGauge:gauges]. These are available under the [codeNamespace:Sentry.metrics] namespace. Try out this example:",
-        {
-          codeCounters: <code />,
-          codeSets: <code />,
-          codeDistribution: <code />,
-          codeGauge: <code />,
-          codeNamespace: <code />,
-        }
-      ),
-      configurations: [
-        {
-          code: [
-            {
-              label: 'Rust',
-              value: 'rust',
-              language: 'rust',
-              code: getVerifySnippetMetrics(),
-            },
-          ],
-        },
-        {
-          description: t(
-            'With a bit of delay you can see the data appear in the Sentry UI.'
-          ),
-        },
-        {
-          description: tct(
-            'Learn more about metrics and how to configure them, by reading the [docsLink:docs].',
-            {
-              docsLink: (
-                <ExternalLink href="https://docs.rs/sentry/latest/sentry/metrics/index.html" />
-              ),
-            }
-          ),
-        },
-      ],
-    },
-  ],
-};
-
 const crashReportOnboarding: OnboardingConfig = {
   introduction: () => getCrashReportModalIntroduction(),
   install: (params: Params) => getCrashReportBackendInstallStep(params),
@@ -180,7 +106,6 @@ const crashReportOnboarding: OnboardingConfig = {
 
 const docs: Docs = {
   onboarding,
-  customMetricsOnboarding,
   crashReportOnboarding,
 };
 

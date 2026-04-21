@@ -4,18 +4,19 @@ import styled from '@emotion/styled';
 import Access from 'sentry/components/acl/access';
 import SnoozeAlert from 'sentry/components/alerts/snoozeAlert';
 import {Breadcrumbs} from 'sentry/components/breadcrumbs';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import IdBadge from 'sentry/components/idBadge';
 import * as Layout from 'sentry/components/layouts/thirds';
 import {IconCopy, IconEdit} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {makeAlertsPathname} from 'sentry/views/alerts/pathnames';
 import type {MetricRule} from 'sentry/views/alerts/rules/metric/types';
 import {getAlertRuleActionCategory} from 'sentry/views/alerts/rules/utils';
-
-import {isIssueAlert} from '../../../utils';
+import {AlertWizardAlertNames} from 'sentry/views/alerts/wizard/options';
+import {getAlertTypeFromAggregateDataset} from 'sentry/views/alerts/wizard/utils';
 
 type Props = {
   hasMetricRuleDetailsError: boolean;
@@ -38,31 +39,52 @@ function DetailsHeader({
 }: Props) {
   const isRuleReady = !!rule && !hasMetricRuleDetailsError;
   const ruleTitle = rule && !hasMetricRuleDetailsError ? rule.name : '';
-  const settingsLink =
-    rule &&
-    `/organizations/${organization.slug}/alerts/${
-      isIssueAlert(rule) ? 'rules' : 'metric-rules'
-    }/${project?.slug ?? rule?.projects?.[0]}/${rule.id}/`;
+  const settingsLink = rule
+    ? makeAlertsPathname({
+        path: `/metric-rules/${project?.slug ?? rule?.projects?.[0]}/${rule.id}/`,
+        organization,
+      })
+    : '#';
 
   const duplicateLink = {
-    pathname: `/organizations/${organization.slug}/alerts/new/metric/`,
+    pathname: makeAlertsPathname({
+      path: `/new/metric/`,
+      organization,
+    }),
     query: {
       project: project?.slug,
       duplicateRuleId: rule?.id,
-      createFromDuplicate: true,
+      createFromDuplicate: 'true',
       referrer: 'metric_rule_details',
     },
   };
 
   const isSnoozed = rule?.snooze ?? false;
 
+  const ruleType =
+    rule &&
+    getAlertTypeFromAggregateDataset({
+      aggregate: rule.aggregate,
+      dataset: rule.dataset,
+    });
+
   return (
     <Layout.Header>
       <Layout.HeaderContent>
         <Breadcrumbs
           crumbs={[
-            {label: t('Alerts'), to: `/organizations/${organization.slug}/alerts/rules/`},
-            {label: ruleTitle},
+            {
+              label: t('Alerts'),
+              to: makeAlertsPathname({
+                path: `/rules/`,
+                organization,
+              }),
+            },
+            {
+              label: ruleType
+                ? t('%s Metric Alert', AlertWizardAlertNames[ruleType])
+                : t('Metric Alert'),
+            },
           ]}
         />
         <RuleTitle data-test-id="incident-rule-title" loading={!isRuleReady}>
@@ -94,12 +116,12 @@ function DetailsHeader({
               )}
             </Access>
           )}
-          <Button size="sm" icon={<IconCopy />} to={duplicateLink}>
+          <LinkButton size="sm" icon={<IconCopy />} to={duplicateLink}>
             {t('Duplicate')}
-          </Button>
-          <Button size="sm" icon={<IconEdit />} to={settingsLink}>
+          </LinkButton>
+          <LinkButton size="sm" icon={<IconEdit />} to={settingsLink}>
             {t('Edit Rule')}
-          </Button>
+          </LinkButton>
         </ButtonBar>
       </Layout.HeaderActions>
     </Layout.Header>

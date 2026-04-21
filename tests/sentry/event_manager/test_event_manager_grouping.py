@@ -3,24 +3,28 @@ from __future__ import annotations
 from time import time
 from typing import Any
 from unittest import mock
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
+from sentry import audit_log
+from sentry.conf.server import SENTRY_GROUPING_UPDATE_MIGRATION_PHASE
 from sentry.event_manager import _get_updated_group_title
 from sentry.eventtypes.base import DefaultEvent
-from sentry.grouping.result import CalculatedHashes
+from sentry.grouping.api import get_grouping_config_dict_for_project
+from sentry.grouping.ingest.config import update_or_set_grouping_config_if_needed
+from sentry.models.auditlogentry import AuditLogEntry
 from sentry.models.group import Group
+from sentry.models.options.project_option import ProjectOption
+from sentry.models.project import Project
+from sentry.projectoptions.defaults import DEFAULT_GROUPING_CONFIG, LEGACY_GROUPING_CONFIG
 from sentry.testutils.cases import TestCase
 from sentry.testutils.helpers.eventprocessing import save_new_event
 from sentry.testutils.pytest.fixtures import django_db_all
+from sentry.testutils.silo import assume_test_silo_mode_of
 from sentry.testutils.skips import requires_snuba
 
 pytestmark = [requires_snuba]
-
-
-LEGACY_CONFIG = "legacy:2019-03-12"
-NEWSTYLE_CONFIG = "newstyle:2023-01-11"
 
 
 def get_relevant_metrics_calls(mock_fn: MagicMock, key: str) -> list[mock._Call]:
@@ -55,10 +59,18 @@ class EventManagerGroupingTest(TestCase):
 
         assert event.group_id != event2.group_id
 
+    def test_puts_events_with_only_partial_message_match_in_different_groups(self):
+        # We had a regression which caused the default hash to just be 'event.message' instead of
+        # '[event.message]' which caused it to generate a hash per letter
+        event1 = save_new_event({"message": "Dogs are great!"}, self.project)
+        event2 = save_new_event({"message": "Dogs are really great!"}, self.project)
+
+        assert event1.group_id != event2.group_id
+
     def test_adds_default_fingerprint_if_none_in_event(self):
         event = save_new_event({"message": "Dogs are great!"}, self.project)
 
-        assert event.data.get("fingerprint") == ["{{ default }}"]
+        assert event.data["fingerprint"] == ["{{ default }}"]
 
     def test_ignores_fingerprint_on_transaction_event(self):
         error_event = save_new_event(
@@ -102,6 +114,7 @@ class EventManagerGroupingTest(TestCase):
         assert group.times_seen == 1
         assert group.last_seen == event1.datetime
         assert group.message == event1.message
+        assert group.data["metadata"]["title"] == event1.title
 
         # Normally this should go into a different group, since the messages don't match, but the
         # fingerprint takes precedence. (We need to make the messages different in order to show
@@ -116,6 +129,110 @@ class EventManagerGroupingTest(TestCase):
         assert group.times_seen == 2
         assert group.last_seen == event2.datetime
         assert group.message == event2.message
+        assert group.data["metadata"]["title"] == event2.title
+
+    def test_loads_default_config_if_stored_config_option_is_invalid(self):
+        self.project.update_option("sentry:grouping_config", "dogs.are.great")
+        config_dict = get_grouping_config_dict_for_project(self.project)
+        assert config_dict["id"] == DEFAULT_GROUPING_CONFIG
+
+        self.project.update_option("sentry:grouping_config", {"not": "a string"})
+        config_dict = get_grouping_config_dict_for_project(self.project)
+        assert config_dict["id"] == DEFAULT_GROUPING_CONFIG
+
+    def test_auto_updates_grouping_config_even_if_config_is_gone(self):
+        """This tests that setups with deprecated configs will auto-upgrade."""
+        self.project.update_option("sentry:grouping_config", "non_existing_config")
+        save_new_event({"message": "foo"}, self.project)
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+        assert self.project.get_option("sentry:secondary_grouping_config") is None
+
+    def test_auto_updates_grouping_config(self):
+        self.project.update_option("sentry:grouping_config", LEGACY_GROUPING_CONFIG)
+
+        save_new_event({"message": "Adopt don't shop"}, self.project)
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+
+        with assume_test_silo_mode_of(AuditLogEntry):
+            audit_log_entry = AuditLogEntry.objects.get()
+
+        assert audit_log_entry.event == audit_log.get_event_id("PROJECT_EDIT")
+        assert audit_log_entry.actor_label == "Sentry"
+
+        assert audit_log_entry.data == {
+            "sentry:grouping_config": DEFAULT_GROUPING_CONFIG,
+            "sentry:secondary_grouping_config": LEGACY_GROUPING_CONFIG,
+            "sentry:secondary_grouping_expiry": ANY,  # tested separately below
+            "id": self.project.id,
+            "slug": self.project.slug,
+            "name": self.project.name,
+            "status": 0,
+            "public": False,
+        }
+
+        # When the config upgrade is actually happening, the expiry value is set before the
+        # audit log entry is created, which means the expiry is based on a timestamp
+        # ever-so-slightly before the audit log entry's timestamp, making a one-second tolerance
+        # necessary.
+        actual_expiry = audit_log_entry.data["sentry:secondary_grouping_expiry"]
+        expected_expiry = (
+            int(audit_log_entry.datetime.timestamp()) + SENTRY_GROUPING_UPDATE_MIGRATION_PHASE
+        )
+        assert actual_expiry == expected_expiry or actual_expiry == expected_expiry - 1
+
+    @patch(
+        "sentry.event_manager.update_or_set_grouping_config_if_needed",
+        wraps=update_or_set_grouping_config_if_needed,
+    )
+    def test_sets_default_grouping_config_project_option_if_missing(
+        self, update_config_spy: MagicMock
+    ):
+        # To start, the project defaults to the current config but doesn't have its own config
+        # option set in the DB
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+        assert (
+            ProjectOption.objects.filter(
+                project_id=self.project.id, key="sentry:grouping_config"
+            ).first()
+            is None
+        )
+
+        save_new_event({"message": "Dogs are great!"}, self.project)
+
+        update_config_spy.assert_called_with(self.project, "ingest")
+
+        # After the function has been called, the config still defaults to the current one (and no
+        # transition has started), but the project now has its own config record in the DB
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+        assert self.project.get_option("sentry:secondary_grouping_config") is None
+        assert self.project.get_option("sentry:secondary_grouping_expiry") == 0
+        assert ProjectOption.objects.filter(
+            project_id=self.project.id, key="sentry:grouping_config"
+        ).exists()
+
+    @patch(
+        "sentry.event_manager.update_or_set_grouping_config_if_needed",
+        wraps=update_or_set_grouping_config_if_needed,
+    )
+    def test_no_ops_if_grouping_config_project_option_exists_and_is_current(
+        self, update_config_spy: MagicMock
+    ):
+        self.project.update_option("sentry:grouping_config", DEFAULT_GROUPING_CONFIG)
+
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+        assert ProjectOption.objects.filter(
+            project_id=self.project.id, key="sentry:grouping_config"
+        ).exists()
+
+        save_new_event({"message": "Dogs are great!"}, self.project)
+
+        update_config_spy.assert_called_with(self.project, "ingest")
+
+        # After the function has been called, the config still defaults to the current one and no
+        # transition has started
+        assert self.project.get_option("sentry:grouping_config") == DEFAULT_GROUPING_CONFIG
+        assert self.project.get_option("sentry:secondary_grouping_config") is None
+        assert self.project.get_option("sentry:secondary_grouping_expiry") == 0
 
 
 class PlaceholderTitleTest(TestCase):
@@ -183,8 +300,8 @@ class PlaceholderTitleTest(TestCase):
         assert group.title == event2.title == "<unlabeled event>"
         assert group.data["title"] == event2.data["title"] == "<unlabeled event>"
         assert (
-            group.data["metadata"].get("title")
-            == event2.data["metadata"].get("title")
+            group.data["metadata"]["title"]
+            == event2.data["metadata"]["title"]
             == "<unlabeled event>"
         )
         assert group.message == "<unlabeled event>"
@@ -264,7 +381,7 @@ class PlaceholderTitleTest(TestCase):
         assert event2.data["title"] == "<unlabeled event>"
         assert group.data["title"] == "DogsAreNeverAnError: Dogs are great!"
         assert group.data["metadata"].get("title") is None
-        assert event2.data["metadata"].get("title") == "<unlabeled event>"
+        assert event2.data["metadata"]["title"] == "<unlabeled event>"
         assert group.message == "Dogs are great! DogsAreNeverAnError"
 
         # An event after the bug was fixed
@@ -320,18 +437,24 @@ class EventManagerGroupingMetricsTest(TestCase):
         project = self.project
 
         cases: list[Any] = [
-            [LEGACY_CONFIG, None, None, 1],
-            [NEWSTYLE_CONFIG, LEGACY_CONFIG, time() + 3600, 2],
+            ["Dogs are great!", LEGACY_GROUPING_CONFIG, None, None, 1],
+            ["Adopt don't shop", DEFAULT_GROUPING_CONFIG, LEGACY_GROUPING_CONFIG, time() + 3600, 2],
         ]
 
-        for primary_config, secondary_config, transition_expiry, expected_total_calcs in cases:
+        for (
+            message,
+            primary_config,
+            secondary_config,
+            transition_expiry,
+            expected_total_calcs,
+        ) in cases:
             mock_metrics_incr.reset_mock()
 
             project.update_option("sentry:grouping_config", primary_config)
             project.update_option("sentry:secondary_grouping_config", secondary_config)
             project.update_option("sentry:secondary_grouping_expiry", transition_expiry)
 
-            save_new_event({"message": "Dogs are great!"}, self.project)
+            save_new_event({"message": message}, self.project)
 
             total_calculations_calls = get_relevant_metrics_calls(
                 mock_metrics_incr, "grouping.total_calculations"
@@ -340,7 +463,6 @@ class EventManagerGroupingMetricsTest(TestCase):
             assert total_calculations_calls[0].kwargs["amount"] == expected_total_calcs
             assert set(total_calculations_calls[0].kwargs["tags"].keys()) == {
                 "in_transition",
-                "using_transition_optimization",
                 "result",
             }
 
@@ -350,7 +472,6 @@ class EventManagerGroupingMetricsTest(TestCase):
             assert len(event_hashes_calculated_calls) == 1
             assert set(event_hashes_calculated_calls[0].kwargs["tags"].keys()) == {
                 "in_transition",
-                "using_transition_optimization",
                 "result",
             }
 
@@ -361,12 +482,13 @@ class EventManagerGroupingMetricsTest(TestCase):
         project = self.project
 
         in_transition_cases: list[Any] = [
-            [LEGACY_CONFIG, None, None, "False"],  # Not in transition
-            [NEWSTYLE_CONFIG, LEGACY_CONFIG, time() + 3600, "True"],  # In transition
-        ]
-        optimized_logic_cases = [
-            [True, "True"],
-            [False, "False"],
+            [LEGACY_GROUPING_CONFIG, None, None, "False"],  # Not in transition
+            [
+                DEFAULT_GROUPING_CONFIG,
+                LEGACY_GROUPING_CONFIG,
+                time() + 3600,
+                "True",
+            ],  # In transition
         ]
 
         for (
@@ -375,67 +497,62 @@ class EventManagerGroupingMetricsTest(TestCase):
             transition_expiry,
             expected_in_transition,
         ) in in_transition_cases:
-            for has_flag, expected_using_optimization in optimized_logic_cases:
-                with self.feature(
-                    {"organizations:grouping-suppress-unnecessary-secondary-hash": has_flag}
-                ):
 
-                    mock_metrics_incr.reset_mock()
+            mock_metrics_incr.reset_mock()
 
-                    project.update_option("sentry:grouping_config", primary_config)
-                    project.update_option("sentry:secondary_grouping_config", secondary_config)
-                    project.update_option("sentry:secondary_grouping_expiry", transition_expiry)
+            project.update_option("sentry:grouping_config", primary_config)
+            project.update_option("sentry:secondary_grouping_config", secondary_config)
+            project.update_option("sentry:secondary_grouping_expiry", transition_expiry)
 
-                    save_new_event({"message": "Dogs are great!"}, self.project)
+            save_new_event({"message": "Dogs are great!"}, self.project)
 
-                    # Both metrics get the same tags, so we can check either one
-                    total_calculations_calls = get_relevant_metrics_calls(
-                        mock_metrics_incr, "grouping.total_calculations"
-                    )
-                    metric_tags = total_calculations_calls[0].kwargs["tags"]
+            # Both metrics get the same tags, so we can check either one
+            total_calculations_calls = get_relevant_metrics_calls(
+                mock_metrics_incr, "grouping.total_calculations"
+            )
+            metric_tags = total_calculations_calls[0].kwargs["tags"]
 
-                    assert len(total_calculations_calls) == 1
-                    # The `result` tag is tested in `test_assign_to_group.py`
-                    assert metric_tags["in_transition"] == expected_in_transition
-                    assert (
-                        metric_tags["using_transition_optimization"] == expected_using_optimization
-                    )
+            assert len(total_calculations_calls) == 1
+            # The `result` tag is tested in `test_assign_to_group.py`
+            assert metric_tags["in_transition"] == expected_in_transition
 
-    @mock.patch("sentry.event_manager.metrics.incr")
-    @mock.patch("sentry.grouping.ingest.hashing.is_in_transition", return_value=True)
-    def test_records_hash_comparison(self, _, mock_metrics_incr: MagicMock):
-        project = self.project
-        project.update_option("sentry:grouping_config", NEWSTYLE_CONFIG)
-        project.update_option("sentry:secondary_grouping_config", LEGACY_CONFIG)
 
-        cases = [
-            # primary_hashes, secondary_hashes, expected_tag
-            (["maisey"], ["maisey"], "no change"),
-            (["maisey"], ["charlie"], "full change"),
-            (["maisey", "charlie"], ["maisey", "charlie"], "no change"),
-            (["maisey", "charlie"], ["cory", "charlie"], "partial change"),
-            (["maisey", "charlie"], ["cory", "bodhi"], "full change"),
-        ]
+@django_db_all
+@pytest.mark.parametrize(
+    ["primary_hashes", "secondary_hashes", "expected_tag"],
+    [
+        (["maisey"], ["maisey"], "no change"),
+        (["maisey"], ["charlie"], "full change"),
+        (["maisey", "charlie"], ["maisey", "charlie"], "no change"),
+        (["maisey", "charlie"], ["cory", "charlie"], "partial change"),
+        (["maisey", "charlie"], ["cory", "bodhi"], "full change"),
+    ],
+)
+@mock.patch("sentry.event_manager.metrics.incr")
+def test_records_hash_comparison_metric(
+    mock_metrics_incr: MagicMock,
+    primary_hashes: list[str],
+    secondary_hashes: list[str],
+    expected_tag: str,
+    default_project: Project,
+):
+    project = default_project
+    project.update_option("sentry:grouping_config", DEFAULT_GROUPING_CONFIG)
+    project.update_option("sentry:secondary_grouping_config", LEGACY_GROUPING_CONFIG)
+    project.update_option("sentry:secondary_grouping_expiry", time() + 3600)
 
-        for primary_hashes, secondary_hashes, expected_tag in cases:
-            with mock.patch(
-                "sentry.grouping.ingest.hashing._calculate_primary_hash",
-                return_value=CalculatedHashes(
-                    hashes=primary_hashes, hierarchical_hashes=[], tree_labels=[]
-                ),
-            ):
-                with mock.patch(
-                    "sentry.grouping.ingest.hashing._calculate_secondary_hash",
-                    return_value=CalculatedHashes(
-                        hashes=secondary_hashes, hierarchical_hashes=[], tree_labels=[]
-                    ),
-                ):
-                    save_new_event({"message": "Dogs are great!"}, self.project)
+    with mock.patch(
+        "sentry.grouping.ingest.hashing._calculate_primary_hashes_and_variants",
+        return_value=(primary_hashes, {}),
+    ):
+        with mock.patch(
+            "sentry.grouping.ingest.hashing._calculate_secondary_hashes",
+            return_value=secondary_hashes,
+        ):
+            save_new_event({"message": "Dogs are great!"}, project)
 
-                    hash_comparison_calls = get_relevant_metrics_calls(
-                        mock_metrics_incr, "grouping.hash_comparison"
-                    )
-                    assert len(hash_comparison_calls) == 1
-                    assert hash_comparison_calls[0].kwargs["tags"]["result"] == expected_tag
-
-                    mock_metrics_incr.reset_mock()
+            hash_comparison_calls = get_relevant_metrics_calls(
+                mock_metrics_incr, "grouping.hash_comparison"
+            )
+            assert len(hash_comparison_calls) == 1
+            assert hash_comparison_calls[0].kwargs["tags"]["result"] == expected_tag

@@ -1,5 +1,6 @@
-import {CallTreeNode} from '../callTreeNode';
-import {Frame} from '../frame';
+import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
+import {Frame} from 'sentry/utils/profiling/frame';
+import type {ProfilingFormatterUnit} from 'sentry/utils/profiling/units/units';
 
 interface ProfileStats {
   discardedSamplesCount: number;
@@ -13,15 +14,15 @@ export class Profile {
   timestamp: number | null;
   // Duration of the profile
   duration: number;
-  // Releative timestamp of the first sample in the timestamp.
+  // Relative timestamp of the first sample in the timestamp.
   startedAt: number;
-  // Releative timestamp of the last sample in the timestamp.
+  // Relative timestamp of the last sample in the timestamp.
   endedAt: number;
   threadId: number;
   type: string;
 
   // Unit in which the timings are reported in
-  unit = 'microseconds';
+  unit: ProfilingFormatterUnit = 'microseconds';
   // Name of the profile
   name = 'Unknown';
 
@@ -30,6 +31,9 @@ export class Profile {
 
   // Min duration of a single frame in our profile
   minFrameDuration = Number.POSITIVE_INFINITY;
+
+  // Max stack size of each sample
+  readonly MAX_STACK_SIZE = 256;
 
   samples: CallTreeNode[] = [];
   sample_durations_ns: number[] = [];
@@ -41,7 +45,10 @@ export class Profile {
     negativeSamplesCount: 0,
   };
 
-  callTreeNodeProfileIdMap: Map<CallTreeNode, string[]> = new Map();
+  callTreeNodeProfileIdMap: Map<
+    CallTreeNode,
+    Set<Profiling.ProfileReference> | Set<string>
+  > = new Map();
 
   constructor({
     duration,
@@ -58,8 +65,8 @@ export class Profile {
     name: string;
     startedAt: number;
     threadId: number;
-    type: string;
-    unit: string;
+    type: 'flamechart' | 'flamegraph' | 'empty';
+    unit: ProfilingFormatterUnit;
     timestamp?: number;
   }) {
     this.threadId = threadId;
@@ -79,7 +86,7 @@ export class Profile {
     name: 'Empty Profile',
     unit: 'milliseconds',
     threadId: 0,
-    type: '',
+    type: 'empty',
   }).build();
 
   isEmpty(): boolean {
@@ -129,16 +136,16 @@ export class Profile {
       }
 
       for (let i = toOpen.length - 1; i >= 0; i--) {
-        openFrame(toOpen[i], value);
-        prevStack.push(toOpen[i]);
+        openFrame(toOpen[i]!, value);
+        prevStack.push(toOpen[i]!);
       }
 
-      value += this.weights[sampleIndex++];
+      value += this.weights[sampleIndex++]!;
     }
 
     // Close any remaining frames
     for (let i = prevStack.length - 1; i >= 0; i--) {
-      closeFrame(prevStack[i], value);
+      closeFrame(prevStack[i]!, value);
     }
   }
 

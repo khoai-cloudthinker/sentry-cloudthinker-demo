@@ -7,9 +7,9 @@ import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import parseLinkHeader from 'sentry/utils/parseLinkHeader';
 import type {ApiQueryKey} from 'sentry/utils/queryClient';
 import {useApiQuery, useQueryClient} from 'sentry/utils/queryClient';
+import {useReplayProjectSlug} from 'sentry/utils/replays/hooks/useReplayProjectSlug';
 import {mapResponseToReplayRecord} from 'sentry/utils/replays/replayDataUtils';
 import type RequestError from 'sentry/utils/requestError/requestError';
-import useProjects from 'sentry/utils/useProjects';
 import type {ReplayError, ReplayRecord} from 'sentry/views/replays/types';
 
 type Options = {
@@ -21,7 +21,7 @@ type Options = {
   /**
    * The replayId
    */
-  replayId: string;
+  replayId: string | undefined;
 
   /**
    * Default: 50
@@ -37,13 +37,16 @@ type Options = {
 };
 
 interface Result {
+  attachmentError: undefined | RequestError[];
   attachments: unknown[];
   errors: ReplayError[];
   fetchError: undefined | RequestError;
-  fetching: boolean;
+  isError: boolean;
+  isPending: boolean;
   onRetry: () => void;
   projectSlug: string | null;
   replayRecord: ReplayRecord | undefined;
+  status: 'pending' | 'error' | 'success';
 }
 
 /**
@@ -76,9 +79,9 @@ function useReplayData({
   errorsPerPage = 50,
   segmentsPerPage = 100,
 }: Options): Result {
-  const projects = useProjects();
-
   const queryClient = useQueryClient();
+
+  const enableReplayRecord = Boolean(replayId);
 
   // Fetch every field of the replay. The TS type definition lists every field
   // that's available. It's easier to ask for them all and not have to deal with
@@ -86,26 +89,22 @@ function useReplayData({
   // We're overfetching for sure.
   const {
     data: replayData,
-    isFetching: isFetchingReplay,
+    status: fetchReplayStatus,
     error: fetchReplayError,
   } = useApiQuery<{data: unknown}>([`/organizations/${orgSlug}/replays/${replayId}/`], {
-    staleTime: Infinity,
+    enabled: enableReplayRecord,
     retry: false,
+    staleTime: Infinity,
   });
   const replayRecord = useMemo(
     () => (replayData?.data ? mapResponseToReplayRecord(replayData.data) : undefined),
     [replayData?.data]
   );
 
-  const projectSlug = useMemo(() => {
-    if (!replayRecord) {
-      return null;
-    }
-    return projects.projects.find(p => p.id === replayRecord.project_id)?.slug ?? null;
-  }, [replayRecord, projects.projects]);
+  const projectSlug = useReplayProjectSlug({replayRecord});
 
   const getAttachmentsQueryKey = useCallback(
-    ({cursor, per_page}): ApiQueryKey => {
+    ({cursor, per_page}: any): ApiQueryKey => {
       return [
         `/projects/${orgSlug}/${projectSlug}/replays/${replayId}/recording-segments/`,
         {
@@ -120,16 +119,25 @@ function useReplayData({
     [orgSlug, projectSlug, replayId]
   );
 
-  const {pages: attachmentPages, isFetching: isFetchingAttachments} =
-    useFetchParallelPages({
-      enabled: !fetchReplayError && Boolean(projectSlug) && Boolean(replayRecord),
-      hits: replayRecord?.count_segments ?? 0,
-      getQueryKey: getAttachmentsQueryKey,
-      perPage: segmentsPerPage,
-    });
+  const enableAttachments =
+    !fetchReplayError &&
+    Boolean(replayId) &&
+    Boolean(projectSlug) &&
+    Boolean(replayRecord);
+
+  const {
+    pages: attachmentPages,
+    status: fetchAttachmentsStatus,
+    error: fetchAttachmentsError,
+  } = useFetchParallelPages({
+    enabled: enableAttachments,
+    getQueryKey: getAttachmentsQueryKey,
+    hits: replayRecord?.count_segments ?? 0,
+    perPage: segmentsPerPage,
+  });
 
   const getErrorsQueryKey = useCallback(
-    ({cursor, per_page}): ApiQueryKey => {
+    ({cursor, per_page}: any): ApiQueryKey => {
       // Clone the `finished_at` time and bump it up one second because finishedAt
       // has the `ms` portion truncated, while replays-events-meta operates on
       // timestamps with `ms` attached. So finishedAt could be at time `12:00:00.000Z`
@@ -141,6 +149,7 @@ function useReplayData({
         `/organizations/${orgSlug}/replays-events-meta/`,
         {
           query: {
+            referrer: 'replay_details',
             dataset: DiscoverDatasets.DISCOVER,
             start: replayRecord?.started_at.toISOString(),
             end: finishedAtClone.toISOString(),
@@ -156,7 +165,7 @@ function useReplayData({
   );
 
   const getPlatformErrorsQueryKey = useCallback(
-    ({cursor, per_page}): ApiQueryKey => {
+    ({cursor, per_page}: any): ApiQueryKey => {
       // Clone the `finished_at` time and bump it up one second because finishedAt
       // has the `ms` portion truncated, while replays-events-meta operates on
       // timestamps with `ms` attached. So finishedAt could be at time `12:00:00.000Z`
@@ -168,6 +177,7 @@ function useReplayData({
         `/organizations/${orgSlug}/replays-events-meta/`,
         {
           query: {
+            referrer: 'replay_details',
             dataset: DiscoverDatasets.ISSUE_PLATFORM,
             start: replayRecord?.started_at.toISOString(),
             end: finishedAtClone.toISOString(),
@@ -182,12 +192,13 @@ function useReplayData({
     [orgSlug, replayRecord]
   );
 
+  const enableErrors = Boolean(replayRecord) && Boolean(projectSlug);
   const {
     pages: errorPages,
-    isFetching: isFetchingErrors,
+    status: fetchErrorsStatus,
     getLastResponseHeader: lastErrorsResponseHeader,
   } = useFetchParallelPages<{data: ReplayError[]}>({
-    enabled: !fetchReplayError && Boolean(projectSlug) && Boolean(replayRecord),
+    enabled: enableErrors,
     hits: replayRecord?.count_errors ?? 0,
     getQueryKey: getErrorsQueryKey,
     perPage: errorsPerPage,
@@ -195,18 +206,19 @@ function useReplayData({
 
   const linkHeader = lastErrorsResponseHeader?.('Link') ?? null;
   const links = parseLinkHeader(linkHeader);
-  const {pages: extraErrorPages, isFetching: isFetchingExtraErrors} =
+  const enableExtraErrors =
+    Boolean(replayRecord) &&
+    (!replayRecord?.count_errors || Boolean(links.next?.results)) &&
+    fetchErrorsStatus === 'success';
+  const {pages: extraErrorPages, status: fetchExtraErrorsStatus} =
     useFetchSequentialPages<{data: ReplayError[]}>({
-      enabled:
-        !fetchReplayError &&
-        !isFetchingErrors &&
-        (!replayRecord?.count_errors || Boolean(links.next?.results)),
+      enabled: enableExtraErrors,
       initialCursor: links.next?.cursor,
       getQueryKey: getErrorsQueryKey,
       perPage: errorsPerPage,
     });
 
-  const {pages: platformErrorPages, isFetching: isFetchingPlatformErrors} =
+  const {pages: platformErrorPages, status: fetchPlatformErrorsStatus} =
     useFetchSequentialPages<{data: ReplayError[]}>({
       enabled: true,
       getQueryKey: getPlatformErrorsQueryKey,
@@ -229,14 +241,19 @@ function useReplayData({
     });
   }, [orgSlug, replayId, projectSlug, queryClient]);
 
-  return useMemo(() => {
-    const fetching =
-      isFetchingReplay ||
-      isFetchingAttachments ||
-      isFetchingErrors ||
-      isFetchingExtraErrors ||
-      isFetchingPlatformErrors;
+  const allStatuses = [
+    enableReplayRecord ? fetchReplayStatus : undefined,
+    enableAttachments ? fetchAttachmentsStatus : undefined,
+    enableErrors ? fetchErrorsStatus : undefined,
+    enableExtraErrors ? fetchExtraErrorsStatus : undefined,
+    fetchPlatformErrorsStatus,
+  ];
 
+  const isError = allStatuses.includes('error');
+  const isPending = allStatuses.includes('pending');
+  const status = isError ? 'error' : isPending ? 'pending' : 'success';
+
+  return useMemo(() => {
     const allErrors = errorPages
       .concat(extraErrorPages)
       .concat(platformErrorPages)
@@ -245,23 +262,25 @@ function useReplayData({
       attachments: attachmentPages.flat(2),
       errors: allErrors,
       fetchError: fetchReplayError ?? undefined,
-      fetching,
+      attachmentError: fetchAttachmentsError ?? undefined,
+      isError,
+      isPending,
+      status,
       onRetry: clearQueryCache,
       projectSlug,
       replayRecord,
     };
   }, [
-    attachmentPages,
-    clearQueryCache,
     errorPages,
     extraErrorPages,
-    fetchReplayError,
-    isFetchingAttachments,
-    isFetchingErrors,
-    isFetchingExtraErrors,
-    isFetchingPlatformErrors,
-    isFetchingReplay,
     platformErrorPages,
+    attachmentPages,
+    fetchReplayError,
+    fetchAttachmentsError,
+    isError,
+    isPending,
+    status,
+    clearQueryCache,
     projectSlug,
     replayRecord,
   ]);

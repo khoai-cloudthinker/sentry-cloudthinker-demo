@@ -1,16 +1,11 @@
 import {Fragment, useCallback, useState} from 'react';
-import type {Location} from 'history';
 
-import {Button} from 'sentry/components/button';
+import {Button} from 'sentry/components/core/button';
 import type {GridColumnOrder} from 'sentry/components/gridEditable';
 import GridEditable from 'sentry/components/gridEditable';
-import useQueryBasedColumnResize from 'sentry/components/replays/useQueryBasedColumnResize';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import JSXProperty from 'sentry/components/stories/jsxProperty';
-import Matrix from 'sentry/components/stories/matrix';
-import SideBySide from 'sentry/components/stories/sideBySide';
+import useQueryBasedColumnResize from 'sentry/components/gridEditable/useQueryBasedColumnResize';
 import {backend, frontend} from 'sentry/data/platformCategories';
-import storyBook from 'sentry/stories/storyBook';
+import * as Storybook from 'sentry/stories';
 import {useLocation} from 'sentry/utils/useLocation';
 
 interface ExampleDataItem {
@@ -18,8 +13,8 @@ interface ExampleDataItem {
   name: string;
 }
 
-export default storyBook(GridEditable, story => {
-  const columns: GridColumnOrder<keyof ExampleDataItem>[] = [
+export default Storybook.story('GridEditable', story => {
+  const columns: Array<GridColumnOrder<keyof ExampleDataItem>> = [
     {key: 'category', name: 'Platform Category'},
     {key: 'name', name: 'Platform Name'},
   ];
@@ -29,29 +24,11 @@ export default storyBook(GridEditable, story => {
     ...backend.slice(0, 3).map(name => ({name, category: 'backend' as const})),
   ];
 
-  const mockLocation: Location = {
-    key: '',
-    search: '',
-    hash: '',
-    action: 'PUSH',
-    state: null,
-    query: {},
-    pathname: '/mock-pathname/',
-  };
-
   story('Minimal', () => {
-    return (
-      <GridEditable
-        data={[]}
-        columnOrder={columns}
-        columnSortBy={[]}
-        grid={{}}
-        location={mockLocation}
-      />
-    );
+    return <GridEditable data={[]} columnOrder={columns} columnSortBy={[]} grid={{}} />;
   });
 
-  const columnsWithWidth: GridColumnOrder<keyof ExampleDataItem | 'other'>[] =
+  const columnsWithWidth: Array<GridColumnOrder<keyof ExampleDataItem | 'other'>> =
     columns.map(col => {
       col.width = 200;
       return col;
@@ -68,7 +45,8 @@ export default storyBook(GridEditable, story => {
     columnIndex: number
   ) =>
     column.key in dataRow
-      ? dataRow[column.key]
+      ? // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+        dataRow[column.key]
       : JSON.stringify({column, dataRow, rowIndex, columnIndex});
 
   story('Basic', () => {
@@ -86,17 +64,16 @@ export default storyBook(GridEditable, story => {
             renderHeadCell,
             renderBodyCell,
           }}
-          location={mockLocation}
         />
       </Fragment>
     );
   });
 
   story('Props', () => (
-    <SideBySide>
+    <Storybook.SideBySide>
       <div>
         <p>
-          <JSXNode name="GridEditable" props={{error: String}} />
+          <Storybook.JSXNode name="GridEditable" props={{error: String}} />
         </p>
         <GridEditable
           error="An error happened"
@@ -104,12 +81,11 @@ export default storyBook(GridEditable, story => {
           columnOrder={columns}
           columnSortBy={[]}
           grid={{}}
-          location={mockLocation}
         />
       </div>
       <div>
         <p>
-          <JSXNode name="GridEditable" props={{isLoading: true}} />
+          <Storybook.JSXNode name="GridEditable" props={{isLoading: true}} />
         </p>
         <GridEditable
           isLoading
@@ -117,23 +93,24 @@ export default storyBook(GridEditable, story => {
           columnOrder={columns}
           columnSortBy={[]}
           grid={{}}
-          location={mockLocation}
         />
       </div>
-    </SideBySide>
+    </Storybook.SideBySide>
   ));
 
   story('Row Mouse Events', () => {
     const [activeRowKey, setActiveRowKey] = useState<number | undefined>(undefined);
-    const activeRow = activeRowKey !== undefined ? data[activeRowKey] : undefined;
+    const activeRow = activeRowKey === undefined ? undefined : data[activeRowKey];
 
     return (
       <Fragment>
         <p>
-          You can provide a <JSXProperty name="onRowMouseOver" value={Function} /> and a{' '}
-          <JSXProperty name="onRowMouseOut" value={Function} /> callback. You can also
-          combine that with the <JSXProperty name="highlightedRowKey" value={Number} />{' '}
-          prop to highlight a row.
+          You can provide a{' '}
+          <Storybook.JSXProperty name="onRowMouseOver" value={Function} /> and a{' '}
+          <Storybook.JSXProperty name="onRowMouseOut" value={Function} /> callback. You
+          can also combine that with the{' '}
+          <Storybook.JSXProperty name="highlightedRowKey" value={Number} /> prop to
+          highlight a row.
         </p>
         <p>
           Hovered Row: {activeRow?.category} {activeRow?.name}
@@ -143,7 +120,6 @@ export default storyBook(GridEditable, story => {
           columnOrder={columns}
           columnSortBy={[]}
           grid={{}}
-          location={mockLocation}
           onRowMouseOver={(_dataRow, key) => {
             setActiveRowKey(key);
           }}
@@ -158,7 +134,7 @@ export default storyBook(GridEditable, story => {
 
   function useStatefulColumnWidths() {
     const [columnsWithDynamicWidths, setColumns] =
-      useState<GridColumnOrder<keyof ExampleDataItem | 'other'>[]>(columnsWithWidth);
+      useState<Array<GridColumnOrder<keyof ExampleDataItem | 'other'>>>(columnsWithWidth);
 
     const handleResizeColumn = useCallback(
       (
@@ -194,9 +170,9 @@ export default storyBook(GridEditable, story => {
       <Fragment>
         <p>
           You can keep track of the column widths by implementing the{' '}
-          <JSXProperty name="onResizeColumn" value={Function} /> callback.
+          <Storybook.JSXProperty name="onResizeColumn" value={Function} /> callback.
         </p>
-        <SideBySide>
+        <Storybook.SideBySide>
           <div>
             <p>In this example we are saving the column widths to state.</p>
             <GridEditable
@@ -208,7 +184,6 @@ export default storyBook(GridEditable, story => {
                 renderBodyCell,
                 onResizeColumn: statefulColumnResize.handleResizeColumn,
               }}
-              location={mockLocation}
             />
           </div>
           <div>
@@ -225,10 +200,9 @@ export default storyBook(GridEditable, story => {
                 renderBodyCell,
                 onResizeColumn: queryBasedColumnResize.handleResizeColumn,
               }}
-              location={mockLocation}
             />
           </div>
-        </SideBySide>
+        </Storybook.SideBySide>
       </Fragment>
     );
   });
@@ -242,26 +216,125 @@ export default storyBook(GridEditable, story => {
         renderHeadCell,
         renderBodyCell,
       }}
-      location={mockLocation}
       height={200}
       stickyHeader
     />
   ));
 
   story('Header Augmentations', () => (
-    <Matrix
+    <Storybook.PropMatrix
       render={GridEditable}
       propMatrix={{
         data: [data],
         columnOrder: [columns],
         columnSortBy: [[]],
         grid: [{}],
-        location: [mockLocation],
         headerButtons: [undefined, () => <Button>Take Action</Button>],
         title: [undefined, 'GridEditable Title'],
       }}
       selectedProps={['title', 'headerButtons']}
-      sizingWindowProps={{display: 'block'}}
+      // Storybook.SizingWindowProps={{display: 'block'}}
     />
   ));
+
+  story('Sticky Headers and Scrolling', () => {
+    return (
+      <Fragment>
+        <p>
+          Passing
+          <Storybook.JSXProperty name="stickyHeader" value={Boolean} /> and{' '}
+          <Storybook.JSXProperty name="scrollable" value={Boolean} />
+          add sticky headers and table scrolling respectively
+        </p>
+        <Storybook.SideBySide>
+          <div>
+            <div>No sticky headers</div>
+            <GridEditable
+              data={data}
+              columnOrder={columns}
+              columnSortBy={[]}
+              grid={{
+                renderHeadCell,
+                renderBodyCell,
+              }}
+              scrollable
+              height={200}
+            />
+          </div>
+          <div>
+            <div>With sticky headers</div>
+            <GridEditable
+              data={data}
+              columnOrder={columns}
+              columnSortBy={[]}
+              grid={{
+                renderHeadCell,
+                renderBodyCell,
+              }}
+              stickyHeader
+              scrollable
+              height={200}
+            />
+          </div>
+        </Storybook.SideBySide>
+      </Fragment>
+    );
+  });
+
+  story('Enforcing Cell to fit Content', () => {
+    const newData = [
+      ...data,
+      {
+        name: 'Something very long',
+        category:
+          'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Praesent fringilla ultricies turpis, quis lobortis leo varius ut. Maecenas venenatis purus a sodales facilisis.',
+      },
+    ] as ExampleDataItem[];
+    return (
+      <Fragment>
+        <p>
+          Passing
+          <Storybook.JSXProperty name="fit" value={'max-content'} /> will set the width of
+          the grid to fit around the content.
+        </p>
+        <p>
+          <Storybook.JSXNode name="GridEditable" /> will by default resize the columns to
+          fit within it's container. So columns of long width may take up multiple lines
+          or be cut off, which might not be desired (ex. when the table has many columns
+          or is placed into a small container). One way to control column width this is to
+          provide
+          <Storybook.JSXProperty name="minColumnWidth" value={'number'} />, which applies
+          the same width to all columns. However, this does not account for varying widths
+          between columns, unlike this prop does.
+        </p>
+        <Storybook.SideBySide>
+          <div style={{width: 400}}>
+            <div>Without fit content is forced in multiple lines or cut off</div>
+            <GridEditable
+              data={newData}
+              columnOrder={columns}
+              columnSortBy={[]}
+              grid={{
+                renderHeadCell,
+                renderBodyCell,
+              }}
+            />
+          </div>
+          <div style={{width: 400}}>
+            <div>With fit the content forces the table to expand (scroll)</div>
+            <GridEditable
+              data={newData}
+              columnOrder={columns}
+              columnSortBy={[]}
+              grid={{
+                renderHeadCell,
+                renderBodyCell,
+              }}
+              fit="max-content"
+            />
+          </div>
+        </Storybook.SideBySide>
+      </Fragment>
+    );
+  });
 });

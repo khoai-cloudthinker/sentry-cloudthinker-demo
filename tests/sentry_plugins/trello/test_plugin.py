@@ -3,10 +3,18 @@ from urllib.parse import parse_qsl, urlparse
 
 import orjson
 import responses
-from django.test import RequestFactory
 
 from sentry.testutils.cases import PluginTestCase
+from sentry.testutils.helpers.plugins import assert_plugin_installed
 from sentry_plugins.trello.plugin import TrelloPlugin
+
+
+def test_conf_key() -> None:
+    assert TrelloPlugin().conf_key == "trello"
+
+
+def test_entry_point() -> None:
+    assert_plugin_installed("trello", TrelloPlugin())
 
 
 class TrelloPluginTestBase(PluginTestCase):
@@ -14,18 +22,8 @@ class TrelloPluginTestBase(PluginTestCase):
     def plugin(self):
         return TrelloPlugin()
 
-    @cached_property
-    def request(self):
-        return RequestFactory()
-
 
 class TrelloPluginTest(TrelloPluginTestBase):
-    def test_conf_key(self):
-        assert self.plugin.conf_key == "trello"
-
-    def test_entry_point(self):
-        self.assertPluginInstalled("trello", self.plugin)
-
     def test_get_issue_label(self):
         group = self.create_group(message="Hello world", culprit="foo.bar")
         # test new and old format
@@ -37,20 +35,18 @@ class TrelloPluginTest(TrelloPluginTestBase):
 
     def test_get_issue_url(self):
         group = self.create_group(message="Hello world", culprit="foo.bar")
-        # test new and old format
         assert self.plugin.get_issue_url(group, "rPPDb") == "https://trello.com/c/rPPDb"
-        assert self.plugin.get_issue_url(group, {"id": "rPPDb"}) == "https://trello.com/c/rPPDb"
         assert (
             self.plugin.get_issue_url(group, "5dafd/https://trello.com/c/rPPDb/75-title")
             == "https://trello.com/c/rPPDb/75-title"
         )
 
     def test_is_configured(self):
-        assert self.plugin.is_configured(None, self.project) is False
+        assert self.plugin.is_configured(self.project) is False
         self.plugin.set_option("token", "7c8951d1", self.project)
-        assert self.plugin.is_configured(None, self.project) is False
+        assert self.plugin.is_configured(self.project) is False
         self.plugin.set_option("key", "39g", self.project)
-        assert self.plugin.is_configured(None, self.project) is True
+        assert self.plugin.is_configured(self.project) is True
 
 
 class TrelloPluginApiTests(TrelloPluginTestBase):
@@ -93,7 +89,7 @@ class TrelloPluginApiTests(TrelloPluginTestBase):
             "https://api.trello.com/1/members/me/organizations",
             json=[{"name": "team 1", "id": "2d8e"}, {"name": "team 2", "id": "d0cc"}],
         )
-        out = self.plugin.get_config(self.project, add_additial_fields=True)
+        out = self.plugin.get_config(self.project, add_additional_fields=True)
         assert out == [
             {
                 "default": "39g",

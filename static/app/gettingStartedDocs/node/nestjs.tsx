@@ -13,99 +13,199 @@ import {
   getCrashReportModalConfigDescription,
   getCrashReportModalIntroduction,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/feedbackOnboarding';
-import {getJSServerMetricsOnboarding} from 'sentry/components/onboarding/gettingStartedDoc/utils/metricsOnboarding';
 import {t, tct} from 'sentry/locale';
 import {
   getImportInstrumentSnippet,
   getInstallConfig,
+  getNodeProfilingOnboarding,
   getSdkInitSnippet,
-  getSentryImportSnippet,
 } from 'sentry/utils/gettingStartedDocs/node';
 
 type Params = DocsParams;
 
 const getSdkSetupSnippet = () => `
-${getImportInstrumentSnippet('esm')}
+${getImportInstrumentSnippet('esm', 'ts')}
 
 // All other imports below
-${getSentryImportSnippet('node', 'esm')}
-import { BaseExceptionFilter, HttpAdapterHost, NestFactory } from '@nestjs/core';
+import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
-
-  const { httpAdapter } = app.get(HttpAdapterHost);
-  Sentry.setupNestErrorHandler(app, new BaseExceptionFilter(httpAdapter));
-
   await app.listen(3000);
 }
 
 bootstrap();
 `;
 
+const getAppModuleSnippet = () => `
+import { Module } from '@nestjs/common';
+import { SentryModule } from '@sentry/nestjs/setup';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+
+@Module({
+  imports: [
+    SentryModule.forRoot(),
+    // ...other modules
+  ],
+  controllers: [AppController],
+  providers: [AppService],
+})
+export class AppModule {}
+`;
+
 const getVerifySnippet = () => `
-app.use(async function () {
+@Get("/debug-sentry")
+getError() {
   throw new Error("My first Sentry error!");
-});
+}
+`;
+
+const getDecoratedGlobalFilter =
+  () => `import { Catch, ExceptionFilter } from '@nestjs/common';
+import { SentryExceptionCaptured } from '@sentry/nestjs';
+
+@Catch()
+export class YourCatchAllExceptionFilter implements ExceptionFilter {
+  @SentryExceptionCaptured()
+  catch(exception, host): void {
+    // your implementation here
+  }
+}
+`;
+
+const getAppModuleSnippetWithSentryGlobalFilter =
+  () => `import { Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
+import { SentryGlobalFilter } from '@sentry/nestjs/setup';
+
+@Module({
+  providers: [
+    {
+      provide: APP_FILTER,
+      useClass: SentryGlobalFilter,
+    },
+    // ..other providers
+  ],
+})
+export class AppModule {}
 `;
 
 const onboarding: OnboardingConfig = {
+  introduction: () =>
+    tct('In this quick guide you’ll use [strong:npm] or [strong:yarn] to set up:', {
+      strong: <strong />,
+    }),
   install: params => [
     {
       type: StepType.INSTALL,
-      description: t('Add the Sentry Node SDK as a dependency:'),
-      configurations: getInstallConfig(params),
+      description: t('Add the Sentry NestJS SDK as a dependency:'),
+      configurations: getInstallConfig(params, {
+        basePackage: '@sentry/nestjs',
+      }),
     },
   ],
   configure: params => [
     {
       type: StepType.CONFIGURE,
       description: t(
-        "Initialize Sentry as early as possible in your application's lifecycle. Otherwise, auto-instrumentation will not work."
+        "Initialize Sentry as early as possible in your application's lifecycle."
       ),
       configurations: [
         {
           description: tct(
-            'To initialize the SDK before everything else, create an external file called [code:instrument.js/mjs].',
+            'To initialize the SDK before everything else, create a file called [code:instrument.ts] in your [code:src/] folder.',
             {code: <code />}
           ),
           code: [
             {
-              label: 'JavaScript',
+              label: 'TypeScript',
               value: 'javascript',
               language: 'javascript',
-              filename: 'instrument.(js|ts)',
-              code: getSdkInitSnippet(params, 'node', 'esm'),
+              filename: 'instrument.ts',
+              code: getSdkInitSnippet(params, 'nestjs', 'esm'),
             },
           ],
         },
         {
           description: tct(
-            'Make sure to import [code1:instrument.js/mjs] at the top of your [code2:main.ts/js] file. Set up the error handler by passing the [code3:BaseExceptionFilter].',
+            'Make sure to import [code:instrument.ts] at the top of your [code:main.ts] file:',
             {
-              code1: <code />,
-              code2: <code />,
-              code3: <code />,
+              code: <code />,
               docs: (
-                <ExternalLink href="https://docs.sentry.io/platforms/javascript/guides/koa/install/" />
+                <ExternalLink href="https://docs.sentry.io/platforms/javascript/guides/nestjs/install/" />
               ),
             }
           ),
           code: [
             {
-              label: 'JavaScript',
+              label: 'TypeScript',
               value: 'javascript',
               language: 'javascript',
-              filename: 'main.(js|ts)',
+              filename: 'main.ts',
               code: getSdkSetupSnippet(),
+            },
+          ],
+        },
+        {
+          description: tct(
+            'Add the [code:SentryModule] as a root module to your main module:',
+            {
+              code: <code />,
+              docs: (
+                <ExternalLink href="https://docs.sentry.io/platforms/javascript/guides/nestjs/install/" />
+              ),
+            }
+          ),
+          code: [
+            {
+              label: 'TypeScript',
+              value: 'javascript',
+              language: 'javascript',
+              filename: 'app.module.ts',
+              code: getAppModuleSnippet(),
+            },
+          ],
+        },
+        {
+          description: tct(
+            'If you are using a global catch-all exception filter add a [code:@SentryExceptionCaptured()] decorator to the [code:catch()] method of this global error filter. This will report all unhandled errors to Sentry',
+            {
+              code: <code />,
+            }
+          ),
+          code: [
+            {
+              label: 'TypeScript',
+              value: 'javascript',
+              language: 'javascript',
+              filename: 'global.filter.ts',
+              code: getDecoratedGlobalFilter(),
+            },
+          ],
+        },
+        {
+          description: tct(
+            'Alternatively, add the [code:SentryGlobalFilter] (or [code:SentryGlobalGraphQLFilter] if you are using GraphQL) before any other exception filters to the providers of your main module.',
+            {
+              code: <code />,
+            }
+          ),
+          code: [
+            {
+              label: 'TypeScript',
+              value: 'javascript',
+              language: 'javascript',
+              filename: 'app.module.ts',
+              code: getAppModuleSnippetWithSentryGlobalFilter(),
             },
           ],
         },
       ],
     },
     getUploadSourceMapsStep({
-      guideLink: 'https://docs.sentry.io/platforms/javascript/guides/hapi/sourcemaps/',
+      guideLink: 'https://docs.sentry.io/platforms/javascript/guides/nestjs/sourcemaps/',
       ...params,
     }),
   ],
@@ -135,7 +235,7 @@ const feedbackOnboardingNode: OnboardingConfig = {
         {
           code: [
             {
-              label: 'JavaScript',
+              label: 'TypeScript',
               value: 'javascript',
               language: 'javascript',
               code: `import * as Sentry from "@sentry/node";
@@ -169,7 +269,7 @@ const crashReportOnboarding: OnboardingConfig = {
     {
       type: StepType.CONFIGURE,
       description: getCrashReportModalConfigDescription({
-        link: 'https://docs.sentry.io/platforms/javascript/guides/hapi/user-feedback/configuration/#crash-report-modal',
+        link: 'https://docs.sentry.io/platforms/javascript/guides/nestjs/user-feedback/configuration/#crash-report-modal',
       }),
     },
   ],
@@ -180,8 +280,10 @@ const crashReportOnboarding: OnboardingConfig = {
 const docs: Docs = {
   onboarding,
   feedbackOnboardingCrashApi: feedbackOnboardingNode,
-  customMetricsOnboarding: getJSServerMetricsOnboarding(),
   crashReportOnboarding,
+  profilingOnboarding: getNodeProfilingOnboarding({
+    basePackage: '@sentry/nestjs',
+  }),
 };
 
 export default docs;

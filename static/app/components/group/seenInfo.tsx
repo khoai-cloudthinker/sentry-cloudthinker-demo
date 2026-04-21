@@ -9,19 +9,19 @@ import Version from 'sentry/components/version';
 import VersionHoverCard from 'sentry/components/versionHoverCard';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {Organization, Release} from 'sentry/types';
-import {defined, toTitleCase} from 'sentry/utils';
+import type {Organization} from 'sentry/types/organization';
+import type {Release} from 'sentry/types/release';
+import {defined} from 'sentry/utils';
+import {toTitleCase} from 'sentry/utils/string/toTitleCase';
 
 type RelaxedDateType = React.ComponentProps<typeof TimeSince>['date'];
 
 type Props = {
   date: RelaxedDateType;
   dateGlobal: RelaxedDateType;
-  hasRelease: boolean;
   organization: Organization;
   projectId: string;
   projectSlug: string;
-  title: string;
   environment?: string;
   release?: Release;
 };
@@ -101,8 +101,8 @@ function SeenInfo({
   );
 }
 
-const dateTimeCss = p => css`
-  color: ${p.theme.gray300};
+const dateTimeCss = (p: any) => css`
+  color: ${p.theme.subText};
   font-size: ${p.theme.fontSizeMedium};
   display: flex;
   justify-content: center;
@@ -153,7 +153,7 @@ const StyledTimeSince = styled(TimeSince)`
 const StyledHovercard = styled(Hovercard)`
   width: 250px;
   ${Header} {
-    font-weight: normal;
+    font-weight: ${p => p.theme.fontWeightNormal};
     border-bottom: 1px solid ${p => p.theme.innerBorder};
   }
   ${Body} {

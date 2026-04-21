@@ -4,18 +4,19 @@ import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {addErrorMessage} from 'sentry/actionCreators/indicator';
 import {InvestigationRuleCreation} from 'sentry/components/dynamicSampling/investigationRule';
 import EventView from 'sentry/utils/discover/eventView';
+import {DiscoverDatasets} from 'sentry/utils/discover/types';
 
 jest.mock('sentry/actionCreators/indicator');
 
 describe('InvestigationRule', function () {
-  let context;
-  let organization;
-  let project;
-  let eventView;
+  let context: any;
+  let organization: any;
+  let project: any;
+  let eventView: any;
 
   const buttonText = /Get Samples/i;
   const labelText = /Collecting samples/i;
-  let getRuleMock; // the endpoint that checks if a rule exists
+  let getRuleMock: any; // the endpoint that checks if a rule exists
 
   function initialize(config = {}) {
     context = initializeOrg(config);
@@ -36,7 +37,15 @@ describe('InvestigationRule', function () {
     };
   }
 
-  function initComponentEnvironment({hasRule}) {
+  function initComponentEnvironment({
+    hasRule,
+    dataset,
+    query,
+  }: {
+    hasRule: boolean;
+    dataset?: DiscoverDatasets;
+    query?: string;
+  }) {
     initialize();
 
     if (hasRule) {
@@ -60,6 +69,8 @@ describe('InvestigationRule', function () {
       version: 2,
       fields: ['transaction', 'count()'],
       projects: [project.id],
+      query: query ?? 'event.type:transaction',
+      dataset,
     });
   }
 
@@ -116,7 +127,7 @@ describe('InvestigationRule', function () {
     expect(getRuleMock).toHaveBeenCalledTimes(1);
   });
 
-  it('does render disabled when the rule is not a transaction rule', async function () {
+  it("does render disabled when the query does not contain event.type='transaction'", async function () {
     initComponentEnvironment({hasRule: false});
     const getRule = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/dynamic-sampling/custom-rules/',
@@ -125,7 +136,18 @@ describe('InvestigationRule', function () {
       body: {query: ['not_transaction_query']},
     });
     render(
-      <InvestigationRuleCreation buttonProps={{}} eventView={eventView} numSamples={1} />,
+      <InvestigationRuleCreation
+        buttonProps={{}}
+        eventView={EventView.fromSavedQuery({
+          id: 'query-id',
+          name: 'some query',
+          version: 2,
+          fields: ['transaction', 'count()'],
+          projects: [project.id],
+          query: '',
+        })}
+        numSamples={1}
+      />,
       {organization}
     );
 
@@ -138,11 +160,11 @@ describe('InvestigationRule', function () {
     expect(labels).toHaveLength(0);
 
     expect(addErrorMessage).not.toHaveBeenCalled();
-    // check we did call the endpoint to check if a rule exists
-    expect(getRule).toHaveBeenCalledTimes(1);
+    // the endpoint shall not be called
+    expect(getRule).toHaveBeenCalledTimes(0);
   });
 
-  it('does not render when there is an unknown error but shows an error', async function () {
+  it('does not render when there is an unknown error', async function () {
     initComponentEnvironment({hasRule: false});
     const getRule = MockApiClient.addMockResponse({
       url: '/organizations/org-slug/dynamic-sampling/custom-rules/',
@@ -156,7 +178,7 @@ describe('InvestigationRule', function () {
     );
     await expectNotToRender();
 
-    expect(addErrorMessage).toHaveBeenCalledTimes(1);
+    expect(addErrorMessage).toHaveBeenCalledTimes(0);
     // check we did call the endpoint to check if a rule exists
     expect(getRule).toHaveBeenCalledTimes(1);
   });
@@ -200,6 +222,47 @@ describe('InvestigationRule', function () {
     expect(buttons).toHaveLength(0);
     // check we did call the endpoint to check if the newly created rule exists
     expect(sencondResponse).toHaveBeenCalledTimes(1);
+  });
+
+  it('appends event type condiiton if dataset is transactions', async function () {
+    initComponentEnvironment({
+      hasRule: false,
+      dataset: DiscoverDatasets.TRANSACTIONS,
+      query: 'branch:main',
+    });
+
+    const createRule = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/dynamic-sampling/custom-rules/',
+      method: 'POST',
+    });
+
+    render(
+      <InvestigationRuleCreation buttonProps={{}} eventView={eventView} numSamples={1} />,
+      {organization}
+    );
+    // wait for the button to appear
+    const button = await screen.findByRole('button', {name: buttonText});
+    expect(button).toBeInTheDocument();
+    // make sure we are not showing the label
+    const labels = screen.queryAllByText(labelText);
+    expect(labels).toHaveLength(0);
+
+    // check we did call the endpoint to check if a rule exists
+    expect(getRuleMock).toHaveBeenCalledWith(
+      '/organizations/org-slug/dynamic-sampling/custom-rules/',
+      expect.objectContaining({
+        query: expect.objectContaining({query: 'event.type:transaction (branch:main)'}),
+      })
+    );
+
+    // now the user creates a rule
+    await userEvent.click(button);
+    expect(createRule).toHaveBeenCalledWith(
+      '/organizations/org-slug/dynamic-sampling/custom-rules/',
+      expect.objectContaining({
+        data: expect.objectContaining({query: 'event.type:transaction (branch:main)'}),
+      })
+    );
   });
 
   it('should show an error when creating a new rule fails', async function () {

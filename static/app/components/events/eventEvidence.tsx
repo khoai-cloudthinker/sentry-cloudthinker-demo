@@ -1,4 +1,3 @@
-import {EventDataSection} from 'sentry/components/events/eventDataSection';
 import KeyValueList from 'sentry/components/events/interfaces/keyValueList';
 import {ProfileEventEvidence} from 'sentry/components/events/profileEventEvidence';
 import type {Event} from 'sentry/types/event';
@@ -9,14 +8,26 @@ import {
   getConfigForIssueType,
   getIssueCategoryAndTypeFromOccurrenceType,
 } from 'sentry/utils/issueTypeConfig';
+import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
+import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
 
-type EvidenceProps = {event: Event; project: Project; group?: Group};
+type EvidenceProps = {
+  event: Event;
+  project: Project;
+  disableCollapsePersistence?: boolean;
+  group?: Group;
+};
 
 /**
  * This component is rendered whenever an `event.occurrence.evidenceDisplay` is
  * present and the issue type config is set up to use evidenceDisplay.
  */
-export function EventEvidence({event, group, project}: EvidenceProps) {
+export function EventEvidence({
+  event,
+  group,
+  project,
+  disableCollapsePersistence,
+}: EvidenceProps) {
   if (!event.occurrence) {
     return null;
   }
@@ -35,7 +46,12 @@ export function EventEvidence({event, group, project}: EvidenceProps) {
   }
 
   return (
-    <EventDataSection title={config.title} type="evidence" help={config.helpText}>
+    <InterimSection
+      type={SectionKey.EVIDENCE}
+      title={config.title}
+      help={config.helpText}
+      disableCollapsePersistence={disableCollapsePersistence}
+    >
       <KeyValueList
         data={evidenceDisplay.map(item => ({
           subject: item.name,
@@ -44,6 +60,6 @@ export function EventEvidence({event, group, project}: EvidenceProps) {
         }))}
         shouldSort={false}
       />
-    </EventDataSection>
+    </InterimSection>
   );
 }

@@ -1,28 +1,27 @@
-import {Fragment, useCallback, useEffect, useState} from 'react';
+import {Fragment, useCallback, useEffect, useMemo, useState} from 'react';
 import {css} from '@emotion/react';
 import styled from '@emotion/styled';
+import debounce from 'lodash/debounce';
 import partition from 'lodash/partition';
 import sortBy from 'lodash/sortBy';
 import {PlatformIcon} from 'platformicons';
 
 import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
+import {Button} from 'sentry/components/core/button';
+import {Radio} from 'sentry/components/core/radio';
 import {RadioLineItem} from 'sentry/components/forms/controls/radioGroup';
 import List from 'sentry/components/list';
 import ListItem from 'sentry/components/list/listItem';
+import {useIsCreatingProjectAndRules} from 'sentry/components/onboarding/useCreateProjectAndRules';
 import Panel from 'sentry/components/panels/panel';
 import PanelBody from 'sentry/components/panels/panelBody';
-import Radio from 'sentry/components/radio';
 import categoryList, {createablePlatforms} from 'sentry/data/platformPickerCategories';
 import platforms from 'sentry/data/platforms';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {
-  OnboardingSelectedSDK,
-  Organization,
-  PlatformIntegration,
-  PlatformKey,
-} from 'sentry/types';
+import type {OnboardingSelectedSDK} from 'sentry/types/onboarding';
+import type {Organization} from 'sentry/types/organization';
+import type {PlatformIntegration, PlatformKey} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import TextBlock from 'sentry/views/settings/components/text/textBlock';
 
@@ -38,21 +37,24 @@ export enum SupportedLanguages {
 const topGoFrameworks: PlatformKey[] = [
   'go-echo',
   'go-fasthttp',
+  'go-fiber',
   'go-gin',
   'go-http',
   'go-iris',
-  'go-martini',
   'go-negroni',
 ];
 
 export const topJavascriptFrameworks: PlatformKey[] = [
-  'javascript-react',
   'javascript-nextjs',
+  'javascript-react',
   'javascript-vue',
+  'javascript-nuxt',
   'javascript-angular',
+  'javascript-solid',
+  'javascript-solidstart',
+  'javascript-remix',
   'javascript-svelte',
   'javascript-sveltekit',
-  'javascript-remix',
   'javascript-astro',
 ];
 
@@ -91,7 +93,7 @@ const topJavaFrameworks: PlatformKey[] = [
   'java-log4j2',
 ];
 
-export const languageDescriptions = {
+export const languageDescriptions: Partial<Record<PlatformKey, string>> = {
   [SupportedLanguages.JAVASCRIPT]: t(
     'Our JavaScript framework SDKs include all the features of our Browser Javascript SDK with additional features specific to that framework'
   ),
@@ -112,13 +114,13 @@ export const languageDescriptions = {
   ),
 };
 
-type Props = ModalRenderProps & {
+interface FrameworkSuggestionModalProps extends ModalRenderProps {
   onConfigure: (selectedFramework: OnboardingSelectedSDK) => void;
   onSkip: () => void;
   organization: Organization;
   selectedPlatform: OnboardingSelectedSDK;
   newOrg?: boolean;
-};
+}
 
 export function FrameworkSuggestionModal({
   Body,
@@ -130,10 +132,12 @@ export function FrameworkSuggestionModal({
   CloseButton,
   organization,
   newOrg,
-}: Props) {
+}: FrameworkSuggestionModalProps) {
+  const isCreatingProjectAndRules = useIsCreatingProjectAndRules();
+
   const [selectedFramework, setSelectedFramework] = useState<
     OnboardingSelectedSDK | undefined
-  >(undefined);
+  >(selectedPlatform);
 
   const frameworks = platforms.filter(
     platform =>
@@ -210,15 +214,7 @@ export function FrameworkSuggestionModal({
     );
 
     onConfigure(selectedFramework);
-    closeModal();
-  }, [
-    selectedPlatform,
-    selectedFramework,
-    organization,
-    onConfigure,
-    closeModal,
-    newOrg,
-  ]);
+  }, [selectedPlatform, selectedFramework, organization, onConfigure, newOrg]);
 
   const handleSkip = useCallback(() => {
     trackAnalytics(
@@ -231,10 +227,36 @@ export function FrameworkSuggestionModal({
       }
     );
     onSkip();
-    closeModal();
-  }, [selectedPlatform, organization, closeModal, onSkip, newOrg]);
+  }, [selectedPlatform, organization, onSkip, newOrg]);
 
-  const listEntries = [...topFrameworksOrdered, ...otherFrameworksSortedAlphabetically];
+  const handleClick = useCallback(() => {
+    if (selectedFramework?.key === selectedPlatform.key) {
+      handleSkip();
+    } else {
+      handleConfigure();
+    }
+  }, [handleSkip, handleConfigure, selectedFramework, selectedPlatform]);
+
+  const debounceHandleClick = useMemo(
+    () => debounce(handleClick, 2000, {leading: true, trailing: false}),
+    [handleClick]
+  );
+
+  const listEntries: PlatformIntegration[] = [
+    ...topFrameworksOrdered,
+    ...otherFrameworksSortedAlphabetically,
+  ];
+
+  const listEntriesWithVanilla: PlatformIntegration[] = [
+    {
+      id: selectedPlatform.key,
+      type: selectedPlatform.type,
+      name: t('Nope, Vanilla'),
+      language: selectedPlatform.key,
+      link: selectedPlatform.link,
+    },
+    ...listEntries,
+  ];
 
   return (
     <Fragment>
@@ -247,53 +269,51 @@ export function FrameworkSuggestionModal({
         <Description>{languageDescriptions[selectedPlatform.key]}</Description>
         <StyledPanel>
           <StyledPanelBody>
-            <Frameworks>
-              {listEntries.map((framework, index) => {
-                const frameworkCategory =
+            <PlatformList>
+              {listEntriesWithVanilla.map((platform, index) => {
+                const platformCategory =
                   categoryList.find(category => {
-                    return category.platforms?.has(framework.id);
+                    return category.platforms?.has(platform.id);
                   })?.id ?? 'all';
 
                 return (
-                  <Framework key={framework.id}>
+                  <PlatformListItem key={platform.id}>
                     <RadioLabel
                       index={index}
                       onClick={() =>
                         setSelectedFramework({
-                          key: framework.id,
-                          type: framework.type,
-                          language: framework.language,
-                          category: frameworkCategory,
+                          key: platform.id,
+                          type: platform.type,
+                          language: platform.language,
+                          category: platformCategory,
+                          link: platform.link,
+                          name: platform.name,
                         })
                       }
                     >
                       <RadioBox
-                        radioSize="small"
-                        checked={selectedFramework?.key === framework.id}
+                        size="sm"
+                        checked={selectedFramework?.key === platform.id}
                         readOnly
                       />
-                      <FrameworkIcon size={24} platform={framework.id} />
-                      {framework.name}
+                      <PlatformListItemIcon size={24} platform={platform.id} />
+                      {platform.name}
                     </RadioLabel>
-                  </Framework>
+                  </PlatformListItem>
                 );
               })}
-            </Frameworks>
+            </PlatformList>
           </StyledPanelBody>
         </StyledPanel>
       </Body>
       <Footer>
-        <Actions>
-          <Button onClick={handleSkip}>{t('Skip')}</Button>
-          <Button
-            priority="primary"
-            onClick={handleConfigure}
-            disabled={!selectedFramework}
-            title={!selectedFramework ? t('Select a framework to configure') : undefined}
-          >
-            {t('Configure SDK')}
-          </Button>
-        </Actions>
+        <Button
+          priority="primary"
+          onClick={debounceHandleClick}
+          busy={isCreatingProjectAndRules}
+        >
+          {t('Configure SDK')}
+        </Button>
       </Footer>
     </Fragment>
   );
@@ -309,7 +329,7 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
     <TopFrameworksImageWrapper>
       <TopFrameworkIcon
         size={84}
-        platform={top3[1].id}
+        platform={top3[1]!.id}
         angle={-34}
         radius={8}
         offset={-74}
@@ -317,7 +337,7 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
       />
       <TopFrameworkIcon
         size={84}
-        platform={top3[2].id}
+        platform={top3[2]!.id}
         angle={34}
         radius={8}
         offset={+74}
@@ -325,7 +345,7 @@ function TopFrameworksImage({frameworks}: {frameworks: PlatformIntegration[]}) {
       />
       <TopFrameworkIcon
         size={84}
-        platform={top3[0].id}
+        platform={top3[0]!.id}
         angle={0}
         radius={8}
         offset={0}
@@ -352,7 +372,7 @@ const TopFrameworkIcon = styled(PlatformIcon, {
   position: absolute;
   top: 50%;
   left: 50%;
-  border: 1px solid ${p => p.theme.gray200};
+  border: 1px solid ${p => p.theme.border};
 `;
 
 const TopFrameworksImageWrapper = styled('div')`
@@ -372,7 +392,7 @@ const Description = styled(TextBlock)`
   text-align: center;
 `;
 
-const Frameworks = styled(List)`
+const PlatformList = styled(List)`
   display: block; /* Needed to prevent list item from stretching if the list is scrollable (Safari) */
   overflow-y: auto;
   max-height: 550px;
@@ -390,7 +410,7 @@ const StyledPanelBody = styled(PanelBody)`
   min-height: 0;
 `;
 
-const Framework = styled(ListItem)`
+const PlatformListItem = styled(ListItem)`
   min-height: 40px;
   display: grid;
   text-align: left;
@@ -400,7 +420,7 @@ const Framework = styled(ListItem)`
   }
 `;
 
-const FrameworkIcon = styled(PlatformIcon)`
+const PlatformListItemIcon = styled(PlatformIcon)`
   border: 1px solid ${p => p.theme.innerBorder};
 `;
 
@@ -417,13 +437,6 @@ const RadioLabel = styled(RadioLineItem)`
 
 const RadioBox = styled(Radio)`
   padding: ${space(0.5)};
-`;
-
-const Actions = styled('div')`
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: ${space(1)};
-  width: 100%;
 `;
 
 // Style the modals document and section elements as flex containers

@@ -1,3 +1,4 @@
+import {createMemoryRouter, RouterProvider} from 'react-router-dom';
 import {ProjectFixture} from 'sentry-fixture/project';
 
 import {act, renderHook} from 'sentry-test/reactTestingLibrary';
@@ -5,8 +6,6 @@ import {act, renderHook} from 'sentry-test/reactTestingLibrary';
 import useCurrentProjectState from 'sentry/components/onboarding/gettingStartedDoc/utils/useCurrentProjectState';
 import {SidebarPanelKey} from 'sentry/components/sidebar/types';
 import {
-  customMetricOnboardingPlatforms,
-  customMetricPlatforms,
   feedbackOnboardingPlatforms,
   replayOnboardingPlatforms,
   replayPlatforms,
@@ -14,6 +13,27 @@ import {
 import PageFiltersStore from 'sentry/stores/pageFiltersStore';
 import ProjectsStore from 'sentry/stores/projectsStore';
 import type {Project} from 'sentry/types/project';
+
+function createWrapper(projectSlug?: string) {
+  return function Wrapper({children}: any) {
+    const memoryRouter = createMemoryRouter([
+      {
+        path: '/',
+        element: children,
+      },
+      {
+        path: '/:projectId/',
+        element: children,
+      },
+    ]);
+
+    if (projectSlug) {
+      memoryRouter.navigate(`/${projectSlug}/`);
+    }
+
+    return <RouterProvider router={memoryRouter} />;
+  };
+}
 
 function mockPageFilterStore(projects: Project[]) {
   PageFiltersStore.init();
@@ -33,12 +53,22 @@ function mockPageFilterStore(projects: Project[]) {
 }
 
 describe('useCurrentProjectState', () => {
-  const rust_1 = ProjectFixture({id: '1', platform: 'rust'});
-  const rust_2 = ProjectFixture({id: '2', platform: 'rust'});
-  const javascript = ProjectFixture({id: '3', platform: 'javascript'});
-  const angular = ProjectFixture({id: '4', platform: 'javascript-angular'});
+  const rust_1 = ProjectFixture({id: '1', platform: 'rust', slug: 'project-a'});
+  const rust_2 = ProjectFixture({id: '2', platform: 'rust', slug: 'project-b'});
+  const javascript = ProjectFixture({
+    id: '3',
+    platform: 'javascript',
+    slug: 'project-c',
+  });
+  const angular = ProjectFixture({
+    id: '4',
+    platform: 'javascript-angular',
+    slug: 'project-d',
+  });
 
   it('should return currentProject=undefined when currentPanel != targetPanel', () => {
+    ProjectsStore.loadInitialData([javascript]);
+    mockPageFilterStore([javascript]);
     const {result} = renderHook(useCurrentProjectState, {
       initialProps: {
         currentPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
@@ -46,8 +76,24 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: feedbackOnboardingPlatforms,
         allPlatforms: feedbackOnboardingPlatforms,
       },
+      wrapper: createWrapper(),
     });
-    expect(result.current.currentProject).toBe(undefined);
+    expect(result.current.currentProject).toBeUndefined();
+  });
+
+  it('should return currentProject=undefined when project url param is present and currentPanel != targetPanel', () => {
+    ProjectsStore.loadInitialData([javascript, angular]);
+    mockPageFilterStore([javascript, angular]);
+    const {result} = renderHook(useCurrentProjectState, {
+      initialProps: {
+        currentPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
+        targetPanel: SidebarPanelKey.FEEDBACK_ONBOARDING,
+        onboardingPlatforms: replayOnboardingPlatforms,
+        allPlatforms: replayOnboardingPlatforms,
+      },
+      wrapper: createWrapper(angular.id),
+    });
+    expect(result.current.currentProject).toBeUndefined();
   });
 
   it('should return the currentProject when currentPanel = targetPanel', () => {
@@ -55,11 +101,27 @@ describe('useCurrentProjectState', () => {
     mockPageFilterStore([javascript]);
     const {result} = renderHook(useCurrentProjectState, {
       initialProps: {
-        currentPanel: SidebarPanelKey.METRICS_ONBOARDING,
-        targetPanel: SidebarPanelKey.METRICS_ONBOARDING,
-        onboardingPlatforms: customMetricOnboardingPlatforms,
-        allPlatforms: customMetricPlatforms,
+        currentPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
+        targetPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
+        onboardingPlatforms: replayOnboardingPlatforms,
+        allPlatforms: replayOnboardingPlatforms,
       },
+      wrapper: createWrapper(),
+    });
+    expect(result.current.currentProject).toBe(javascript);
+  });
+
+  it('should return the currentProject when project url param is present and currentPanel = targetPanel', () => {
+    ProjectsStore.loadInitialData([javascript, angular]);
+    mockPageFilterStore([javascript, angular]);
+    const {result} = renderHook(useCurrentProjectState, {
+      initialProps: {
+        currentPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
+        targetPanel: SidebarPanelKey.REPLAYS_ONBOARDING,
+        onboardingPlatforms: replayOnboardingPlatforms,
+        allPlatforms: replayOnboardingPlatforms,
+      },
+      wrapper: createWrapper(javascript.id),
     });
     expect(result.current.currentProject).toBe(javascript);
   });
@@ -74,6 +136,7 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: replayOnboardingPlatforms,
         allPlatforms: replayPlatforms,
       },
+      wrapper: createWrapper(),
     });
     expect(result.current.currentProject).toBe(rust_1);
   });
@@ -88,6 +151,7 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: feedbackOnboardingPlatforms,
         allPlatforms: feedbackOnboardingPlatforms,
       },
+      wrapper: createWrapper(),
     });
     expect(result.current.currentProject).toBe(rust_1);
   });
@@ -102,11 +166,12 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: replayOnboardingPlatforms,
         allPlatforms: replayPlatforms,
       },
+      wrapper: createWrapper(),
     });
     expect(result.current.currentProject).toBe(javascript);
   });
 
-  it('should return undefined if no selection and no projects have onboarding', () => {
+  it('should return the first project if no selection and no projects have onboarding', () => {
     ProjectsStore.loadInitialData([rust_1, rust_2]);
     mockPageFilterStore([]);
     const {result} = renderHook(useCurrentProjectState, {
@@ -116,8 +181,9 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: replayOnboardingPlatforms,
         allPlatforms: replayPlatforms,
       },
+      wrapper: createWrapper(),
     });
-    expect(result.current.currentProject).toBe(undefined);
+    expect(result.current.currentProject).toBe(rust_1);
   });
 
   it('should override current project if setCurrentProjects is called', () => {
@@ -130,9 +196,31 @@ describe('useCurrentProjectState', () => {
         onboardingPlatforms: feedbackOnboardingPlatforms,
         allPlatforms: feedbackOnboardingPlatforms,
       },
+      wrapper: createWrapper(),
     });
     expect(result.current.currentProject).toBe(javascript);
     act(() => result.current.setCurrentProject(angular));
     expect(result.current.currentProject).toBe(angular);
+  });
+
+  it('should update when the page filters store changes', () => {
+    ProjectsStore.loadInitialData([javascript, angular]);
+    mockPageFilterStore([angular]);
+    const {result} = renderHook(useCurrentProjectState, {
+      initialProps: {
+        currentPanel: SidebarPanelKey.FEEDBACK_ONBOARDING,
+        targetPanel: SidebarPanelKey.FEEDBACK_ONBOARDING,
+        onboardingPlatforms: feedbackOnboardingPlatforms,
+        allPlatforms: feedbackOnboardingPlatforms,
+      },
+      wrapper: createWrapper(),
+    });
+
+    // Starts with angular
+    expect(result.current.currentProject).toBe(angular);
+
+    // Changes to javascript when page filters change
+    act(() => mockPageFilterStore([javascript]));
+    expect(result.current.currentProject).toBe(javascript);
   });
 });

@@ -5,28 +5,26 @@ import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import ProjectsStore from 'sentry/stores/projectsStore';
-import {browserHistory} from 'sentry/utils/browserHistory';
 import EventView from 'sentry/utils/discover/eventView';
 import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {OrganizationContext} from 'sentry/views/organizationContext';
 import {SpanOperationBreakdownFilter} from 'sentry/views/performance/transactionSummary/filter';
 import {TagExplorer} from 'sentry/views/performance/transactionSummary/transactionOverview/tagExplorer';
 
-function WrapperComponent(props) {
+function WrapperComponent(props: React.ComponentProps<typeof TagExplorer>) {
   return (
-    <OrganizationContext.Provider value={props.organization}>
+    <OrganizationContext value={props.organization}>
       <MEPSettingProvider>
         <TagExplorer {...props} />
       </MEPSettingProvider>
-    </OrganizationContext.Provider>
+    </OrganizationContext>
   );
 }
 
-function initialize(projects, query, additionalFeatures = []) {
+function initialize(query: Record<string, string>, additionalFeatures = []) {
   const features = ['transaction-event', 'performance-view', ...additionalFeatures];
   const organization = OrganizationFixture({
     features,
-    projects,
   });
   const initialOrgData = {
     organization,
@@ -37,7 +35,7 @@ function initialize(projects, query, additionalFeatures = []) {
     },
   };
   const initialData = initializeOrg(initialOrgData);
-  ProjectsStore.loadInitialData(initialData.organization.projects);
+  ProjectsStore.loadInitialData(initialData.projects);
   const eventView = EventView.fromLocation(initialData.router.location);
 
   const spanOperationBreakdownFilter = SpanOperationBreakdownFilter.NONE;
@@ -49,15 +47,13 @@ function initialize(projects, query, additionalFeatures = []) {
     transactionName,
     location: initialData.router.location,
     eventView,
-    api: MockApiClient,
   };
 }
 
 describe('WrapperComponent', function () {
   const facetUrl = '/organizations/org-slug/events-facets-performance/';
-  let facetApiMock;
+  let facetApiMock: jest.Mock;
   beforeEach(function () {
-    browserHistory.push = jest.fn();
     facetApiMock = MockApiClient.addMockResponse({
       url: facetUrl,
       body: {
@@ -105,14 +101,12 @@ describe('WrapperComponent', function () {
       organization,
       location,
       eventView,
-      api,
       spanOperationBreakdownFilter,
       transactionName,
-    } = initialize(projects, {});
+    } = initialize({});
 
     render(
       <WrapperComponent
-        api={api}
         location={location}
         organization={organization}
         eventView={eventView}
@@ -134,16 +128,14 @@ describe('WrapperComponent', function () {
       organization,
       location,
       eventView,
-      api,
       spanOperationBreakdownFilter,
       transactionName,
-    } = initialize(projects, {
+    } = initialize({
       project: '123',
     });
 
     render(
       <WrapperComponent
-        api={api}
         location={location}
         organization={organization}
         eventView={eventView}
@@ -173,12 +165,9 @@ describe('WrapperComponent', function () {
       organization,
       location,
       eventView,
-      api,
       spanOperationBreakdownFilter,
       transactionName,
-      routerContext,
     } = initialize(
-      projects,
       {
         project: '123',
       },
@@ -187,35 +176,29 @@ describe('WrapperComponent', function () {
 
     render(
       <WrapperComponent
-        api={api}
         location={location}
         organization={organization}
         eventView={eventView}
         projects={projects}
         transactionName={transactionName}
         currentFilter={spanOperationBreakdownFilter}
-      />,
-      {context: routerContext}
+      />
     );
 
     const button = await screen.findByTestId('tags-explorer-open-tags');
     expect(button).toBeInTheDocument();
     expect(button).toHaveAttribute(
       'href',
-      '/organizations/org-slug/performance/summary/tags/?project=123&transaction=example-transaction'
+      '/organizations/org-slug/insights/summary/tags/?project=123&transaction=example-transaction'
     );
   });
 
   it('Tag explorer uses the operation breakdown as a column', async function () {
     const projects = [ProjectFixture({platform: 'javascript-react'})];
-    const {organization, location, eventView, api, transactionName} = initialize(
-      projects,
-      {}
-    );
+    const {organization, location, eventView, transactionName} = initialize({});
 
     render(
       <WrapperComponent
-        api={api}
         location={location}
         organization={organization}
         eventView={eventView}
@@ -245,23 +228,19 @@ describe('WrapperComponent', function () {
       organization,
       location,
       eventView,
-      api,
       spanOperationBreakdownFilter,
       transactionName,
-      routerContext,
-    } = initialize(projects, {});
+    } = initialize({});
 
     render(
       <WrapperComponent
-        api={api}
         location={location}
         organization={organization}
         eventView={eventView}
         projects={projects}
         transactionName={transactionName}
         currentFilter={spanOperationBreakdownFilter}
-      />,
-      {context: routerContext}
+      />
     );
 
     await waitFor(() => expect(facetApiMock).toHaveBeenCalled());

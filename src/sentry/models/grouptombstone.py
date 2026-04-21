@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 from django.db import models
+from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
 from sentry.constants import LOG_LEVELS, MAX_CULPRIT_LENGTH
@@ -20,6 +24,8 @@ TOMBSTONE_FIELDS_FROM_GROUP = ("project_id", "level", "message", "culprit", "dat
 class GroupTombstone(Model):
     __relocation_scope__ = RelocationScope.Excluded
 
+    # Will be null for tombstones created before January 2025
+    date_added = models.DateTimeField(default=timezone.now, null=True)
     previous_group_id = BoundedBigIntegerField(unique=True)
     project = FlexibleForeignKey("sentry.Project")
     level = BoundedPositiveIntegerField(
@@ -29,7 +35,9 @@ class GroupTombstone(Model):
     )
     message = models.TextField()
     culprit = models.CharField(max_length=MAX_CULPRIT_LENGTH, blank=True, null=True)
-    data = GzippedDictField(blank=True, null=True)
+    data: models.Field[dict[str, Any] | None, dict[str, Any]] = GzippedDictField(
+        blank=True, null=True
+    )
     actor_id = BoundedPositiveIntegerField(null=True)
 
     class Meta:

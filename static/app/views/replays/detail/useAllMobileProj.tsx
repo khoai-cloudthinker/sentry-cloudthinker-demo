@@ -1,10 +1,8 @@
-import {mobile} from 'sentry/data/platformCategories';
-import useOrganization from 'sentry/utils/useOrganization';
+import {mobile, replayMobilePlatforms} from 'sentry/data/platformCategories';
 import usePageFilters from 'sentry/utils/usePageFilters';
 import useProjects from 'sentry/utils/useProjects';
 
-export default function useAllMobileProj() {
-  const organization = useOrganization();
+export default function useAllMobileProj({replayPlatforms}: {replayPlatforms?: boolean}) {
   const {
     selection: {projects: projectIds},
   } = usePageFilters();
@@ -15,9 +13,9 @@ export default function useAllMobileProj() {
   // if no projects selected, look through all projects
   const proj = projectsSelected.length ? projectsSelected : projects;
 
-  const allMobileProj =
-    organization.features.includes('session-replay-mobile-player') &&
-    proj.every(p => mobile.includes(p.platform ?? 'other'));
+  const allMobileProj = replayPlatforms
+    ? proj.every(p => replayMobilePlatforms.includes(p.platform ?? 'other'))
+    : proj.every(p => mobile.includes(p.platform ?? 'other'));
 
   return {allMobileProj};
 }

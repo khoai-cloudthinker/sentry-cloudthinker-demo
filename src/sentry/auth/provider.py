@@ -1,17 +1,23 @@
+from __future__ import annotations
+
 import abc
 import logging
 from collections import namedtuple
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from django.http.request import HttpRequest
 from django.utils.encoding import force_str
-from django.views import View
 
+from sentry.auth.services.auth.model import RpcAuthProvider
+from sentry.auth.store import AuthHelperSessionStore
+from sentry.auth.view import AuthView
 from sentry.models.authidentity import AuthIdentity
-from sentry.models.user import User
+from sentry.models.authprovider import AuthProvider
+from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.pipeline import PipelineProvider
-
-from .view import AuthView, ConfigureView
+from sentry.plugins.base.response import DeferredResponse
+from sentry.users.models.user import User
 
 
 class MigratingIdentityId(namedtuple("MigratingIdentityId", ["id", "legacy_id"])):
@@ -34,7 +40,7 @@ class MigratingIdentityId(namedtuple("MigratingIdentityId", ["id", "legacy_id"])
         return force_str(self.id)
 
 
-class Provider(PipelineProvider, abc.ABC):
+class Provider(PipelineProvider[AuthProvider, AuthHelperSessionStore], abc.ABC):
     """
     A provider indicates how authenticate should happen for a given service,
     including its configuration and basic identity management.
@@ -47,21 +53,16 @@ class Provider(PipelineProvider, abc.ABC):
     # All auth providers by default require the sso-basic feature
     required_feature = "organizations:sso-basic"
 
-    def __init__(self, key: str, **config: Any) -> None:
+    def __init__(self, **config: Any) -> None:
         super().__init__()
-        self._key = key
         self.config = config
         self.logger = logging.getLogger(f"sentry.auth.{self.key}")
 
-    @property
-    def key(self) -> str:
-        return self._key
-
-    def get_configure_view(self) -> View:
-        """
-        Return the view which handles configuration (post-setup).
-        """
-        return ConfigureView.as_view()
+    def get_configure_view(
+        self,
+    ) -> Callable[[HttpRequest, RpcOrganization, RpcAuthProvider], DeferredResponse | str]:
+        """Return the view which handles configuration (post-setup)."""
+        return lambda request, organization, auth_provider: ""
 
     def get_auth_pipeline(self) -> Sequence[AuthView]:
         """
@@ -84,7 +85,7 @@ class Provider(PipelineProvider, abc.ABC):
 
     # TODO: state should be Mapping[str, Any]?
     # Must be reconciled with sentry.pipeline.base.Pipeline.fetch_state
-    def build_config(self, state: Any) -> Mapping[str, Any]:
+    def build_config(self, state: Any) -> dict[str, Any]:
         """
         Return a mapping containing provider configuration.
 

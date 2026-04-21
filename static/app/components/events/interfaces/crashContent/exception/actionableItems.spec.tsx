@@ -9,7 +9,7 @@ import {JavascriptProcessingErrors} from 'sentry/constants/eventErrors';
 import {EntryType} from 'sentry/types/event';
 
 describe('Actionable Items', () => {
-  const organization = OrganizationFixture({});
+  const organization = OrganizationFixture();
   const project = ProjectFixture();
 
   const url = `/projects/${organization.slug}/${project.slug}/events/1/actionable-items/`;
@@ -17,7 +17,6 @@ describe('Actionable Items', () => {
   const defaultProps = {
     project: ProjectFixture(),
     event: EventFixture(),
-    isShare: false,
   };
 
   beforeEach(() => {
@@ -143,6 +142,18 @@ describe('Actionable Items', () => {
         data: {
           source:
             'org-dartlang-sdk:///dart-sdk/lib/_internal/js_runtime/lib/js_helper.dart',
+        },
+      },
+      {
+        type: JavascriptProcessingErrors.JS_MISSING_SOURCES_CONTENT,
+        data: {
+          source: 'org-dartlang-sdk:///dart-sdk/lib/async/future_impl.dart',
+        },
+      },
+      {
+        type: JavascriptProcessingErrors.JS_MISSING_SOURCES_CONTENT,
+        data: {
+          source: 'org-dartlang-sdk:///dart-sdk/lib/async/zone.dart',
         },
       },
     ];

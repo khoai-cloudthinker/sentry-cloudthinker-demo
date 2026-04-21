@@ -1,4 +1,5 @@
 import {DiscoverSavedQueryFixture} from 'sentry-fixture/discover';
+import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {RouterFixture} from 'sentry-fixture/routerFixture';
 
@@ -12,25 +13,21 @@ import {
 } from 'sentry-test/reactTestingLibrary';
 
 import {openAddToDashboardModal} from 'sentry/actionCreators/modal';
-import {browserHistory} from 'sentry/utils/browserHistory';
-import {DisplayModes} from 'sentry/utils/discover/types';
-import {DashboardWidgetSource, DisplayType} from 'sentry/views/dashboards/types';
+import {DisplayModes, SavedQueryDatasets} from 'sentry/utils/discover/types';
 import QueryList from 'sentry/views/discover/queryList';
 
 jest.mock('sentry/actionCreators/modal');
 
 describe('Discover > QueryList', function () {
-  let location,
-    savedQueries,
-    organization,
-    deleteMock,
-    duplicateMock,
-    queryChangeMock,
-    updateHomepageMock,
-    eventsStatsMock,
-    wrapper;
+  let location: ReturnType<typeof LocationFixture>;
+  let savedQueries: Array<ReturnType<typeof DiscoverSavedQueryFixture>>;
+  let organization: ReturnType<typeof OrganizationFixture>;
+  let deleteMock: jest.Mock;
+  let duplicateMock: jest.Mock;
+  let updateHomepageMock: jest.Mock;
+  let eventsStatsMock: jest.Mock;
 
-  const {router, routerContext} = initializeOrg();
+  const {router} = initializeOrg();
 
   beforeAll(async function () {
     await import('sentry/components/modals/widgetBuilder/addToDashboardModal');
@@ -74,17 +71,14 @@ describe('Discover > QueryList', function () {
       statusCode: 204,
     });
 
-    location = {
+    location = LocationFixture({
       pathname: '/organizations/org-slug/discover/queries/',
       query: {cursor: '0:1:1', statsPeriod: '14d'},
-    };
-    queryChangeMock = jest.fn();
+    });
   });
 
   afterEach(() => {
     jest.clearAllMocks();
-    wrapper?.unmount();
-    wrapper = null;
   });
 
   it('renders an empty list', function () {
@@ -96,9 +90,11 @@ describe('Discover > QueryList', function () {
         savedQuerySearchQuery="no matches"
         pageLinks=""
         renderPrebuilt={false}
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     expect(screen.getByText('No saved queries match that filter')).toBeInTheDocument();
@@ -113,14 +109,133 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries}
         renderPrebuilt
         pageLinks=""
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     await waitFor(() => {
       expect(screen.getAllByTestId(/card-.*/)).toHaveLength(5);
     });
+
+    expect(eventsStatsMock).toHaveBeenCalledWith(
+      '/organizations/org-slug/events-stats/',
+      expect.objectContaining({
+        query: {
+          dataset: 'errors',
+          environment: [],
+          interval: '5m',
+          partial: '1',
+          project: [],
+          query: '',
+          referrer: 'api.discover.homepage.prebuilt',
+          statsPeriod: '24h',
+          yAxis: 'count()',
+        },
+      })
+    );
+  });
+
+  it('renders pre-built queries with dataset', async function () {
+    organization = OrganizationFixture({
+      features: ['discover-basic', 'discover-query', 'performance-view'],
+    });
+    render(
+      <QueryList
+        savedQuerySearchQuery=""
+        router={RouterFixture()}
+        organization={organization}
+        savedQueries={[]}
+        renderPrebuilt
+        pageLinks=""
+        location={location}
+      />,
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId(/card-.*/)).toHaveLength(5);
+    });
+
+    expect(eventsStatsMock).toHaveBeenCalledWith(
+      '/organizations/org-slug/events-stats/',
+      expect.objectContaining({
+        query: expect.objectContaining({
+          dataset: 'transactions',
+          query: '',
+          referrer: 'api.discover.homepage.prebuilt',
+          statsPeriod: '24h',
+          yAxis: 'count()',
+        }),
+      })
+    );
+    expect(eventsStatsMock).toHaveBeenCalledWith(
+      '/organizations/org-slug/events-stats/',
+      expect.objectContaining({
+        query: expect.objectContaining({
+          dataset: 'errors',
+          environment: [],
+          field: ['url', 'count()', 'count_unique(issue)'],
+          query: 'has:url',
+          referrer: 'api.discover.homepage.prebuilt',
+          statsPeriod: '24h',
+          topEvents: 5,
+          yAxis: 'count()',
+        }),
+      })
+    );
+
+    await userEvent.click(screen.getAllByTestId(/card-*/).at(0)!);
+    expect(router.push).toHaveBeenLastCalledWith({
+      pathname: '/organizations/org-slug/discover/results/',
+      query: expect.objectContaining({queryDataset: 'error-events'}),
+    });
+  });
+
+  it('passes dataset to the query if flag is enabled', async function () {
+    const org = OrganizationFixture({
+      features: ['discover-basic', 'discover-query'],
+    });
+    render(
+      <QueryList
+        savedQuerySearchQuery=""
+        router={RouterFixture()}
+        organization={org}
+        savedQueries={savedQueries}
+        renderPrebuilt
+        pageLinks=""
+        location={location}
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId(/card-.*/)).toHaveLength(5);
+    });
+
+    expect(eventsStatsMock).toHaveBeenCalledWith(
+      '/organizations/org-slug/events-stats/',
+      expect.objectContaining({
+        query: {
+          environment: [],
+          interval: '30m',
+          partial: '1',
+          project: [],
+          query: '',
+          referrer: 'api.discover.default-chart',
+          statsPeriod: '14d',
+          yAxis: ['count()'],
+          dataset: 'transactions',
+        },
+      })
+    );
   });
 
   it('can duplicate and trigger change callback', async function () {
@@ -132,27 +247,29 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries}
         pageLinks=""
         renderPrebuilt={false}
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     const card = screen.getAllByTestId(/card-*/).at(0)!;
-    const withinCard = within(card!);
+    const withinCard = within(card);
     expect(withinCard.getByText('Saved query #1')).toBeInTheDocument();
 
     await userEvent.click(withinCard.getByTestId('menu-trigger'));
     await userEvent.click(withinCard.getByText('Duplicate Query'));
 
     await waitFor(() => {
-      expect(browserHistory.push).toHaveBeenCalledWith({
+      expect(router.push).toHaveBeenCalledWith({
         pathname: location.pathname,
         query: {},
       });
     });
 
     expect(duplicateMock).toHaveBeenCalled();
-    expect(queryChangeMock).toHaveBeenCalled();
   });
 
   it('can delete and trigger change callback', async function () {
@@ -164,9 +281,11 @@ describe('Discover > QueryList', function () {
         organization={organization}
         savedQueries={savedQueries}
         pageLinks=""
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     const card = screen.getAllByTestId(/card-*/).at(1);
@@ -174,10 +293,6 @@ describe('Discover > QueryList', function () {
 
     await userEvent.click(withinCard.getByTestId('menu-trigger'));
     await userEvent.click(withinCard.getByText('Delete Query'));
-
-    await waitFor(() => {
-      expect(queryChangeMock).toHaveBeenCalled();
-    });
 
     expect(deleteMock).toHaveBeenCalled();
   });
@@ -191,10 +306,12 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries}
         pageLinks=""
         renderPrebuilt={false}
-        onQueryChange={queryChangeMock}
         location={location}
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     await userEvent.click(screen.getAllByTestId(/card-*/).at(0)!);
@@ -213,23 +330,24 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries.slice(1)}
         renderPrebuilt={false}
         pageLinks=""
-        onQueryChange={queryChangeMock}
         location={location}
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     const card = screen.getAllByTestId(/card-*/).at(0)!;
-    const withinCard = within(card!);
+    const withinCard = within(card);
 
     await userEvent.click(withinCard.getByTestId('menu-trigger'));
     await userEvent.click(withinCard.getByText('Delete Query'));
 
     expect(deleteMock).toHaveBeenCalled();
-    expect(queryChangeMock).not.toHaveBeenCalled();
 
     await waitFor(() => {
-      expect(browserHistory.push).toHaveBeenCalledWith({
+      expect(router.push).toHaveBeenCalledWith({
         pathname: location.pathname,
         query: {cursor: undefined, statsPeriod: '14d'},
       });
@@ -248,14 +366,16 @@ describe('Discover > QueryList', function () {
         organization={featuredOrganization}
         savedQueries={savedQueries.slice(1)}
         pageLinks=""
-        onQueryChange={queryChangeMock}
         renderPrebuilt={false}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     const card = screen.getAllByTestId(/card-*/).at(0)!;
-    const withinCard = within(card!);
+    const withinCard = within(card);
 
     await userEvent.click(withinCard.getByTestId('menu-trigger'));
 
@@ -280,13 +400,15 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries.slice(1)}
         pageLinks=""
         renderPrebuilt={false}
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     const card = screen.getAllByTestId(/card-*/).at(0)!;
-    const withinCard = within(card!);
+    const withinCard = within(card);
 
     await userEvent.click(withinCard.getByTestId('menu-trigger'));
 
@@ -308,7 +430,7 @@ describe('Discover > QueryList', function () {
     });
     const yAxis = ['count()', 'failure_count()'];
     const savedQueryWithMultiYAxis = {
-      ...savedQueries.slice(1)[0],
+      ...savedQueries.slice(1)[0]!,
       yAxis,
     };
 
@@ -320,9 +442,11 @@ describe('Discover > QueryList', function () {
         savedQueries={[savedQueryWithMultiYAxis]}
         pageLinks=""
         renderPrebuilt={false}
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     const chart = await screen.findByTestId('area-chart');
@@ -346,9 +470,11 @@ describe('Discover > QueryList', function () {
         savedQueries={savedQueries.slice(1)}
         renderPrebuilt={false}
         pageLinks=""
-        onQueryChange={queryChangeMock}
         location={location}
-      />
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
     );
 
     await userEvent.click(screen.getByTestId('menu-trigger'));
@@ -381,19 +507,25 @@ describe('Discover > QueryList', function () {
             }),
           ]}
           pageLinks=""
-          onQueryChange={queryChangeMock}
           location={location}
-        />
+        />,
+        {
+          deprecatedRouterMocks: true,
+        }
       );
 
       const contextMenu = await screen.findByTestId('menu-trigger');
       expect(contextMenu).toBeInTheDocument();
 
-      expect(screen.queryByTestId('add-to-dashboard')).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Add to Dashboard'})
+      ).not.toBeInTheDocument();
 
       await userEvent.click(contextMenu);
 
-      const addToDashboardMenuItem = await screen.findByTestId('add-to-dashboard');
+      const addToDashboardMenuItem = await screen.findByRole('menuitemradio', {
+        name: 'Add to Dashboard',
+      });
 
       await userEvent.click(addToDashboardMenuItem);
 
@@ -401,28 +533,22 @@ describe('Discover > QueryList', function () {
         expect(openAddToDashboardModal).toHaveBeenCalledWith(
           expect.objectContaining({
             widget: {
-              title: 'Saved query #1',
-              displayType: DisplayType.AREA,
+              displayType: 'area',
+              interval: undefined,
               limit: 5,
               queries: [
                 {
                   aggregates: ['count()'],
                   columns: ['test'],
                   conditions: '',
-                  fields: ['test', 'count()', 'count()'],
+                  fields: ['test'],
                   name: '',
                   orderby: 'test',
                 },
               ],
+              title: 'Saved query #1',
+              widgetType: 'transaction-like',
             },
-            widgetAsQueryParams: expect.objectContaining({
-              defaultTableColumns: ['test', 'count()'],
-              defaultTitle: 'Saved query #1',
-              defaultWidgetQuery:
-                'name=&aggregates=count()&columns=test&fields=test%2Ccount()%2Ccount()&conditions=&orderby=test',
-              displayType: DisplayType.AREA,
-              source: DashboardWidgetSource.DISCOVERV2,
-            }),
           })
         );
       });
@@ -444,22 +570,29 @@ describe('Discover > QueryList', function () {
               orderby: 'count()',
               fields: ['test', 'count()'],
               yAxis: ['count()'],
+              queryDataset: SavedQueryDatasets.TRANSACTIONS,
             }),
           ]}
           pageLinks=""
-          onQueryChange={queryChangeMock}
           location={location}
-        />
+        />,
+        {
+          deprecatedRouterMocks: true,
+        }
       );
 
       const contextMenu = await screen.findByTestId('menu-trigger');
       expect(contextMenu).toBeInTheDocument();
 
-      expect(screen.queryByTestId('add-to-dashboard')).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Add to Dashboard'})
+      ).not.toBeInTheDocument();
 
       await userEvent.click(contextMenu);
 
-      const addToDashboardMenuItem = await screen.findByTestId('add-to-dashboard');
+      const addToDashboardMenuItem = await screen.findByRole('menuitemradio', {
+        name: 'Add to Dashboard',
+      });
 
       await userEvent.click(addToDashboardMenuItem);
 
@@ -467,32 +600,92 @@ describe('Discover > QueryList', function () {
         expect(openAddToDashboardModal).toHaveBeenCalledWith(
           expect.objectContaining({
             widget: {
-              title: 'Saved query #1',
-              displayType: DisplayType.LINE,
+              displayType: 'area',
+              interval: undefined,
+              limit: undefined,
               queries: [
                 {
                   aggregates: ['count()'],
                   columns: [],
                   conditions: '',
-                  fields: ['count()'],
+                  fields: [],
                   name: '',
-                  // Orderby gets dropped because ordering only applies to
-                  // Top-N and tables
                   orderby: '',
                 },
               ],
+              title: 'Saved query #1',
+              widgetType: 'transaction-like',
             },
-            widgetAsQueryParams: expect.objectContaining({
-              defaultTableColumns: ['test', 'count()'],
-              defaultTitle: 'Saved query #1',
-              defaultWidgetQuery:
-                'name=&aggregates=count()&columns=&fields=count()&conditions=&orderby=',
-              displayType: DisplayType.LINE,
-              source: DashboardWidgetSource.DISCOVERV2,
-            }),
           })
         );
       });
+    });
+  });
+
+  it('passes dataset to open modal', async function () {
+    const featuredOrganization = OrganizationFixture({
+      features: ['dashboards-edit'],
+    });
+    render(
+      <QueryList
+        savedQuerySearchQuery=""
+        router={RouterFixture()}
+        renderPrebuilt={false}
+        organization={featuredOrganization}
+        savedQueries={[
+          DiscoverSavedQueryFixture({
+            display: DisplayModes.DEFAULT,
+            orderby: 'count()',
+            fields: ['test', 'count()'],
+            yAxis: ['count()'],
+            queryDataset: SavedQueryDatasets.TRANSACTIONS,
+          }),
+        ]}
+        pageLinks=""
+        location={location}
+      />,
+      {
+        deprecatedRouterMocks: true,
+      }
+    );
+
+    const contextMenu = await screen.findByTestId('menu-trigger');
+    expect(contextMenu).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Add to Dashboard'})
+    ).not.toBeInTheDocument();
+
+    await userEvent.click(contextMenu);
+
+    const addToDashboardMenuItem = await screen.findByRole('menuitemradio', {
+      name: 'Add to Dashboard',
+    });
+
+    await userEvent.click(addToDashboardMenuItem);
+
+    await waitFor(() => {
+      expect(openAddToDashboardModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          widget: {
+            displayType: 'area',
+            interval: undefined,
+            limit: undefined,
+            queries: [
+              {
+                aggregates: ['count()'],
+                columns: [],
+                conditions: '',
+                fields: [],
+                name: '',
+                orderby: '',
+              },
+            ],
+            title: 'Saved query #1',
+            widgetType: 'transaction-like',
+          },
+        })
+      );
     });
   });
 });

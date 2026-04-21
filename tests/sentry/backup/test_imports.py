@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import orjson
 import pytest
 import urllib3.exceptions
 from cryptography.fernet import Fernet
@@ -31,21 +32,19 @@ from sentry.backup.imports import (
     import_in_user_scope,
 )
 from sentry.backup.scopes import ExportScope, ImportScope, RelocationScope
+from sentry.backup.services.import_export.model import RpcImportErrorKind
 from sentry.models.apitoken import DEFAULT_EXPIRATION, ApiToken, generate_token
-from sentry.models.authenticator import Authenticator
-from sentry.models.email import Email
 from sentry.models.importchunk import (
     ControlImportChunk,
     ControlImportChunkReplica,
     RegionImportChunk,
 )
-from sentry.models.lostpasswordhash import LostPasswordHash
 from sentry.models.options.option import ControlOption, Option
 from sentry.models.options.project_option import ProjectOption
-from sentry.models.options.user_option import UserOption
-from sentry.models.organization import Organization
+from sentry.models.organization import Organization, OrganizationStatus
 from sentry.models.organizationmapping import OrganizationMapping
 from sentry.models.organizationmember import OrganizationMember
+from sentry.models.organizationmemberinvite import OrganizationMemberInvite
 from sentry.models.organizationmembermapping import OrganizationMemberMapping
 from sentry.models.organizationslugreservation import (
     OrganizationSlugReservation,
@@ -57,14 +56,8 @@ from sentry.models.projectkey import ProjectKey
 from sentry.models.relay import Relay, RelayUsage
 from sentry.models.savedsearch import SavedSearch, Visibility
 from sentry.models.team import Team
-from sentry.models.user import User
-from sentry.models.useremail import UserEmail
-from sentry.models.userip import UserIP
-from sentry.models.userpermission import UserPermission
-from sentry.models.userrole import UserRole, UserRoleUser
 from sentry.monitors.models import Monitor
 from sentry.receivers import create_default_projects
-from sentry.services.hybrid_cloud.import_export.model import RpcImportErrorKind
 from sentry.silo.base import SiloMode
 from sentry.snuba.models import QuerySubscription, SnubaQuery
 from sentry.testutils.cases import TestCase
@@ -72,7 +65,7 @@ from sentry.testutils.factories import get_fixture_path
 from sentry.testutils.helpers import override_options
 from sentry.testutils.helpers.backups import (
     NOOP_PRINTER,
-    BackupTestCase,
+    BackupTransactionTestCase,
     clear_database,
     export_to_file,
     generate_rsa_key_pair,
@@ -80,7 +73,15 @@ from sentry.testutils.helpers.backups import (
 )
 from sentry.testutils.hybrid_cloud import use_split_dbs
 from sentry.testutils.silo import assume_test_silo_mode
-from sentry.utils import json
+from sentry.users.models.authenticator import Authenticator
+from sentry.users.models.email import Email
+from sentry.users.models.lostpasswordhash import LostPasswordHash
+from sentry.users.models.user import User
+from sentry.users.models.user_option import UserOption
+from sentry.users.models.useremail import UserEmail
+from sentry.users.models.userip import UserIP
+from sentry.users.models.userpermission import UserPermission
+from sentry.users.models.userrole import UserRole, UserRoleUser
 from tests.sentry.backup import (
     expect_models,
     get_matching_exportable_models,
@@ -88,7 +89,7 @@ from tests.sentry.backup import (
 )
 
 
-class ImportTestCase(BackupTestCase):
+class ImportTestCase(BackupTransactionTestCase):
     def export_to_tmp_file_and_clear_database(self, tmp_dir) -> Path:
         tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
         export_to_file(tmp_path, ExportScope.Global)
@@ -343,12 +344,9 @@ class SanitizationTests(ImportTestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             self.create_user("min_user")
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
-                json.dump(
-                    self.sort_in_memory_json(models),
-                    tmp_file,
-                )
+                tmp_file.write(orjson.dumps(self.sort_in_memory_json(models)))
 
             # Import twice, to check that new suffixes are assigned both times.
             with open(tmp_path, "rb") as tmp_file:
@@ -371,14 +369,14 @@ class SanitizationTests(ImportTestCase):
     def test_bad_invalid_user(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Modify all username to be longer than 128 characters.
                 for model in models:
                     if model["model"] == "sentry.user":
                         model["fields"]["username"] = "x" * 129
-                json.dump(models, tmp_file)
+                tmp_file.write(orjson.dumps(models))
 
             with open(tmp_path, "rb") as tmp_file:
                 with pytest.raises(ImportingError) as err:
@@ -387,7 +385,7 @@ class SanitizationTests(ImportTestCase):
                 assert err.value.context.get_kind() == RpcImportErrorKind.ValidationError
                 assert err.value.context.on.model == "sentry.user"
 
-    @patch("sentry.models.userip.geo_by_addr")
+    @patch("sentry.users.models.userip.geo_by_addr")
     def test_good_regional_user_ip_in_global_scope(self, mock_geo_by_addr):
         mock_geo_by_addr.return_value = {
             "country_code": "US",
@@ -397,14 +395,14 @@ class SanitizationTests(ImportTestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Modify the UserIP to be in California, USA.
                 for model in models:
                     if model["model"] == "sentry.userip":
                         model["fields"]["ip_address"] = "8.8.8.8"
-                json.dump(models, tmp_file)
+                tmp_file.write(orjson.dumps(models))
 
             with open(tmp_path, "rb") as tmp_file:
                 import_in_global_scope(tmp_file, printer=NOOP_PRINTER)
@@ -424,7 +422,7 @@ class SanitizationTests(ImportTestCase):
             ).exists()
 
     # Regression test for getsentry/self-hosted#2468.
-    @patch("sentry.models.userip.geo_by_addr")
+    @patch("sentry.users.models.userip.geo_by_addr")
     def test_good_multiple_user_ips_per_user_in_global_scope(self, mock_geo_by_addr):
         mock_geo_by_addr.return_value = {
             "country_code": "US",
@@ -434,7 +432,7 @@ class SanitizationTests(ImportTestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Modify the UserIP to be in California, USA.
@@ -488,7 +486,7 @@ class SanitizationTests(ImportTestCase):
                     }
                 )
 
-                json.dump(self.sort_in_memory_json(models), tmp_file)
+                tmp_file.write(orjson.dumps(self.sort_in_memory_json(models)))
 
             with open(tmp_path, "rb") as tmp_file:
                 import_in_global_scope(tmp_file, printer=NOOP_PRINTER)
@@ -504,14 +502,14 @@ class SanitizationTests(ImportTestCase):
     def test_bad_invalid_user_ip(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Modify the IP address to be in invalid.
                 for m in models:
                     if m["model"] == "sentry.userip":
                         m["fields"]["ip_address"] = "0.1.2.3.4.5.6.7.8.9.abc.def"
-                json.dump(list(models), tmp_file)
+                tmp_file.write(orjson.dumps(list(models)))
 
             with open(tmp_path, "rb") as tmp_file:
                 with pytest.raises(ImportingError) as err:
@@ -524,7 +522,7 @@ class SanitizationTests(ImportTestCase):
     def test_good_multiple_useremails_per_user_in_user_scope(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Add two copies (1 verified, 1 not) of the same `UserEmail` - so the user now has 3
@@ -556,7 +554,7 @@ class SanitizationTests(ImportTestCase):
                     }
                 )
 
-                json.dump(self.sort_in_memory_json(models), tmp_file)
+                tmp_file.write(orjson.dumps(self.sort_in_memory_json(models)))
 
             with open(tmp_path, "rb") as tmp_file:
                 import_in_user_scope(tmp_file, printer=NOOP_PRINTER)
@@ -576,7 +574,7 @@ class SanitizationTests(ImportTestCase):
     def test_good_multiple_useremails_per_user_in_global_scope(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Add two copies (1 verified, 1 not) of the same `UserEmail` - so the user now has 3
@@ -608,7 +606,7 @@ class SanitizationTests(ImportTestCase):
                     }
                 )
 
-                json.dump(self.sort_in_memory_json(models), tmp_file)
+                tmp_file.write(orjson.dumps(self.sort_in_memory_json(models)))
 
             with open(tmp_path, "rb") as tmp_file:
                 import_in_global_scope(tmp_file, printer=NOOP_PRINTER)
@@ -627,14 +625,14 @@ class SanitizationTests(ImportTestCase):
     def test_bad_invalid_user_option(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w+") as tmp_file:
+            with open(tmp_path, "wb+") as tmp_file:
                 models = self.json_of_exhaustive_user_with_minimum_privileges()
 
                 # Modify the `timezone` option to be in invalid.
                 for m in models:
                     if m["model"] == "sentry.useroption" and m["fields"]["key"] == "timezone":
                         m["fields"]["value"] = '"MiddleEarth/Gondor"'
-                json.dump(list(models), tmp_file)
+                tmp_file.write(orjson.dumps(list(models)))
 
             with open(tmp_path, "rb") as tmp_file:
                 with pytest.raises(ImportingError) as err:
@@ -690,15 +688,12 @@ class SignalingTests(ImportTestCase):
 
         assert OrganizationMember.objects.count() == 3
 
-        # The exhaustive org has 2 projects which automatically get 1 key and 3 options each.
-        assert Project.objects.count() == 2
+        # The exhaustive org has 1 project which automatically gets 1 key and 3 options.
+        assert Project.objects.count() == 1
         assert Project.objects.filter(name="project-some-org").exists()
-        assert Project.objects.filter(name="other-project-some-org").exists()
 
-        assert ProjectKey.objects.count() == 2
-        assert ProjectOption.objects.count() == 6
-        assert ProjectOption.objects.filter(key="sentry:relay-rev").exists()
-        assert ProjectOption.objects.filter(key="sentry:relay-rev-lastchange").exists()
+        assert ProjectKey.objects.count() == 1
+        assert ProjectOption.objects.count() == 1
         assert ProjectOption.objects.filter(key="sentry:option-epoch").exists()
 
         with assume_test_silo_mode(SiloMode.CONTROL):
@@ -856,8 +851,8 @@ class DatabaseResetTests(ImportTestCase):
     def import_empty_backup_file(self, import_fn):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_empty_file_path = tmp_dir + "empty_backup.json"
-            with open(tmp_empty_file_path, "w") as tmp_file:
-                json.dump([], tmp_file)
+            with open(tmp_empty_file_path, "wb") as tmp_file:
+                tmp_file.write(orjson.dumps([]))
             with open(tmp_empty_file_path, "rb") as empty_backup_json:
                 import_fn(empty_backup_json, printer=NOOP_PRINTER)
 
@@ -952,15 +947,15 @@ class DecryptionTests(ImportTestCase):
         with open(tmp_pub_key_path, "wb") as f:
             f.write(pub_key_pem)
 
-        with open(good_file_path) as f:
-            json_data = json.load(f)
+        with open(good_file_path, "rb") as f:
+            json_data = orjson.loads(f.read())
 
         tmp_tarball_path = Path(tmp_dir).joinpath("input.tar")
         with open(tmp_tarball_path, "wb") as i, open(tmp_pub_key_path, "rb") as p:
             pem = p.read()
             data_encryption_key = Fernet.generate_key()
             backup_encryptor = Fernet(data_encryption_key)
-            encrypted_json_export = backup_encryptor.encrypt(json.dumps(json_data).encode("utf-8"))
+            encrypted_json_export = backup_encryptor.encrypt(orjson.dumps(json_data))
 
             dek_encryption_key = serialization.load_pem_public_key(pem, default_backend())
             sha256 = hashes.SHA256()
@@ -1409,7 +1404,28 @@ class CollisionTests(ImportTestCase):
                 )
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
+
+    @expect_models(COLLISION_TESTED, OrganizationMemberInvite)
+    def test_colliding_member_invite_token(self, expected_models: list[type[Model]]):
+        org = self.create_organization(name="some-org")
+        invite = self.create_member_invite(
+            organization=org, email="user@example.com", token=generate_token()
+        )
+        assert OrganizationMemberInvite.objects.count() == 1
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
+
+            with open(tmp_path, "rb") as tmp_file:
+                import_in_organization_scope(tmp_file, printer=NOOP_PRINTER)
+            assert OrganizationMemberInvite.objects.count() == 1
+            assert OrganizationMemberInvite.objects.filter(
+                organization__slug=org.slug, email="user@example.com", token=invite.token
+            ).exists()
+
+            with open(tmp_path, "rb") as tmp_file:
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Monitor)
     def test_colliding_monitor(self, expected_models: list[type[Model]]):
@@ -1419,7 +1435,7 @@ class CollisionTests(ImportTestCase):
 
         # Take note of a `Monitor` that was created by the exhaustive organization - this is the
         # one we'll be importing.
-        colliding = Monitor.objects.filter().first()
+        colliding = Monitor.objects.get()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
@@ -1440,7 +1456,7 @@ class CollisionTests(ImportTestCase):
             assert Monitor.objects.filter(guid=colliding.guid).count() == 1
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, OrgAuthToken)
     def test_colliding_org_auth_token(self, expected_models: list[type[Model]]):
@@ -1452,16 +1468,18 @@ class CollisionTests(ImportTestCase):
         # Take note of the `OrgAuthToken` that was created by the exhaustive organization - this is
         # the one we'll be importing.
         with assume_test_silo_mode(SiloMode.CONTROL):
-            colliding = OrgAuthToken.objects.filter().first()
+            colliding = OrgAuthToken.objects.get()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
 
             # After exporting and clearing the database, insert a copy of the same `OrgAuthToken` as
             # the one found in the import.
+            new_user = self.create_user("new")
             org = self.create_organization()
 
             with assume_test_silo_mode(SiloMode.CONTROL):
+                colliding.created_by = new_user
                 colliding.organization_id = org.id
                 colliding.project_last_used_id = self.create_project(organization=org).id
                 colliding.save()
@@ -1489,7 +1507,7 @@ class CollisionTests(ImportTestCase):
                 )
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, ProjectKey)
     def test_colliding_project_key(self, expected_models: list[type[Model]]):
@@ -1500,7 +1518,7 @@ class CollisionTests(ImportTestCase):
 
         # Take note of a `ProjectKey` that was created by the exhaustive organization - this is the
         # one we'll be importing.
-        colliding = ProjectKey.objects.filter().first()
+        colliding = ProjectKey.objects.all()[0]
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
@@ -1517,12 +1535,12 @@ class CollisionTests(ImportTestCase):
             with open(tmp_path, "rb") as tmp_file:
                 import_in_organization_scope(tmp_file, printer=NOOP_PRINTER)
 
-            assert ProjectKey.objects.count() == 4
+            assert ProjectKey.objects.count() == 3
             assert ProjectKey.objects.filter(public_key=colliding.public_key).count() == 1
             assert ProjectKey.objects.filter(secret_key=colliding.secret_key).count() == 1
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @pytest.mark.xfail(
         not use_split_dbs(),
@@ -1542,10 +1560,10 @@ class CollisionTests(ImportTestCase):
 
             # Take note of the `QuerySubscription` that was created by the exhaustive organization -
             # this is the one we'll be importing.
-            colliding_snuba_query = SnubaQuery.objects.all().first()
-            colliding_query_subscription = QuerySubscription.objects.filter(
+            colliding_snuba_query = SnubaQuery.objects.all()[0]
+            colliding_query_subscription = QuerySubscription.objects.get(
                 snuba_query=colliding_snuba_query
-            ).first()
+            )
 
             with tempfile.TemporaryDirectory() as tmp_dir:
                 tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
@@ -1579,7 +1597,7 @@ class CollisionTests(ImportTestCase):
                 )
 
                 with open(tmp_path, "rb") as tmp_file:
-                    verify_models_in_output(expected_models, json.load(tmp_file))
+                    verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, SavedSearch)
     def test_colliding_saved_search(self, expected_models: list[type[Model]]):
@@ -1609,7 +1627,7 @@ class CollisionTests(ImportTestCase):
             assert SavedSearch.objects.count() == 1
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, ControlOption, Option, Relay, RelayUsage, UserRole)
     def test_colliding_configs_overwrite_configs_enabled_in_config_scope(
@@ -1619,16 +1637,16 @@ class CollisionTests(ImportTestCase):
         self.create_exhaustive_global_configs(owner)
 
         # Take note of the configs we want to track - this is the one we'll be importing.
-        colliding_option = Option.objects.all().first()
-        colliding_relay = Relay.objects.all().first()
-        colliding_relay_usage = RelayUsage.objects.all().first()
+        colliding_option = Option.objects.get()
+        colliding_relay = Relay.objects.get()
+        colliding_relay_usage = RelayUsage.objects.get()
 
         old_relay_public_key = colliding_relay.public_key
         old_relay_usage_public_key = colliding_relay_usage.public_key
 
         with assume_test_silo_mode(SiloMode.CONTROL):
-            colliding_control_option = ControlOption.objects.all().first()
-            colliding_user_role = UserRole.objects.all().first()
+            colliding_control_option = ControlOption.objects.get()
+            colliding_user_role = UserRole.objects.get()
             old_user_role_permissions = colliding_user_role.permissions
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1699,13 +1717,13 @@ class CollisionTests(ImportTestCase):
                 assert ControlOption.objects.count() == 1
                 assert ControlOption.objects.filter(value__exact="b").exists()
 
-                actual_user_role = UserRole.objects.first()
+                actual_user_role = UserRole.objects.get()
                 assert len(actual_user_role.permissions) == len(old_user_role_permissions)
                 for i, actual_permission in enumerate(actual_user_role.permissions):
                     assert actual_permission == old_user_role_permissions[i]
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, ControlOption, Option, Relay, RelayUsage, UserRole)
     def test_colliding_configs_overwrite_configs_disabled_in_config_scope(
@@ -1715,13 +1733,13 @@ class CollisionTests(ImportTestCase):
         self.create_exhaustive_global_configs(owner)
 
         # Take note of the configs we want to track - this is the one we'll be importing.
-        colliding_option = Option.objects.all().first()
-        colliding_relay = Relay.objects.all().first()
-        colliding_relay_usage = RelayUsage.objects.all().first()
+        colliding_option = Option.objects.get()
+        colliding_relay = Relay.objects.get()
+        colliding_relay_usage = RelayUsage.objects.get()
 
         with assume_test_silo_mode(SiloMode.CONTROL):
-            colliding_control_option = ControlOption.objects.all().first()
-            colliding_user_role = UserRole.objects.all().first()
+            colliding_control_option = ControlOption.objects.get()
+            colliding_user_role = UserRole.objects.get()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
@@ -1792,12 +1810,12 @@ class CollisionTests(ImportTestCase):
                 assert ControlOption.objects.filter(value__exact="z").exists()
 
                 assert UserRole.objects.count() == 1
-                actual_user_role = UserRole.objects.first()
+                actual_user_role = UserRole.objects.get()
                 assert len(actual_user_role.permissions) == 1
                 assert actual_user_role.permissions[0] == "other.admin"
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, User, UserEmail)
     def test_colliding_user_with_merging_enabled_in_user_scope(
@@ -1841,7 +1859,7 @@ class CollisionTests(ImportTestCase):
                 assert not ControlImportChunk.objects.filter(model="sentry.userpermission").exists()
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, User, UserEmail)
     def test_colliding_user_with_merging_disabled_in_user_scope(
@@ -1886,7 +1904,7 @@ class CollisionTests(ImportTestCase):
                 assert UserEmail.objects.filter(email__icontains="importing@").exists()
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, Organization, OrganizationMember, User, UserEmail)
     def test_colliding_user_with_merging_enabled_in_organization_scope(
@@ -1973,7 +1991,7 @@ class CollisionTests(ImportTestCase):
                 )
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, Organization, OrganizationMember, User, UserEmail)
     def test_colliding_user_with_merging_disabled_in_organization_scope(
@@ -2065,7 +2083,7 @@ class CollisionTests(ImportTestCase):
                 )
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, User, UserEmail, UserPermission)
     def test_colliding_user_with_merging_enabled_in_config_scope(
@@ -2113,7 +2131,7 @@ class CollisionTests(ImportTestCase):
                 assert not ControlImportChunk.objects.filter(model="sentry.userpermission").exists()
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(COLLISION_TESTED, Email, User, UserEmail, UserPermission)
     def test_colliding_user_with_merging_disabled_in_config_scope(
@@ -2161,7 +2179,7 @@ class CollisionTests(ImportTestCase):
                 assert UserEmail.objects.filter(email__icontains="importing@").exists()
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
 
 CUSTOM_IMPORT_BEHAVIOR_TESTED: set[NormalizedModelName] = set()
@@ -2177,6 +2195,34 @@ class CustomImportBehaviorTests(ImportTestCase):
     """
 
     @expect_models(CUSTOM_IMPORT_BEHAVIOR_TESTED, OrganizationMember)
+    def test_hide_organizations_import_flag(self, expected_models: list[type[Model]]):
+        owner = self.create_exhaustive_user("owner", email="owner@test.com")
+        member = self.create_exhaustive_user("member", email="member@test.com")
+        self.create_exhaustive_organization(
+            slug="test-org",
+            owner=owner,
+            member=member,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = self.export_to_tmp_file_and_clear_database(tmp_dir)
+            with open(tmp_path, "rb") as tmp_file:
+                import_in_organization_scope(
+                    tmp_file,
+                    org_filter={"test-org"},
+                    flags=ImportFlags(hide_organizations=True),
+                    printer=NOOP_PRINTER,
+                )
+
+            assert (
+                Organization.objects.get(slug="test-org").status
+                == OrganizationStatus.RELOCATION_PENDING_APPROVAL.value
+            )
+
+            with open(tmp_path, "rb") as tmp_file:
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
+
+    @expect_models(CUSTOM_IMPORT_BEHAVIOR_TESTED, OrganizationMember)
     def test_organization_member_inviter_id(self, expected_models: list[type[Model]]):
         admin = self.create_exhaustive_user("admin", email="admin@test.com", is_superuser=True)
         owner = self.create_exhaustive_user("owner", email="owner@test.com")
@@ -2185,7 +2231,7 @@ class CustomImportBehaviorTests(ImportTestCase):
             slug="test-org",
             owner=owner,
             member=member,
-            invites={
+            pending_invites={
                 admin: "invited-by-admin@test.com",
                 owner: "invited-by-owner@test.com",
             },
@@ -2195,6 +2241,9 @@ class CustomImportBehaviorTests(ImportTestCase):
         # they will not be imported if we only filter down to `test-org`. The desired outcome is
         # that the inviter is nulled out.
         for org_member in OrganizationMember.objects.filter(organization=org):
+            if OrganizationMemberInvite.objects.filter(organization_member=org_member).exists():
+                # placeholder organization member for invited member, skip
+                continue
             if not org_member.inviter_id:
                 org_member.inviter_id = admin.id
                 org_member.save()
@@ -2241,7 +2290,7 @@ class CustomImportBehaviorTests(ImportTestCase):
             ).exists()
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(CUSTOM_IMPORT_BEHAVIOR_TESTED, Project)
     def test_project_ids_retained_in_global_scope(self, expected_models: list[type[Model]]):
@@ -2272,7 +2321,7 @@ class CustomImportBehaviorTests(ImportTestCase):
             assert set(imported_proj_ids) == set(existing_proj_ids)
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
     @expect_models(CUSTOM_IMPORT_BEHAVIOR_TESTED, Project)
     def test_project_ids_reassigned_in_organization_scope(self, expected_models: list[type[Model]]):
@@ -2303,7 +2352,7 @@ class CustomImportBehaviorTests(ImportTestCase):
             assert set(imported_proj_ids).isdisjoint(set(existing_proj_ids))
 
             with open(tmp_path, "rb") as tmp_file:
-                verify_models_in_output(expected_models, json.load(tmp_file))
+                verify_models_in_output(expected_models, orjson.loads(tmp_file.read()))
 
 
 class BatchingTests(TestCase):
@@ -2314,7 +2363,7 @@ class BatchingTests(TestCase):
     def import_n_users_with_options(self, import_uuid: str, n: int) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir).joinpath(f"{self._testMethodName}.json")
-            with open(tmp_path, "w") as tmp_file:
+            with open(tmp_path, "wb") as tmp_file:
                 users = []
                 user_options = []
                 for i in range(1, n + 1):
@@ -2353,7 +2402,7 @@ class BatchingTests(TestCase):
                         }
                     )
 
-                json.dump(users + user_options, tmp_file)
+                tmp_file.write(orjson.dumps(users + user_options))
 
             with open(tmp_path, "rb") as tmp_file:
                 import_in_user_scope(

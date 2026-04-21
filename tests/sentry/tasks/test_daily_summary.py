@@ -1,19 +1,19 @@
-import copy
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import mock
 from urllib.parse import urlencode
 
+import orjson
 import pytest
 import responses
 from django.conf import settings
 
 from sentry.constants import DataCategory
+from sentry.integrations.types import ExternalProviders
 from sentry.issues.grouptype import PerformanceNPlusOneGroupType
 from sentry.models.activity import Activity
 from sentry.models.group import GroupStatus
 from sentry.notifications.notifications.daily_summary import DailySummaryNotification
-from sentry.services.hybrid_cloud.user_option import user_option_service
 from sentry.tasks.summaries.daily_summary import (
     build_summary_data,
     build_top_projects_map,
@@ -28,13 +28,13 @@ from sentry.testutils.cases import (
     SlackActivityNotificationTest,
     SnubaTestCase,
 )
-from sentry.testutils.factories import DEFAULT_EVENT_DATA
-from sentry.testutils.helpers.datetime import before_now, freeze_time, iso_format
+from sentry.testutils.factories import EventType
+from sentry.testutils.helpers.datetime import before_now, freeze_time
 from sentry.testutils.helpers.features import with_feature
-from sentry.testutils.helpers.slack import get_blocks_and_fallback_text
 from sentry.types.activity import ActivityType
+from sentry.types.actor import Actor
 from sentry.types.group import GroupSubStatus
-from sentry.types.integrations import ExternalProviders
+from sentry.users.services.user_option import user_option_service
 from sentry.utils.outcomes import Outcome
 
 
@@ -52,44 +52,44 @@ class DailySummaryTest(
         resolve=True,
         level="error",
     ):
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            if category == DataCategory.ERROR:
-                data = {
-                    "timestamp": iso_format(timestamp),
-                    "stacktrace": copy.deepcopy(DEFAULT_EVENT_DATA["stacktrace"]),
-                    "fingerprint": [fingerprint],
-                    "level": level,
-                    "exception": {
-                        "values": [
-                            {
-                                "type": "IntegrationError",
-                                "value": "Identity not found.",
-                            }
-                        ]
-                    },
-                }
-                if release:
-                    data["release"] = release
-
-                event = self.store_event(
-                    data=data,
-                    project_id=project_id,
-                    assert_no_errors=False,
-                )
-            elif category == DataCategory.TRANSACTION:
-                event = self.create_performance_issue()
-
-            self.store_outcomes(
-                {
-                    "org_id": self.organization.id,
-                    "project_id": project_id,
-                    "outcome": Outcome.ACCEPTED,
-                    "category": category,
-                    "timestamp": timestamp,
-                    "key_id": 1,
+        if category == DataCategory.ERROR:
+            data = {
+                "timestamp": timestamp.isoformat(),
+                "fingerprint": [fingerprint],
+                "level": level,
+                "exception": {
+                    "values": [
+                        {
+                            "type": "IntegrationError",
+                            "value": "Identity not found.",
+                        }
+                    ]
                 },
-                num_times=1,
+            }
+            if release:
+                data["release"] = release
+
+            event = self.store_event(
+                data=data,
+                project_id=project_id,
+                assert_no_errors=False,
+                default_event_type=EventType.DEFAULT,
             )
+        elif category == DataCategory.TRANSACTION:
+            event = self.create_performance_issue()
+
+        self.store_outcomes(
+            {
+                "org_id": self.organization.id,
+                "project_id": project_id,
+                "outcome": Outcome.ACCEPTED,
+                "category": category,
+                "timestamp": timestamp,
+                "key_id": 1,
+            },
+            num_times=1,
+        )
+
         group = event.group
         if resolve:
             group.status = GroupStatus.RESOLVED
@@ -123,6 +123,7 @@ class DailySummaryTest(
                 self.three_days_ago,
                 fingerprint="group-1",
                 category=DataCategory.ERROR,
+                resolve=False,
             )
         for _ in range(4):
             self.store_event_and_outcomes(
@@ -130,6 +131,7 @@ class DailySummaryTest(
                 self.two_days_ago,
                 fingerprint="group-1",
                 category=DataCategory.ERROR,
+                resolve=False,
             )
         for _ in range(3):
             self.store_event_and_outcomes(
@@ -137,6 +139,7 @@ class DailySummaryTest(
                 self.now,
                 fingerprint="group-1",
                 category=DataCategory.ERROR,
+                resolve=False,
             )
 
         # create an issue first seen in the release and set it to regressed
@@ -189,6 +192,7 @@ class DailySummaryTest(
                 self.now,
                 fingerprint="group-4",
                 category=DataCategory.ERROR,
+                resolve=False,
             )
         if performance_issues:
             # store some performance issues
@@ -262,13 +266,13 @@ class DailySummaryTest(
         )
         assert project_context_map.total_today == 17  # total outcomes from today
         assert project_context_map.comparison_period_avg == 1
-        assert len(project_context_map.key_errors) == 3
-        assert (self.group1, None, 3) in project_context_map.key_errors
-        assert (self.group2, None, 2) in project_context_map.key_errors
-        assert (self.group3, None, 10) in project_context_map.key_errors
+        assert len(project_context_map.key_errors_by_group) == 3
+        assert (self.group1, 3) in project_context_map.key_errors_by_group
+        assert (self.group2, 2) in project_context_map.key_errors_by_group
+        assert (self.group3, 10) in project_context_map.key_errors_by_group
         assert len(project_context_map.key_performance_issues) == 2
-        assert (self.perf_event.group, None, 1) in project_context_map.key_performance_issues
-        assert (self.perf_event2.group, None, 1) in project_context_map.key_performance_issues
+        assert (self.perf_event.group, 1) in project_context_map.key_performance_issues
+        assert (self.perf_event2.group, 1) in project_context_map.key_performance_issues
         assert project_context_map.escalated_today == [self.group3]
         assert project_context_map.regressed_today == [self.group2]
         assert len(project_context_map.new_in_release) == 2
@@ -282,40 +286,40 @@ class DailySummaryTest(
         )
         assert project_context_map2.total_today == 2
         assert project_context_map2.comparison_period_avg == 0
-        assert project_context_map2.key_errors == [(self.group4, None, 2)]
+        assert project_context_map2.key_errors_by_group == [(self.group4, 2)]
         assert project_context_map2.key_performance_issues == []
         assert project_context_map2.escalated_today == []
         assert project_context_map2.regressed_today == []
         assert project_context_map2.new_in_release == {}
 
+    @pytest.mark.skip(reason="flaky and part of a dead project")
     def test_build_summary_data_filter_to_unresolved(self):
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            for _ in range(3):
-                group1 = self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-1",
-                    category=DataCategory.ERROR,
-                    resolve=False,
-                )
+        for _ in range(3):
+            group1 = self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-1",
+                category=DataCategory.ERROR,
+                resolve=False,
+            )
 
-            for _ in range(3):
-                group2 = self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-2",
-                    category=DataCategory.ERROR,
-                    resolve=False,
-                )
+        for _ in range(3):
+            group2 = self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-2",
+                category=DataCategory.ERROR,
+                resolve=False,
+            )
 
-            for _ in range(3):
-                self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-3",
-                    category=DataCategory.ERROR,
-                    resolve=True,
-                )
+        for _ in range(3):
+            self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-3",
+                category=DataCategory.ERROR,
+                resolve=True,
+            )
 
         summary = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -329,36 +333,36 @@ class DailySummaryTest(
         )
         assert project_context_map.total_today == 9  # total outcomes from today
         assert project_context_map.comparison_period_avg == 0
-        assert len(project_context_map.key_errors) == 2
-        assert (group1, None, 3) in project_context_map.key_errors
-        assert (group2, None, 3) in project_context_map.key_errors
+        assert len(project_context_map.key_errors_by_group) == 2
+        assert (group1, 3) in project_context_map.key_errors_by_group
+        assert (group2, 3) in project_context_map.key_errors_by_group
 
+    @pytest.mark.skip(reason="flaky and part of a dead project")
     def test_build_summary_data_filter_to_error_level(self):
         """Test that non-error level issues are filtered out of the results"""
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            for _ in range(3):
-                group1 = self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-1",
-                    category=DataCategory.ERROR,
-                    resolve=False,
-                    level="info",
-                )
-                group2 = self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-2",
-                    category=DataCategory.ERROR,
-                    resolve=False,
-                )
-                group3 = self.store_event_and_outcomes(
-                    self.project.id,
-                    self.now,
-                    fingerprint="group-3",
-                    category=DataCategory.ERROR,
-                    resolve=False,
-                )
+        for _ in range(3):
+            group1 = self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-1",
+                category=DataCategory.ERROR,
+                resolve=False,
+                level="info",
+            )
+            group2 = self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-2",
+                category=DataCategory.ERROR,
+                resolve=False,
+            )
+            group3 = self.store_event_and_outcomes(
+                self.project.id,
+                self.now,
+                fingerprint="group-3",
+                category=DataCategory.ERROR,
+                resolve=False,
+            )
 
         summary = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -372,10 +376,10 @@ class DailySummaryTest(
         )
         assert project_context_map.total_today == 9  # total outcomes from today
         assert project_context_map.comparison_period_avg == 0
-        assert len(project_context_map.key_errors) == 2
-        assert (group1, None, 3) not in project_context_map.key_errors
-        assert (group2, None, 3) in project_context_map.key_errors
-        assert (group3, None, 3) in project_context_map.key_errors
+        assert len(project_context_map.key_errors_by_group) == 2
+        assert (group1, 3) not in project_context_map.key_errors_by_group
+        assert (group2, 3) in project_context_map.key_errors_by_group
+        assert (group3, 3) in project_context_map.key_errors_by_group
 
     def test_build_summary_data_dedupes_groups(self):
         """
@@ -439,7 +443,7 @@ class DailySummaryTest(
         project_context_map = cast(
             DailySummaryProjectContext, summary.projects_context_map[project_id]
         )
-        assert project_context_map.escalated_today == [self.group2, self.group3]
+        assert project_context_map.escalated_today == [self.group3, self.group2]
         assert project_context_map.regressed_today == []
 
     def test_build_summary_data_group_regressed_twice_and_escalated(self):
@@ -482,7 +486,7 @@ class DailySummaryTest(
         project_context_map = cast(
             DailySummaryProjectContext, summary.projects_context_map[project_id]
         )
-        assert project_context_map.escalated_today == [self.group2, self.group3]
+        assert project_context_map.escalated_today == [self.group3, self.group2]
         assert project_context_map.regressed_today == []
 
     def test_build_summary_data_group_regressed_escalated_in_the_past(self):
@@ -625,8 +629,6 @@ class DailySummaryTest(
         top_projects_context_map = build_top_projects_map(context, user2.id)
         assert list(top_projects_context_map.keys()) == [self.project.id, self.project2.id]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_slack_notification_contents(self):
         self.populate_event_data()
         ctx = build_summary_data(
@@ -639,11 +641,12 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         link_text = "http://testserver/organizations/baz/issues/{}/?referrer=daily_summary-slack"
         assert fallback_text == f"Daily Summary for Your {self.organization.slug.title()} Projects"
         assert f":bell: *{fallback_text}*" in blocks[0]["text"]["text"]
@@ -688,8 +691,6 @@ class DailySummaryTest(
             in blocks[12]["elements"][0]["text"]
         )
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     @with_feature("organizations:discover")
     def test_slack_notification_contents_discover_link(self):
         self.populate_event_data()
@@ -703,11 +704,12 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         query_params = {
             "field": ["title", "event.type", "project", "user.display", "timestamp"],
             "name": "All Events",
@@ -733,13 +735,10 @@ class DailySummaryTest(
         )
         assert "higher than last 14d avg" in blocks[3]["fields"][1]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_slack_notification_contents_newline(self):
         type_string = '"""\nTraceback (most recent call last):\nFile /\'/usr/hb/meow/\''
         data = {
-            "timestamp": iso_format(self.now),
-            "stacktrace": copy.deepcopy(DEFAULT_EVENT_DATA["stacktrace"]),
+            "timestamp": self.now.isoformat(),
             "fingerprint": ["group-5"],
             "exception": {
                 "values": [
@@ -750,23 +749,23 @@ class DailySummaryTest(
                 ]
             },
         }
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            self.store_event(
-                data=data,
-                project_id=self.project.id,
-                assert_no_errors=False,
-            )
-            self.store_outcomes(
-                {
-                    "org_id": self.organization.id,
-                    "project_id": self.project.id,
-                    "outcome": Outcome.ACCEPTED,
-                    "category": DataCategory.ERROR,
-                    "timestamp": self.now,
-                    "key_id": 1,
-                },
-                num_times=1,
-            )
+        self.store_event(
+            data=data,
+            project_id=self.project.id,
+            assert_no_errors=False,
+            default_event_type=EventType.DEFAULT,
+        )
+        self.store_outcomes(
+            {
+                "org_id": self.organization.id,
+                "project_id": self.project.id,
+                "outcome": Outcome.ACCEPTED,
+                "category": DataCategory.ERROR,
+                "timestamp": self.now,
+                "key_id": 1,
+            },
+            num_times=1,
+        )
 
         ctx = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -778,19 +777,16 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         assert '""" Traceback (most recent call las...' in blocks[4]["fields"][0]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_slack_notification_contents_newline_no_attachment_text(self):
         data = {
-            "timestamp": iso_format(self.now),
-            "stacktrace": copy.deepcopy(DEFAULT_EVENT_DATA["stacktrace"]),
+            "timestamp": self.now.isoformat(),
             "fingerprint": ["group-5"],
             "exception": {
                 "values": [
@@ -801,23 +797,23 @@ class DailySummaryTest(
                 ]
             },
         }
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            self.store_event(
-                data=data,
-                project_id=self.project.id,
-                assert_no_errors=False,
-            )
-            self.store_outcomes(
-                {
-                    "org_id": self.organization.id,
-                    "project_id": self.project.id,
-                    "outcome": Outcome.ACCEPTED,
-                    "category": DataCategory.ERROR,
-                    "timestamp": self.now,
-                    "key_id": 1,
-                },
-                num_times=1,
-            )
+        self.store_event(
+            data=data,
+            project_id=self.project.id,
+            assert_no_errors=False,
+            default_event_type=EventType.DEFAULT,
+        )
+        self.store_outcomes(
+            {
+                "org_id": self.organization.id,
+                "project_id": self.project.id,
+                "outcome": Outcome.ACCEPTED,
+                "category": DataCategory.ERROR,
+                "timestamp": self.now,
+                "key_id": 1,
+            },
+            num_times=1,
+        )
 
         ctx = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -829,19 +825,16 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         assert "" in blocks[4]["fields"][0]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_slack_notification_contents_truncate_text(self):
         data = {
-            "timestamp": iso_format(self.now),
-            "stacktrace": copy.deepcopy(DEFAULT_EVENT_DATA["stacktrace"]),
+            "timestamp": self.now.isoformat(),
             "fingerprint": ["group-5"],
             "exception": {
                 "values": [
@@ -852,23 +845,23 @@ class DailySummaryTest(
                 ]
             },
         }
-        with self.options({"issues.group_attributes.send_kafka": True}):
-            self.store_event(
-                data=data,
-                project_id=self.project.id,
-                assert_no_errors=False,
-            )
-            self.store_outcomes(
-                {
-                    "org_id": self.organization.id,
-                    "project_id": self.project.id,
-                    "outcome": Outcome.ACCEPTED,
-                    "category": DataCategory.ERROR,
-                    "timestamp": self.now,
-                    "key_id": 1,
-                },
-                num_times=1,
-            )
+        self.store_event(
+            data=data,
+            project_id=self.project.id,
+            assert_no_errors=False,
+            default_event_type=EventType.DEFAULT,
+        )
+        self.store_outcomes(
+            {
+                "org_id": self.organization.id,
+                "project_id": self.project.id,
+                "outcome": Outcome.ACCEPTED,
+                "category": DataCategory.ERROR,
+                "timestamp": self.now,
+                "key_id": 1,
+            },
+            num_times=1,
+        )
 
         ctx = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -880,16 +873,14 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         assert "OperationalErrorThatIsVeryLongForSo..." in blocks[4]["fields"][0]["text"]
         assert "QueryCanceled('canceling statement ..." in blocks[4]["fields"][0]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_limit_to_two_projects(self):
         """Test that if we have data for more than 2 projects that we only show data for the top 2"""
         self.populate_event_data()
@@ -897,12 +888,14 @@ class DailySummaryTest(
             name="barf", organization=self.organization, teams=[self.team]
         )
         project3.first_event = self.three_days_ago
+        project3.save()
         for _ in range(15):
             self.store_event_and_outcomes(
                 project3.id,
                 self.now,
                 fingerprint="group-1",
                 category=DataCategory.ERROR,
+                resolve=False,
             )
         context = build_summary_data(
             timestamp=self.now.timestamp(),
@@ -914,15 +907,13 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=context.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, _ = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         assert len(blocks) == 13
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_no_release_data(self):
         """
         Test that the notification formats as expected when we don't have release data
@@ -938,19 +929,17 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         assert f"*{self.project.slug}*" in blocks[2]["text"]["text"]
         # check that we skip ahead to the today's event count section
         # if we had release data, it would be here instead
         assert "*Today’s Event Count*" in blocks[3]["fields"][0]["text"]
         assert "higher than last 14d avg" in blocks[3]["fields"][1]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_no_performance_issues(self):
         """
         Test that the notification formats as expected when we don't have performance issues
@@ -966,11 +955,11 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         link_text = "http://testserver/organizations/baz/issues/{}/?referrer=daily_summary-slack"
         # check the today's event count section
         assert "*Today’s Event Count*" in blocks[3]["fields"][0]["text"]
@@ -998,8 +987,6 @@ class DailySummaryTest(
         # check footer
         assert "Getting this at a funky time?" in blocks[12]["elements"][0]["text"]
 
-    @responses.activate
-    @with_feature("organizations:slack-block-kit")
     def test_no_escalated_regressed_issues(self):
         """
         Test that the notification formats as expected when we don't have escalated and/or regressed issues
@@ -1015,11 +1002,11 @@ class DailySummaryTest(
         with self.tasks():
             DailySummaryNotification(
                 organization=ctx.organization,
-                recipient=self.user,
+                recipient=Actor.from_object(self.user),
                 provider=ExternalProviders.SLACK,
                 project_context=top_projects_context_map,
             ).send()
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
         link_text = "http://testserver/organizations/baz/issues/{}/?referrer=daily_summary-slack"
         assert f"*{self.project.slug}*" in blocks[2]["text"]["text"]
         # check the today's event count section

@@ -1,4 +1,5 @@
 """ Classes needed to build a metrics query. Inspired by snuba_sdk.query. """
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -7,6 +8,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Literal, Union
 
+from django.db.models import QuerySet
 from snuba_sdk import Column, Direction, Granularity, Limit, Offset, Op
 from snuba_sdk.conditions import BooleanCondition, Condition, ConditionGroup
 
@@ -38,7 +40,7 @@ class MetricField:
     op: MetricOperationType | None
     metric_mri: str
     params: dict[str, None | str | int | float | Sequence[tuple[str | int, ...]]] | None = None
-    alias: str | None = None
+    alias: str = ""
 
     def __post_init__(self) -> None:
         # Validate that it is a valid MRI format
@@ -85,7 +87,7 @@ class MetricActionByField:
 
 @dataclass(frozen=True)
 class MetricGroupByField(MetricActionByField):
-    alias: str | None = None
+    alias: str = ""
 
     def __post_init__(self) -> None:
         if not self.alias:
@@ -140,8 +142,15 @@ class MetricsQueryValidationRunner:
 
 
 @dataclass(frozen=True)
-class MetricsQuery(MetricsQueryValidationRunner):
-    """Definition of a metrics query, inspired by snuba_sdk.Query"""
+class DeprecatingMetricsQuery(MetricsQueryValidationRunner):
+    """
+    Snuba provides a new language called MQL which has been designed to replace the old metrics language.
+    We intend to deprecate the old metrics language in the future. For any new features, we recommend using MQL.
+    Documentation of MQL can be found at https://getsentry.github.io/snuba/language/mql.html and
+    https://getsentry.github.io/snuba-sdk/snuba_sdk.html#MetricsQuery
+
+    Definition of a metrics query, inspired by snuba_sdk.Query
+    """
 
     org_id: int
     project_ids: Sequence[int]
@@ -171,7 +180,7 @@ class MetricsQuery(MetricsQueryValidationRunner):
     skip_orderby_validation: bool = False
 
     @cached_property
-    def projects(self) -> list[Project]:
+    def projects(self) -> QuerySet[Project]:
         return Project.objects.filter(id__in=self.project_ids)
 
     @cached_property
@@ -244,7 +253,7 @@ class MetricsQuery(MetricsQueryValidationRunner):
                 self._validate_field(metric_order_by_field.field)
 
         orderby_metric_fields: set[MetricField] = set()
-        metric_entities: set[MetricEntity] = set()
+        metric_entities: set[MetricEntity | None] = set()
         group_by_str_fields: set[str] = self.action_by_str_fields(on_group_by=True)
         for metric_order_by_field in self.orderby:
             if isinstance(metric_order_by_field.field, MetricField):
@@ -417,7 +426,10 @@ class MetricsQuery(MetricsQueryValidationRunner):
             object.__setattr__(self, "limit", Limit(self.get_default_limit()))
 
         if (
-            self.use_case_id in [UseCaseID.TRANSACTIONS, UseCaseID.CUSTOM]
+            self.use_case_id
+            in [
+                UseCaseID.TRANSACTIONS,
+            ]
             and self.include_series
             and self.interval is None
         ):

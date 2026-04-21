@@ -17,6 +17,15 @@ from sentry.api.helpers.environments import get_environments
 from sentry.models.environment import Environment
 from sentry.monitors.models import CheckInStatus, Monitor, MonitorCheckIn, MonitorEnvironment
 
+TRACKED_STATUSES = [
+    CheckInStatus.IN_PROGRESS,
+    CheckInStatus.OK,
+    CheckInStatus.ERROR,
+    CheckInStatus.MISSED,
+    CheckInStatus.TIMEOUT,
+    CheckInStatus.UNKNOWN,
+]
+
 
 def normalize_to_epoch(timestamp: datetime, seconds: int):
     """
@@ -48,13 +57,8 @@ class OrganizationMonitorIndexStatsEndpoint(OrganizationEndpoint, StatsMixin):
 
         monitor_guids: list[str] = request.GET.getlist("monitor")
 
-        tracked_statuses = [
-            CheckInStatus.IN_PROGRESS,
-            CheckInStatus.OK,
-            CheckInStatus.ERROR,
-            CheckInStatus.MISSED,
-            CheckInStatus.TIMEOUT,
-        ]
+        projects = self.get_projects(request, organization, include_all_accessible=True)
+        project_ids = [project.id for project in projects]
 
         # Pre-fetch the monitor-ids and their guid. This is an
         # optimization to eliminate a join against the monitor table which
@@ -67,9 +71,11 @@ class OrganizationMonitorIndexStatsEndpoint(OrganizationEndpoint, StatsMixin):
         monitor_map = {
             id: str(guid)
             for id, guid in Monitor.objects.filter(
-                organization_id=organization.id, guid__in=monitor_guids
+                organization_id=organization.id, project_id__in=project_ids, guid__in=monitor_guids
             ).values_list("id", "guid")
         }
+        # Filter monitors, keeping only ones that the user has access to.
+        monitor_guids = [guid for guid in monitor_guids if guid in monitor_map.values()]
 
         # We only care about the name but we don't want to join to get it. So we're maintaining
         # this map until the very end where we'll map from monitor_environment to environment to
@@ -108,18 +114,18 @@ class OrganizationMonitorIndexStatsEndpoint(OrganizationEndpoint, StatsMixin):
             # Otherwise we can skip this and default to the "production" environment label.
             eids = list(filter(lambda eid: eid is not None, monitor_environment_map.values()))
             if eids:
-                environments = Environment.objects.filter(id__in=eids)
+                environments = list(Environment.objects.filter(id__in=eids))
                 environment_map = {env.id: env.name for env in environments}
 
         check_ins = MonitorCheckIn.objects.filter(
-            monitor_id__in=monitor_map.keys(),
-            status__in=tracked_statuses,
             date_added__gte=args["start"],
             date_added__lt=args["end"],
         )
 
         if monitor_environment_map:
             check_ins = check_ins.filter(monitor_environment_id__in=monitor_environment_map.keys())
+        else:
+            check_ins = check_ins.filter(monitor_id__in=monitor_map.keys())
 
         # Use postgres' `date_bin` to bucket rounded to our rollups
         bucket = Func(
@@ -158,7 +164,7 @@ class OrganizationMonitorIndexStatsEndpoint(OrganizationEndpoint, StatsMixin):
         StatusStats = MutableMapping[str, int]
 
         def status_obj_factory() -> StatusStats:
-            return {status_to_name[status]: 0 for status in tracked_statuses}
+            return {status_to_name[status]: 0 for status in TRACKED_STATUSES}
 
         # Mapping chain of monitor_id -> timestamp[] -> monitor_env_names -> StatusStats
         EnvToStatusMapping = MutableMapping[int, StatusStats]

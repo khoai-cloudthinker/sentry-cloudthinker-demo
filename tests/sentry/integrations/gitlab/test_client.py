@@ -3,26 +3,25 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 from unittest import mock
-from unittest.mock import patch
 from urllib.parse import quote
 
 import orjson
 import pytest
 import responses
-from requests.exceptions import ConnectionError
 
 from fixtures.gitlab import GET_COMMIT_RESPONSE, GitLabTestCase
 from sentry.auth.exceptions import IdentityNotValid
-from sentry.constants import ObjectStatus
 from sentry.integrations.gitlab.blame import GitLabCommitResponse, GitLabFileBlameResponseItem
 from sentry.integrations.gitlab.utils import get_rate_limit_info_from_response
-from sentry.integrations.mixins.commit_context import CommitInfo, FileBlameInfo, SourceLineInfo
-from sentry.integrations.request_buffer import IntegrationRequestBuffer
-from sentry.models.identity import Identity
-from sentry.models.integrations import Integration
-from sentry.shared_integrations.exceptions import ApiError, ApiHostError, ApiRateLimitedError
-from sentry.testutils.outbox import outbox_runner
+from sentry.integrations.source_code_management.commit_context import (
+    CommitInfo,
+    FileBlameInfo,
+    SourceLineInfo,
+)
+from sentry.integrations.types import EventLifecycleOutcome
+from sentry.shared_integrations.exceptions import ApiError, ApiRateLimitedError, ApiRetryError
 from sentry.testutils.silo import control_silo_test
+from sentry.users.models.identity import Identity
 from sentry.utils.cache import cache
 
 GITLAB_CODEOWNERS = {
@@ -47,7 +46,7 @@ class GitLabClientTest(GitLabTestCase):
             "created_at": 1536798907,
             "scope": "api",
         }
-        self.repo = self.create_repo(name="Test-Org/foo", external_id=123)
+        self.repo = self.create_gitlab_repo(name="Test-Org/foo", external_id=123)
         self.original_identity_data = dict(self.gitlab_client.identity.data)
         self.gitlab_id = 123
 
@@ -168,7 +167,7 @@ class GitlabRefreshAuthTest(GitLabClientTest):
 
         resp = self.gitlab_client.check_file(self.repo, path, ref)
         assert responses.calls[0].response.status_code == 200
-        assert resp.status_code == 200
+        assert resp  # this is None on error
 
     @responses.activate
     def test_check_no_file(self):
@@ -184,7 +183,8 @@ class GitlabRefreshAuthTest(GitLabClientTest):
         assert responses.calls[0].response.status_code == 404
 
     @responses.activate
-    def test_get_stacktrace_link(self):
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
+    def test_get_stacktrace_link(self, mock_record):
         path = "/src/file.py"
         ref = "537f2e94fbc489b2564ca3d6a5f0bd9afa38c3c3"
         responses.add(
@@ -198,13 +198,48 @@ class GitlabRefreshAuthTest(GitLabClientTest):
             source_url
             == "https://example.gitlab.com/example-repo/blob/537f2e94fbc489b2564ca3d6a5f0bd9afa38c3c3/src/file.py"
         )
+        assert (
+            len(mock_record.mock_calls) == 4
+        )  # get_stacktrace_link calls check_file, which also has metrics
+        start1, start2, halt1, halt2 = mock_record.mock_calls
+        assert start1.args[0] == EventLifecycleOutcome.STARTED
+        assert start2.args[0] == EventLifecycleOutcome.STARTED  # check_file
+        assert halt1.args[0] == EventLifecycleOutcome.SUCCESS  # check_file
+        assert halt2.args[0] == EventLifecycleOutcome.SUCCESS
+
+    @responses.activate
+    @mock.patch(
+        "sentry.integrations.gitlab.client.GitLabApiClient.check_file",
+        side_effect=ApiRetryError(text="retry error"),
+    )
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
+    def test_get_stacktrace_link_retry_error(self, mock_record, mock_check_file):
+        path = "/src/file.py"
+        ref = "537f2e94fbc489b2564ca3d6a5f0bd9afa38c3c3"
+        responses.add(
+            responses.HEAD,
+            f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/files/src%2Ffile.py?ref={ref}",
+            json={"text": 200},
+        )
+
+        source_url = self.installation.get_stacktrace_link(self.repo, path, "master", None)
+        assert source_url is None
+        assert (
+            len(mock_record.mock_calls) == 4
+        )  # get_stacktrace_link calls check_file, which also has metrics
+        start1, start2, halt1, halt2 = mock_record.mock_calls
+        assert start1.args[0] == EventLifecycleOutcome.STARTED
+        assert start2.args[0] == EventLifecycleOutcome.STARTED  # check_file
+        assert halt1.args[0] == EventLifecycleOutcome.HALTED  # check_file
+        assert halt2.args[0] == EventLifecycleOutcome.SUCCESS
 
     @mock.patch(
         "sentry.integrations.gitlab.integration.GitlabIntegration.check_file",
         return_value=GITLAB_CODEOWNERS["html_url"],
     )
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @responses.activate
-    def test_get_codeowner_file(self, mock_check_file):
+    def test_get_codeowner_file(self, mock_record, mock_check_file):
         self.config = self.create_code_mapping(
             repo=self.repo,
             project=self.project,
@@ -219,6 +254,12 @@ class GitlabRefreshAuthTest(GitLabClientTest):
         )
 
         assert result == GITLAB_CODEOWNERS
+
+        assert (
+            len(mock_record.mock_calls) == 2
+        )  # check_file is mocked in this test, so there will be no metrics logged for it
+        assert mock_record.mock_calls[0].args[0] == EventLifecycleOutcome.STARTED
+        assert mock_record.mock_calls[1].args[0] == EventLifecycleOutcome.SUCCESS
 
     @responses.activate
     def test_get_commit(self):
@@ -606,28 +647,85 @@ class GitLabBlameForFilesTest(GitLabClientTest):
 
 
 @control_silo_test
-class GitLabUnhappyPathTest(GitLabClientTest):
+class GitLabGetMergeCommitShaFromCommitTest(GitLabClientTest):
     @responses.activate
-    @patch.object(IntegrationRequestBuffer, "is_integration_broken", return_value=True)
-    def test_unreachable_host(self, mock_is_integration_broken):
-
-        integration = Integration.objects.get(id=self.integration.id)
-        assert integration.status == ObjectStatus.ACTIVE
-
-        path = "src/file.py"
-        ref = "537f2e94fbc489b2564ca3d6a5f0bd9afa38c3c3"
+    def test_merge_commit_sha(self):
+        merge_commit_sha = "123"
+        commit_sha = "123"
         responses.add(
-            responses.HEAD,
-            f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/files/src%2Ffile.py?ref={ref}",
-            body=ConnectionError("Unable to reach host: https://example.gitlab.com"),
+            responses.GET,
+            url=f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/commits/{commit_sha}/merge_requests",
+            json=[
+                {
+                    "state": "merged",
+                    "merge_commit_sha": merge_commit_sha,
+                    "squash_commit_sha": None,
+                }
+            ],
+            status=200,
         )
-        with (
-            self.feature({"organizations:gitlab-disable-on-broken": True}),
-            outbox_runner(),
-            pytest.raises(ApiHostError),
-        ):
-            self.gitlab_client.check_file(self.repo, path, ref)
 
-        # Assert integration is disabled.
-        integration = Integration.objects.get(id=self.integration.id)
-        assert integration.status == ObjectStatus.DISABLED
+        sha = self.gitlab_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha == merge_commit_sha
+
+    @responses.activate
+    def test_squash_commit_sha(self):
+        squash_commit_sha = "123"
+        commit_sha = "123"
+        responses.add(
+            responses.GET,
+            url=f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/commits/{commit_sha}/merge_requests",
+            json=[
+                {
+                    "state": "merged",
+                    "merge_commit_sha": None,
+                    "squash_commit_sha": squash_commit_sha,
+                }
+            ],
+            status=200,
+        )
+
+        sha = self.gitlab_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha == squash_commit_sha
+
+    @responses.activate
+    def test_no_merge_requests(self):
+        commit_sha = "123"
+        responses.add(
+            responses.GET,
+            url=f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/commits/{commit_sha}/merge_requests",
+            json=[],
+            status=200,
+        )
+
+        sha = self.gitlab_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha is None
+
+    @responses.activate
+    def test_open_merge_request(self):
+        commit_sha = "123"
+        responses.add(
+            responses.GET,
+            url=f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/commits/{commit_sha}/merge_requests",
+            json=[{"state": "opened"}],
+            status=200,
+        )
+
+        sha = self.gitlab_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha is None
+
+    @responses.activate
+    def test_multiple_merged_requests(self):
+        commit_sha = "123"
+        responses.add(
+            responses.GET,
+            url=f"https://example.gitlab.com/api/v4/projects/{self.gitlab_id}/repository/commits/{commit_sha}/merge_requests",
+            json=[
+                {"state": "merged"},
+                {"state": "merged"},
+            ],
+            status=200,
+        )
+
+        sha = self.gitlab_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha is None

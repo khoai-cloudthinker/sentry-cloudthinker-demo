@@ -8,16 +8,18 @@ import pytest
 from django.utils import timezone
 
 from sentry.eventstore.models import Event
+from sentry.integrations.types import ExternalProviders
+from sentry.issues.ownership import grammar
+from sentry.issues.ownership.grammar import Matcher, Owner, Rule, dump_schema
 from sentry.models.commit import Commit
 from sentry.models.groupassignee import GroupAssignee
 from sentry.models.groupowner import GroupOwner, GroupOwnerType
-from sentry.models.notificationsettingoption import NotificationSettingOption
-from sentry.models.notificationsettingprovider import NotificationSettingProvider
 from sentry.models.project import Project
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.repository import Repository
 from sentry.models.team import Team
-from sentry.models.user import User
+from sentry.notifications.models.notificationsettingoption import NotificationSettingOption
+from sentry.notifications.models.notificationsettingprovider import NotificationSettingProvider
 from sentry.notifications.types import (
     ActionTargetType,
     FallthroughChoiceType,
@@ -30,18 +32,16 @@ from sentry.notifications.utils.participants import (
     get_owners,
     get_send_to,
 )
-from sentry.ownership import grammar
-from sentry.ownership.grammar import Matcher, Owner, Rule, dump_schema
-from sentry.services.hybrid_cloud.user.service import user_service
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.helpers.slack import link_team
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.testutils.skips import requires_snuba
 from sentry.types.actor import Actor
-from sentry.types.integrations import ExternalProviders
+from sentry.users.models.user import User
+from sentry.users.services.user.service import user_service
 from sentry.utils.cache import cache
 from tests.sentry.mail import make_event_data
 
@@ -488,6 +488,7 @@ class GetSendToOwnersTest(_ParticipantsTest):
             data={"stacktrace": STACKTRACE},
             project_id=self.project.id,
         )
+        assert event.group is not None
 
         GroupOwner.objects.create(
             group=event.group,
@@ -535,6 +536,7 @@ class GetSendToOwnersTest(_ParticipantsTest):
             },
             project_id=project_suspect_committer.id,
         )
+        assert event.group is not None
 
         GroupOwner.objects.create(
             group=event.group,
@@ -565,6 +567,7 @@ class GetSendToOwnersTest(_ParticipantsTest):
             data={"stacktrace": STACKTRACE},
             project_id=self.project.id,
         )
+        assert event.group is not None
 
         GroupOwner.objects.create(
             group=event.group,
@@ -588,6 +591,7 @@ class GetSendToOwnersTest(_ParticipantsTest):
             data={"stacktrace": STACKTRACE},
             project_id=self.project.id,
         )
+        assert event.group is not None
 
         GroupOwner.objects.create(
             group=event.group,
@@ -614,6 +618,7 @@ class GetSendToOwnersTest(_ParticipantsTest):
             data={"stacktrace": STACKTRACE},
             project_id=self.project.id,
         )
+        assert event.group is not None
 
         GroupOwner.objects.create(
             group=event.group,
@@ -658,7 +663,7 @@ class GetOwnersCase(_ParticipantsTest):
             data={
                 "event_id": "0" * 32,
                 "environment": "development",
-                "timestamp": iso_format(before_now(days=1)),
+                "timestamp": before_now(days=1).isoformat(),
                 "fingerprint": ["part-1"],
                 "stacktrace": {"frames": [{"filename": "flow/spice.js"}]},
             },
@@ -701,17 +706,6 @@ class GetOwnersCase(_ParticipantsTest):
         recipients, outcome = get_owners(project=self.project, event=event)
         self.assert_recipients(expected=[], received=recipients)
         assert outcome == "empty"
-
-    # If matched, and all-recipients flag
-    def test_get_owners_match(self):
-        with self.feature("organizations:notification-all-recipients"):
-            self.create_ownership(self.project, [self.rule_1, self.rule_2, self.rule_3])
-            event = self.create_event(self.project)
-            recipients, outcome = get_owners(project=self.project, event=event)
-            self.assert_recipients(
-                expected=[self.team_1, self.team_2, self.user_1], received=recipients
-            )
-            assert outcome == "match"
 
     # If matched, and no all-recipients flag
     def test_get_owners_single_participant(self):

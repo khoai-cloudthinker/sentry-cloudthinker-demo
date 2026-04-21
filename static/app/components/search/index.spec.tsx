@@ -1,5 +1,4 @@
 import Fuse from 'fuse.js';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
@@ -28,12 +27,14 @@ function makeSearchResultsMock(items?: ResultItem[], threshold?: number) {
         sourceType: 'organization',
         title: 'Vandelay Industries - Import',
         model: {slug: 'vdl-imp'},
+        resolvedTs: 0,
       },
       {
         resultType: 'integration',
         model: {slug: 'vdl-exp'},
         sourceType: 'organization',
         title: 'Vandelay Industries - Export',
+        resolvedTs: 0,
       },
     ];
     const results = new Fuse(searchableItems, {
@@ -78,9 +79,7 @@ describe('Search', () => {
 
   it('renders search results from source', async () => {
     jest.useFakeTimers();
-    render(<Search {...makeSearchProps()} />, {
-      context: RouterContextFixture(),
-    });
+    render(<Search {...makeSearchProps()} />);
 
     await userEvent.click(screen.getByPlaceholderText('Search Input'), {delay: null});
     await userEvent.keyboard('Export', {delay: null});
@@ -108,14 +107,12 @@ describe('Search', () => {
                 title: 'Vandelay Industries - Import',
                 to: 'https://vandelayindustries.io/import',
                 model: {slug: 'vdl-imp'},
+                resolvedTs: 0,
               },
             ]),
           ],
         })}
-      />,
-      {
-        context: RouterContextFixture(),
-      }
+      />
     );
 
     const opener = {opener: 'Sentry.io', location: {href: null}};
@@ -147,14 +144,12 @@ describe('Search', () => {
                 title: 'Vandelay Industries - Import',
                 to: 'https://vandelayindustries.io/import',
                 model: {slug: 'vdl-imp'},
+                resolvedTs: 0,
               },
             ]),
           ],
         })}
-      />,
-      {
-        context: RouterContextFixture(),
-      }
+      />
     );
 
     const opener = {opener: 'Sentry.io', location: {href: null}};
@@ -180,6 +175,7 @@ describe('Search', () => {
       title: `${i} Vandelay Industries - Import`,
       to: 'https://vandelayindustries.io/import',
       model: {slug: 'vdl-imp'},
+      resolvedTs: 0,
     }));
 
     render(
@@ -188,10 +184,7 @@ describe('Search', () => {
           maxResults: 5,
           sources: [makeSearchResultsMock(results)],
         })}
-      />,
-      {
-        context: RouterContextFixture(),
-      }
+      />
     );
 
     await userEvent.click(screen.getByPlaceholderText('Search Input'));
@@ -211,10 +204,7 @@ describe('Search', () => {
           maxResults: 5,
           sources: [makeSearchResultsMock([])],
         })}
-      />,
-      {
-        context: RouterContextFixture(),
-      }
+      />
     );
 
     await userEvent.click(screen.getByPlaceholderText('Search Input'));

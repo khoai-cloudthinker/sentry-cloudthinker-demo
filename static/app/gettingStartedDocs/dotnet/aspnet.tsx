@@ -14,7 +14,10 @@ import {
   getCrashReportModalIntroduction,
   getCrashReportSDKInstallFirstStep,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/feedbackOnboarding';
-import replayOnboardingJsLoader from 'sentry/gettingStartedDocs/javascript/jsLoader/jsLoader';
+import {
+  feedbackOnboardingJsLoader,
+  replayOnboardingJsLoader,
+} from 'sentry/gettingStartedDocs/javascript/jsLoader/jsLoader';
 import {t, tct} from 'sentry/locale';
 import {getPackageVersion} from 'sentry/utils/gettingStartedDocs/getPackageVersion';
 
@@ -53,13 +56,13 @@ public class MvcApplication : HttpApplication
         _sentry = SentrySdk.Init(o =>
         {
             o.AddAspNet();
-            o.Dsn = "${params.dsn}";
+            o.Dsn = "${params.dsn.public}";
             // When configuring for the first time, to see what the SDK is doing:
             o.Debug = true;${
               params.isPerformanceSelected
                 ? `
             // Set TracesSampleRate to 1.0 to capture 100%
-            // of transactions for performance monitoring.
+            // of transactions for tracing.
             // We recommend adjusting this value in production
             o.TracesSampleRate = 1.0;`
                 : ''
@@ -72,6 +75,9 @@ public class MvcApplication : HttpApplication
     // Global error catcher
     protected void Application_Error() => Server.CaptureLastError();
 
+    ${
+      params.isPerformanceSelected
+        ? `
     protected void Application_BeginRequest()
     {
         Context.StartSentryTransaction();
@@ -80,6 +86,8 @@ public class MvcApplication : HttpApplication
     protected void Application_EndRequest()
     {
         Context.FinishSentryTransaction();
+    }`
+        : ''
     }
 
     protected void Application_End()
@@ -117,10 +125,9 @@ const onboarding: OnboardingConfig = {
     {
       type: StepType.CONFIGURE,
       description: tct(
-        'You should [initCode:init] the Sentry SDK as soon as possible during your application load by adding Sentry to [globalCode:Global.asax.cs]:',
+        'You should [code:init] the Sentry SDK as soon as possible during your application load by adding Sentry to [code:Global.asax.cs]:',
         {
-          initCode: <code />,
-          globalCode: <code />,
+          code: <code />,
         }
       ),
       configurations: [
@@ -196,7 +203,7 @@ const crashReportOnboarding: OnboardingConfig = {
               language: 'html',
               code: `@if (SentrySdk.LastEventId != SentryId.Empty) {
   <script>
-    Sentry.init({ dsn: "${params.dsn}" });
+    Sentry.init({ dsn: "${params.dsn.public}" });
     Sentry.showReportDialog({ eventId: "@SentrySdk.LastEventId" });
   </script>
 }`,
@@ -222,6 +229,7 @@ const docs: Docs = {
   onboarding,
   replayOnboardingJsLoader,
   crashReportOnboarding,
+  feedbackOnboardingJsLoader,
 };
 
 export default docs;

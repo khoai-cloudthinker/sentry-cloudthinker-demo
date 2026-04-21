@@ -1,9 +1,16 @@
+import functools
+import logging
+from collections.abc import Callable
+
+from django.contrib.auth.models import AnonymousUser
+from django.db import router, transaction
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema, extend_schema_serializer
 from rest_framework import serializers, status
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from sentry import features
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
@@ -18,107 +25,65 @@ from sentry.apidocs.constants import (
 )
 from sentry.apidocs.examples.metric_alert_examples import MetricAlertExamples
 from sentry.apidocs.parameters import GlobalParams, MetricAlertParams
-from sentry.constants import SentryAppStatus
 from sentry.incidents.endpoints.bases import OrganizationAlertRuleEndpoint
 from sentry.incidents.endpoints.serializers.alert_rule import (
     AlertRuleSerializer,
     DetailedAlertRuleSerializer,
+)
+from sentry.incidents.endpoints.serializers.workflow_engine_detector import (
+    WorkflowEngineDetectorSerializer,
 )
 from sentry.incidents.logic import (
     AlreadyDeletedError,
     delete_alert_rule,
     get_slack_actions_with_async_lookups,
 )
+from sentry.incidents.models.alert_rule import AlertRule
 from sentry.incidents.serializers import AlertRuleSerializer as DrfAlertRuleSerializer
 from sentry.incidents.utils.sentry_apps import trigger_sentry_app_action_creators_for_incidents
-from sentry.integrations.slack.utils import RedisRuleStatus
-from sentry.models.apiapplication import ApiApplication
-from sentry.models.integrations.sentry_app import SentryApp
-from sentry.models.integrations.sentry_app_component import SentryAppComponent
-from sentry.models.integrations.sentry_app_installation import SentryAppInstallation
+from sentry.integrations.slack.tasks.find_channel_id_for_alert_rule import (
+    find_channel_id_for_alert_rule,
+)
+from sentry.integrations.slack.utils.rule_status import RedisRuleStatus
+from sentry.models.organization import Organization
 from sentry.models.rulesnooze import RuleSnooze
-from sentry.services.hybrid_cloud.app import app_service
-from sentry.services.hybrid_cloud.user.service import user_service
-from sentry.tasks.integrations.slack import find_channel_id_for_alert_rule
+from sentry.sentry_apps.services.app import app_service
+from sentry.sentry_apps.utils.errors import SentryAppBaseError
+from sentry.users.services.user.service import user_service
+from sentry.workflow_engine.migration_helpers.alert_rule import dual_delete_migrated_alert_rule
+from sentry.workflow_engine.models import Detector
+
+logger = logging.getLogger(__name__)
 
 
-def fetch_alert_rule(request: Request, organization, alert_rule):
+def _anon_to_None[T](u: T | AnonymousUser) -> T | None:
+    return None if isinstance(u, AnonymousUser) else u
+
+
+def fetch_alert_rule(
+    request: Request, organization: Organization, alert_rule: AlertRule
+) -> Response:
     # Serialize Alert Rule
     expand = request.GET.getlist("expand", [])
+
+    if features.has("organizations:workflow-engine-rule-serializers", organization):
+        try:
+            detector = Detector.objects.get(alertruledetector__alert_rule_id=alert_rule.id)
+            return Response(
+                serialize(
+                    detector,
+                    request.user,
+                    WorkflowEngineDetectorSerializer(expand=expand, prepare_component_fields=True),
+                )
+            )
+        except Detector.DoesNotExist:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
     serialized_rule = serialize(
-        alert_rule, request.user, DetailedAlertRuleSerializer(expand=expand)
+        alert_rule,
+        request.user,
+        DetailedAlertRuleSerializer(expand=expand, prepare_component_fields=True),
     )
-
-    # Fetch sentryapp instances to avoid impossible relationship traversal in region silo mode.
-    sentry_app_ids: list[int] = []
-    for trigger in serialized_rule.get("triggers", []):
-        for action in trigger.get("actions", []):
-            if action.get("_sentry_app_installation"):
-                sentry_app_ids.append(
-                    action.get("_sentry_app_installation", {}).get("sentry_app_id", None)
-                )
-    if sentry_app_ids:
-        fetched_rpc_installations = app_service.get_many(
-            filter=dict(app_ids=sentry_app_ids, organization_id=organization.id)
-        )
-        sentry_app_map = {
-            install.sentry_app.id: install.sentry_app for install in fetched_rpc_installations
-        }
-
-    # Prepare AlertRuleTriggerActions that are SentryApp components
-    errors = []
-    for trigger in serialized_rule.get("triggers", []):
-        for action in trigger.get("actions", []):
-            if action.get("_sentry_app_installation") and action.get("_sentry_app_component"):
-                # TODO(hybridcloud) This is nasty and should be fixed.
-                # Because all of the prepare_* functions currently operate on ORM
-                # records we need to convert our RpcSentryApp and dict data into detached
-                # ORM models and stitch together relations used in preparing UI components.
-                installation = SentryAppInstallation(**action.get("_sentry_app_installation", {}))
-                rpc_app = sentry_app_map.get(installation.sentry_app_id)
-                installation.sentry_app = SentryApp(
-                    id=rpc_app.id,
-                    scope_list=rpc_app.scope_list,
-                    application_id=rpc_app.application_id,
-                    application=ApiApplication(
-                        id=rpc_app.application.id,
-                        client_id=rpc_app.application.client_id,
-                        client_secret=rpc_app.application.client_secret,
-                    ),
-                    proxy_user_id=rpc_app.proxy_user_id,
-                    owner_id=rpc_app.owner_id,
-                    name=rpc_app.name,
-                    slug=rpc_app.slug,
-                    uuid=rpc_app.uuid,
-                    events=rpc_app.events,
-                    webhook_url=rpc_app.webhook_url,
-                    status=SentryAppStatus.as_int(rpc_app.status),
-                    metadata=rpc_app.metadata,
-                )
-                # The api_token_id field is nulled out to prevent relation traversal as these
-                # ORM objects are turned back into RPC objects.
-                installation.api_token_id = None
-
-                component = installation.prepare_ui_component(
-                    SentryAppComponent(**action.get("_sentry_app_component")),
-                    None,
-                    action.get("settings"),
-                )
-                if component is None:
-                    errors.append(
-                        {"detail": f"Could not fetch details from {installation.sentry_app.name}"}
-                    )
-                    action["disabled"] = True
-                    continue
-
-                action["formFields"] = component.schema.get("settings", {})
-
-                # Delete meta fields
-                del action["_sentry_app_installation"]
-                del action["_sentry_app_component"]
-
-    if len(errors):
-        serialized_rule["errors"] = errors
 
     rule_snooze = RuleSnooze.objects.filter(
         Q(user_id=request.user.id) | Q(user_id=None), alert_rule=alert_rule
@@ -137,15 +102,17 @@ def fetch_alert_rule(request: Request, organization, alert_rule):
     return Response(serialized_rule)
 
 
-def update_alert_rule(request: Request, organization, alert_rule):
+def update_alert_rule(
+    request: Request, organization: Organization, alert_rule: AlertRule
+) -> Response:
     data = request.data
-    serializer = DrfAlertRuleSerializer(
+    validator = DrfAlertRuleSerializer(
         context={
             "organization": organization,
             "access": request.access,
             "user": request.user,
             "ip_address": request.META.get("REMOTE_ADDR"),
-            "installations": app_service.get_installed_for_organization(
+            "installations": app_service.installations_for_organization(
                 organization_id=organization.id
             ),
         },
@@ -153,9 +120,13 @@ def update_alert_rule(request: Request, organization, alert_rule):
         data=data,
         partial=True,
     )
-    if serializer.is_valid():
-        trigger_sentry_app_action_creators_for_incidents(serializer.validated_data)
-        if get_slack_actions_with_async_lookups(organization, request.user, data):
+    if validator.is_valid():
+        try:
+            trigger_sentry_app_action_creators_for_incidents(validator.validated_data)
+        except SentryAppBaseError as e:
+            return e.response_from_exception()
+
+        if get_slack_actions_with_async_lookups(organization, data):
             # need to kick off an async job for Slack
             client = RedisRuleStatus()
             task_args = {
@@ -169,15 +140,49 @@ def update_alert_rule(request: Request, organization, alert_rule):
             # The user has requested a new Slack channel and we tell the client to check again in a bit
             return Response({"uuid": client.uuid}, status=202)
         else:
-            alert_rule = serializer.save()
-            return Response(serialize(alert_rule, request.user), status=status.HTTP_200_OK)
+            if features.has("organizations:workflow-engine-rule-serializers", organization):
+                validator.save()
+                try:
+                    detector = Detector.objects.get(alertruledetector__alert_rule_id=alert_rule.id)
+                    return Response(
+                        serialize(
+                            detector,
+                            request.user,
+                            WorkflowEngineDetectorSerializer(),
+                        ),
+                        status=status.HTTP_200_OK,
+                    )
+                except Detector.DoesNotExist:
+                    return Response(status=status.HTTP_404_NOT_FOUND)
+            return Response(serialize(validator.save(), request.user), status=status.HTTP_200_OK)
 
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    return Response(validator.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
-def remove_alert_rule(request: Request, organization, alert_rule):
+def remove_alert_rule(
+    request: Request, organization: Organization, alert_rule: AlertRule
+) -> Response:
     try:
-        delete_alert_rule(alert_rule, user=request.user, ip_address=request.META.get("REMOTE_ADDR"))
+        # NOTE: we want to run the dual delete regardless of whether the user is flagged into dual writes:
+        # the user could be removed from the dual write flag for whatever reason, and we need to make sure
+        # that the extra table data is deleted. If the rows don't exist, we'll exit early.
+        with transaction.atomic(router.db_for_write(AlertRule)):
+            try:
+                dual_delete_migrated_alert_rule(alert_rule=alert_rule)
+            except Exception as e:
+                logger.exception(
+                    "Error when dual deleting alert rule",
+                    extra={"details": str(e)},
+                )
+                return Response(
+                    "Error when dual deleting alert rule",
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            delete_alert_rule(
+                alert_rule,
+                user=_anon_to_None(request.user),
+                ip_address=request.META.get("REMOTE_ADDR"),
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
     except AlreadyDeletedError:
         return Response("This rule has already been deleted", status=status.HTTP_400_BAD_REQUEST)
@@ -220,7 +225,7 @@ A list of triggers, where each trigger is an object with the following fields:
 - `label`: One of `critical` or `warning`. A `critical` trigger is always required.
 - `alertThreshold`: The value that the subscription needs to reach to trigger the
 alert rule.
-- `actions`: A list of actions that take place when the threshold is met. Set as an empty list if no actions are to take place.
+- `actions`: A list of actions that take place when the threshold is met.
 ```json
 triggers: [
     {
@@ -284,21 +289,37 @@ Metric alert rule trigger actions follow the following structure:
     owner = ActorField(
         required=False, allow_null=True, help_text="The ID of the team or user that owns the rule."
     )
-    excludedProjects = serializers.ListField(
-        child=ProjectField(scope="project:read"), required=False
-    )
     thresholdPeriod = serializers.IntegerField(required=False, default=1, min_value=1, max_value=20)
-    monitorType = serializers.IntegerField(
-        required=False,
-        min_value=0,
-        help_text="Monitor type represents whether the alert rule is actively being monitored or is monitored given a specific activation condition.",
-    )
-    activationCondition = serializers.IntegerField(
-        required=False,
-        allow_null=True,
-        min_value=0,
-        help_text="Optional int that represents a trigger condition for when to start monitoring",
-    )
+
+
+def _check_project_access[
+    T
+](
+    func: Callable[[T, Request, Organization, AlertRule], Response],
+) -> Callable[
+    [T, Request, Organization, AlertRule], Response
+]:
+    @functools.wraps(func)
+    def wrapper(
+        self, request: Request, organization: Organization, alert_rule: AlertRule
+    ) -> Response:
+        project = None
+
+        try:
+            # check to see if there's a project associated with the alert rule
+            project = alert_rule.projects.get()
+        except Exception:
+            pass
+
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        if not request.access.has_project_access(project):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+
+        return func(self, request, organization, alert_rule)
+
+    return wrapper
 
 
 @extend_schema(tags=["Alerts"])
@@ -311,25 +332,6 @@ class OrganizationAlertRuleDetailsEndpoint(OrganizationAlertRuleEndpoint):
         "PUT": ApiPublishStatus.PUBLIC,
     }
 
-    def check_project_access(func):
-        def wrapper(self, request: Request, organization, alert_rule):
-            project = None
-
-            try:
-                # check to see if there's a project associated with the alert rule
-                project = alert_rule.projects.get()
-            except Exception:
-                pass
-
-            if not request.access.has_project_access(project):
-                return Response(status=status.HTTP_403_FORBIDDEN)
-
-            return func(self, request, organization, alert_rule)
-
-        if hasattr(func, "__doc__"):
-            wrapper.__doc__ = func.__doc__
-        return wrapper
-
     @extend_schema(
         operation_id="Retrieve a Metric Alert Rule for an Organization",
         parameters=[GlobalParams.ORG_ID_OR_SLUG, MetricAlertParams.METRIC_RULE_ID],
@@ -341,8 +343,8 @@ class OrganizationAlertRuleDetailsEndpoint(OrganizationAlertRuleEndpoint):
         },
         examples=MetricAlertExamples.GET_METRIC_ALERT_RULE,
     )
-    @check_project_access
-    def get(self, request: Request, organization, alert_rule) -> Response:
+    @_check_project_access
+    def get(self, request: Request, organization: Organization, alert_rule: AlertRule) -> Response:
         """
         Return details on an individual metric alert rule.
 
@@ -367,8 +369,8 @@ class OrganizationAlertRuleDetailsEndpoint(OrganizationAlertRuleEndpoint):
         },
         examples=MetricAlertExamples.UPDATE_METRIC_ALERT_RULE,
     )
-    @check_project_access
-    def put(self, request: Request, organization, alert_rule) -> Response:
+    @_check_project_access
+    def put(self, request: Request, organization: Organization, alert_rule: AlertRule) -> Response:
         """
         Updates a metric alert rule. See **Metric Alert Rule Types** under
         [Create a Metric Alert Rule for an Organization](/api/alerts/create-a-metric-alert-rule-for-an-organization/#metric-alert-rule-types)
@@ -396,8 +398,10 @@ class OrganizationAlertRuleDetailsEndpoint(OrganizationAlertRuleEndpoint):
             404: RESPONSE_NOT_FOUND,
         },
     )
-    @check_project_access
-    def delete(self, request: Request, organization, alert_rule) -> Response:
+    @_check_project_access
+    def delete(
+        self, request: Request, organization: Organization, alert_rule: AlertRule
+    ) -> Response:
         """
         Delete a specific metric alert rule.
 

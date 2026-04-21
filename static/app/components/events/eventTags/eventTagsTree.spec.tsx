@@ -1,5 +1,7 @@
 import {EventFixture} from 'sentry-fixture/event';
+import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {
@@ -13,7 +15,7 @@ import {
 import {EventTags} from 'sentry/components/events/eventTags';
 
 describe('EventTagsTree', function () {
-  const {organization, project, router} = initializeOrg();
+  const {organization, project} = initializeOrg();
   const tags = [
     {key: 'app', value: 'Sentry'},
     {key: 'app.app_start_time', value: '2008-05-08T00:00:00.000Z'},
@@ -22,9 +24,9 @@ describe('EventTagsTree', function () {
     {key: 'tree', value: 'maple'},
     {key: 'tree.branch', value: 'jagged'},
     {key: 'tree.branch.leaf', value: 'red'},
-    {key: 'favourite.colour', value: 'teal'},
-    {key: 'favourite.animal', value: 'dog'},
-    {key: 'favourite.game', value: 'everdell'},
+    {key: 'favorite.color', value: 'teal'},
+    {key: 'favorite.animal', value: 'dog'},
+    {key: 'favorite.game', value: 'everdell'},
     {key: 'magic.is', value: 'real'},
     {key: 'magic.is.probably.not', value: 'spells'},
     {key: 'double..dot', value: 'works'},
@@ -36,13 +38,13 @@ describe('EventTagsTree', function () {
     'app.version',
     'tree.branch',
     'tree.branch.leaf',
-    'favourite.colour',
-    'favourite.animal',
-    'favourite.game',
+    'favorite.color',
+    'favorite.animal',
+    'favorite.game',
     'magic.is',
     'magic.is.probably.not',
   ];
-  const emptyBranchTags = ['favourite', 'magic', 'probably'];
+  const emptyBranchTags = ['favorite', 'magic', 'probably'];
   const treeBranchTags = [
     'app_start_time',
     'app_name',
@@ -50,7 +52,7 @@ describe('EventTagsTree', function () {
     'tree',
     'branch',
     'leaf',
-    'colour',
+    'color',
     'animal',
     'game',
     'is',
@@ -61,7 +63,7 @@ describe('EventTagsTree', function () {
 
   const event = EventFixture({tags});
   const referrer = 'event-tags-table';
-  let mockDetailedProject;
+  let mockDetailedProject: jest.Mock;
 
   beforeEach(function () {
     MockApiClient.clearMockResponses();
@@ -71,16 +73,14 @@ describe('EventTagsTree', function () {
     });
   });
 
-  it('avoids tag tree without query param or flag', function () {
-    render(<EventTags projectSlug={project.slug} event={event} />, {organization});
-    tags.forEach(({key: fullTagKey, value}) => {
-      expect(screen.getByText(fullTagKey)).toBeInTheDocument();
-      expect(screen.getByText(value)).toBeInTheDocument();
+  it('renders tag tree', async function () {
+    render(<EventTags projectSlug={project.slug} event={event} />, {
+      organization,
+      deprecatedRouterMocks: true,
     });
-  });
+    expect(mockDetailedProject).toHaveBeenCalled();
+    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
-  /** Asserts that new tags view is rendering the appropriate data. Requires render() call prior. */
-  async function assertNewTagsView() {
     tags.forEach(({value}) => {
       expect(screen.getByText(value)).toBeInTheDocument();
     });
@@ -109,40 +109,23 @@ describe('EventTagsTree', function () {
     for (const link of linkDropdowns) {
       await userEvent.click(link);
       expect(
-        screen.getByLabelText('View issues with this tag value')
+        await within(link.parentElement!).findByLabelText(
+          'Search issues with this tag value'
+        )
       ).toBeInTheDocument();
       expect(
-        screen.getByLabelText('View other events with this tag value')
+        await within(link.parentElement!).findByLabelText(
+          'View other events with this tag value'
+        )
+      ).toBeInTheDocument();
+      expect(
+        await within(link.parentElement!).findByLabelText('Copy tag value to clipboard')
       ).toBeInTheDocument();
     }
-  }
-
-  it('renders tag tree with query param', async function () {
-    router.location.query.tagsTree = '1';
-    render(<EventTags projectSlug={project.slug} event={event} />, {
-      organization,
-      router,
-    });
-    expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    await assertNewTagsView();
-  });
-
-  it("renders tag tree with the 'event-tags-tree-ui' feature", async function () {
-    const featuredOrganization = OrganizationFixture({features: ['event-tags-tree-ui']});
-    render(<EventTags projectSlug={project.slug} event={event} />, {
-      organization: featuredOrganization,
-    });
-    expect(mockDetailedProject).toHaveBeenCalled();
-    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
-
-    await assertNewTagsView();
   });
 
   it('renders release tag differently', async function () {
     const releaseVersion = 'v1.0';
-    const featuredOrganization = OrganizationFixture({features: ['event-tags-tree-ui']});
 
     const reposRequest = MockApiClient.addMockResponse({
       url: `/organizations/${organization.slug}/repos/`,
@@ -161,7 +144,8 @@ describe('EventTagsTree', function () {
       tags: [{key: 'release', value: releaseVersion}],
     });
     render(<EventTags projectSlug={project.slug} event={releaseEvent} />, {
-      organization: featuredOrganization,
+      organization,
+      deprecatedRouterMocks: true,
     });
     expect(mockDetailedProject).toHaveBeenCalled();
     expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
@@ -170,8 +154,9 @@ describe('EventTagsTree', function () {
       HTMLElement & {parentElement: HTMLAnchorElement}
     >(releaseVersion);
     const anchorLink = versionText.parentElement;
+    // Release links are opened in the Release Drawer
     expect(anchorLink.href).toContain(
-      `/organizations/${organization.slug}/releases/${releaseVersion}/`
+      `/mock-pathname/?rd=show&rdRelease=${releaseVersion}&rdSource=release-version-link`
     );
     expect(reposRequest).toHaveBeenCalled();
     expect(releasesRequest).toHaveBeenCalled();
@@ -188,9 +173,7 @@ describe('EventTagsTree', function () {
       validateLink: () => {
         const linkElement = screen.getByRole('link', {name: 'abc123'});
         const href = linkElement.attributes.getNamedItem('href');
-        expect(href?.value).toContain(
-          `/organizations/${organization.slug}/performance/summary/`
-        );
+        expect(href?.value).toContain(`/organizations/org-slug/insights/summary/`);
         expect(href?.value).toContain(`project=${project.id}`);
         expect(href?.value).toContain('transaction=abc123');
         expect(href?.value).toContain(`referrer=${referrer}`);
@@ -208,35 +191,22 @@ describe('EventTagsTree', function () {
       },
     },
     {
-      tag: {key: 'replayId', value: 'ghi789'},
-      labelText: 'View this replay',
-      validateLink: () => {
-        const linkElement = screen.getByRole('link', {name: 'ghi789'});
-        expect(linkElement).toHaveAttribute(
-          'href',
-          `/organizations/${organization.slug}/replays/ghi789/?referrer=${referrer}`
-        );
-      },
-    },
-    {
       tag: {key: 'external-link', value: 'https://example.com'},
       labelText: 'Visit this external link',
       validateLink: async () => {
         renderGlobalModal();
         const linkElement = screen.getByText('https://example.com');
         await userEvent.click(linkElement);
-        expect(screen.getByTestId('external-link-warning')).toBeInTheDocument();
+        expect(await screen.findByTestId('external-link-warning')).toBeInTheDocument();
       },
     },
   ])(
     "renders unique links for '$tag.key' tag",
     async ({tag, labelText, validateLink}) => {
-      const featuredOrganization = OrganizationFixture({
-        features: ['event-tags-tree-ui'],
-      });
       const uniqueTagsEvent = EventFixture({tags: [tag], projectID: project.id});
       render(<EventTags projectSlug={project.slug} event={uniqueTagsEvent} />, {
-        organization: featuredOrganization,
+        organization,
+        deprecatedRouterMocks: true,
       });
       expect(mockDetailedProject).toHaveBeenCalled();
       expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
@@ -244,12 +214,11 @@ describe('EventTagsTree', function () {
       const dropdown = screen.getByLabelText('Tag Actions Menu');
       await userEvent.click(dropdown);
       expect(screen.getByLabelText(labelText)).toBeInTheDocument();
-      await validateLink();
+      validateLink();
     }
   );
 
   it('renders error message tooltips instead of dropdowns', async function () {
-    const featuredOrganization = OrganizationFixture({features: ['event-tags-tree-ui']});
     const errorTagEvent = EventFixture({
       _meta: {
         tags: {
@@ -284,7 +253,8 @@ describe('EventTagsTree', function () {
       ],
     });
     render(<EventTags projectSlug={project.slug} event={errorTagEvent} />, {
-      organization: featuredOrganization,
+      organization,
+      deprecatedRouterMocks: true,
     });
     expect(mockDetailedProject).toHaveBeenCalled();
     expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
@@ -294,11 +264,10 @@ describe('EventTagsTree', function () {
     expect(dropdown).toBeInTheDocument();
 
     const errorRows = screen.queryAllByTestId('tag-tree-row-errors');
-    expect(errorRows.length).toBe(2);
+    expect(errorRows).toHaveLength(2);
   });
 
   it('avoids rendering nullish tags', async function () {
-    const featuredOrganization = OrganizationFixture({features: ['event-tags-tree-ui']});
     const uniqueTagsEvent = EventFixture({
       tags: [
         {key: null, value: 'null tag'},
@@ -307,7 +276,8 @@ describe('EventTagsTree', function () {
       ],
     });
     render(<EventTags projectSlug={project.slug} event={uniqueTagsEvent} />, {
-      organization: featuredOrganization,
+      organization,
+      deprecatedRouterMocks: true,
     });
     expect(mockDetailedProject).toHaveBeenCalled();
     expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
@@ -319,7 +289,6 @@ describe('EventTagsTree', function () {
   });
 
   it("renders 'Add to event highlights' option based on highlights", async function () {
-    const featuredOrganization = OrganizationFixture({features: ['event-tags-tree-ui']});
     const highlightsEvent = EventFixture({
       tags: [
         {key: 'useless-tag', value: 'not so much'},
@@ -333,9 +302,10 @@ describe('EventTagsTree', function () {
       body: highlightProject,
     });
     render(<EventTags projectSlug={highlightProject.slug} event={highlightsEvent} />, {
-      organization: featuredOrganization,
+      organization,
+      deprecatedRouterMocks: true,
     });
-    await expect(mockHighlightProject).toHaveBeenCalled();
+    expect(mockHighlightProject).toHaveBeenCalled();
     expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
     const normalTagRow = screen
@@ -355,8 +325,7 @@ describe('EventTagsTree', function () {
   });
 
   it("renders 'Add to event highlights' option based on permissions", async function () {
-    const featuredOrganization = OrganizationFixture({
-      features: ['event-tags-tree-ui'],
+    const readAccessOrganization = OrganizationFixture({
       access: ['org:read'],
     });
     const highlightsEvent = EventFixture({
@@ -373,9 +342,10 @@ describe('EventTagsTree', function () {
       body: highlightProject,
     });
     render(<EventTags projectSlug={highlightProject.slug} event={highlightsEvent} />, {
-      organization: featuredOrganization,
+      organization: readAccessOrganization,
+      deprecatedRouterMocks: true,
     });
-    await expect(mockHighlightProject).toHaveBeenCalled();
+    expect(mockHighlightProject).toHaveBeenCalled();
     expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
 
     const normalTagRow = screen
@@ -384,5 +354,30 @@ describe('EventTagsTree', function () {
     const normalTagDropdown = within(normalTagRow).getByLabelText('Tag Actions Menu');
     await userEvent.click(normalTagDropdown);
     expect(screen.queryByLabelText('Add to event highlights')).not.toBeInTheDocument();
+  });
+
+  it('renders tag details link when on issue details route', async function () {
+    const highlightsEvent = EventFixture({
+      tags: [{key: 'useless-tag', value: 'not so much'}],
+    });
+    const issueDetailsRouter = RouterFixture({
+      location: LocationFixture({
+        pathname: `/organizations/${organization.slug}/issues/${event.groupID}/`,
+      }),
+    });
+
+    render(<EventTags projectSlug={project.slug} event={highlightsEvent} />, {
+      organization,
+      router: issueDetailsRouter,
+      deprecatedRouterMocks: true,
+    });
+    expect(await screen.findByTestId('loading-indicator')).not.toBeInTheDocument();
+
+    const normalTagRow = screen
+      .getByText('useless-tag', {selector: 'div'})
+      .closest('div[data-test-id=tag-tree-row]') as HTMLElement;
+    const normalTagDropdown = within(normalTagRow).getByLabelText('Tag Actions Menu');
+    await userEvent.click(normalTagDropdown);
+    expect(await screen.findByLabelText('Tag breakdown')).toBeInTheDocument();
   });
 });

@@ -1,17 +1,16 @@
 import {Fragment, useMemo, useState} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import pick from 'lodash/pick';
 
-import Accordion from 'sentry/components/accordion/accordion';
-import {LinkButton} from 'sentry/components/button';
 import type {RenderProps} from 'sentry/components/charts/eventsRequest';
 import EventsRequest from 'sentry/components/charts/eventsRequest';
 import {getInterval} from 'sentry/components/charts/utils';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
 import PerformanceDuration from 'sentry/components/performanceDuration';
 import Truncate from 'sentry/components/truncate';
-import {CHART_PALETTE} from 'sentry/constants/chartPalette';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {Series, SeriesDataUnit} from 'sentry/types/echarts';
@@ -19,14 +18,23 @@ import {defined} from 'sentry/utils';
 import {tooltipFormatterUsingAggregateOutputType} from 'sentry/utils/discover/charts';
 import DiscoverQuery from 'sentry/utils/discover/discoverQuery';
 import {DiscoverDatasets} from 'sentry/utils/discover/types';
-import {formatVersion} from 'sentry/utils/formatters';
 import {useMEPSettingContext} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {usePageAlert} from 'sentry/utils/performance/contexts/pageAlert';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
+import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 import useApi from 'sentry/utils/useApi';
 import {useLocation} from 'sentry/utils/useLocation';
 import usePageFilters from 'sentry/utils/usePageFilters';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
+import {formatVersion} from 'sentry/utils/versions/formatVersion';
+import Chart, {ChartType} from 'sentry/views/insights/common/components/chart';
+import {useReleaseSelection} from 'sentry/views/insights/common/queries/useReleases';
+import {STARFISH_CHART_INTERVAL_FIDELITY} from 'sentry/views/insights/common/utils/constants';
+import {appendReleaseFilters} from 'sentry/views/insights/common/utils/releaseComparison';
+import {useInsightsEap} from 'sentry/views/insights/common/utils/useEap';
+import {useModuleURLBuilder} from 'sentry/views/insights/common/utils/useModuleURL';
+import type {TabKey} from 'sentry/views/insights/mobile/screens/views/screenDetailsPage';
+import {ModuleName} from 'sentry/views/insights/types';
+import {Accordion} from 'sentry/views/performance/landing/widgets/components/accordion';
 import {GenericPerformanceWidget} from 'sentry/views/performance/landing/widgets/components/performanceWidget';
 import {
   GrowLink,
@@ -35,6 +43,7 @@ import {
 import {transformDiscoverToList} from 'sentry/views/performance/landing/widgets/transforms/transformDiscoverToList';
 import type {transformEventsRequestToArea} from 'sentry/views/performance/landing/widgets/transforms/transformEventsToArea';
 import type {
+  GenericPerformanceWidgetProps,
   PerformanceWidgetProps,
   QueryDefinition,
   QueryDefinitionWithKey,
@@ -49,19 +58,20 @@ import {
   TOTAL_EXPANDABLE_ROWS_HEIGHT,
 } from 'sentry/views/performance/landing/widgets/utils';
 import {PerformanceWidgetSetting} from 'sentry/views/performance/landing/widgets/widgetDefinitions';
+import {EAP_QUERY_PARAMS} from 'sentry/views/performance/landing/widgets/widgets/settings';
 import {Subtitle} from 'sentry/views/profiling/landing/styles';
 import {RightAlignedCell} from 'sentry/views/replays/deadRageClick/deadRageSelectorCards';
-import Chart, {ChartType} from 'sentry/views/starfish/components/chart';
-import {useReleaseSelection} from 'sentry/views/starfish/queries/useReleases';
-import {STARFISH_CHART_INTERVAL_FIDELITY} from 'sentry/views/starfish/utils/constants';
-import {appendReleaseFilters} from 'sentry/views/starfish/utils/releaseComparison';
 
 type DataType = {
   chart: WidgetDataResult & ReturnType<typeof transformEventsRequestToArea>;
   list: WidgetDataResult & ReturnType<typeof transformDiscoverToList>;
 };
 
-export function transformEventsChartRequest<T extends WidgetDataConstraint>(
+type ComponentData = React.ComponentProps<
+  GenericPerformanceWidgetProps<DataType>['Visualizations'][0]['component']
+>;
+
+function transformEventsChartRequest<T extends WidgetDataConstraint>(
   widgetProps: WidgetPropUnion<T>,
   results: RenderProps,
   _: QueryDefinitionWithKey<T>
@@ -76,7 +86,7 @@ export function transformEventsChartRequest<T extends WidgetDataConstraint>(
     ...results,
     isLoading: results.loading || results.reloading,
     isErrored: results.errored,
-    hasData: defined(data) && !!data.length && !!data[0].data.length,
+    hasData: defined(data) && !!data.length && !!data[0]!.data.length,
     data,
     previousData: results.previousTimeseriesData ?? undefined,
 
@@ -92,6 +102,7 @@ export function transformEventsChartRequest<T extends WidgetDataConstraint>(
 
 function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
   const api = useApi();
+  const theme = useTheme();
   const pageFilter = usePageFilters();
   const mepSetting = useMEPSettingContext();
   const {
@@ -104,7 +115,19 @@ function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
   const {InteractiveTitle} = props;
   const {setPageError} = usePageAlert();
 
-  const field = props.fields[0];
+  const useEap = useInsightsEap();
+
+  const dataset = useInsightsEap()
+    ? DiscoverDatasets.SPANS_EAP_RPC
+    : DiscoverDatasets.SPANS_METRICS;
+
+  const queryParams: Record<string, string> = useEap
+    ? {...EAP_QUERY_PARAMS}
+    : {dataset: DiscoverDatasets.SPANS_METRICS};
+
+  const segmentOp = useEap ? 'span.op' : 'transaction.op';
+
+  const field = props.fields[0]!;
 
   const listQuery = useMemo<QueryDefinition<DataType, WidgetDataResult>>(
     () => ({
@@ -115,16 +138,20 @@ function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
         }
 
         const eventView = provided.eventView.clone();
-        let extraQueryParams = getMEPParamsIfApplicable(mepSetting, props.chartSetting);
+        let extraQueryParams = useEap
+          ? queryParams
+          : getMEPParamsIfApplicable(mepSetting, props.chartSetting);
 
         // Set fields
-        const sortField = {
-          [PerformanceWidgetSetting.SLOW_SCREENS_BY_TTID]: 'count()',
-          [PerformanceWidgetSetting.SLOW_SCREENS_BY_COLD_START]:
-            'count_starts(measurements.app_start_cold)',
-          [PerformanceWidgetSetting.SLOW_SCREENS_BY_WARM_START]:
-            'count_starts(measurements.app_start_warm)',
-        }[props.chartSetting];
+        const sortField: string = (
+          {
+            [PerformanceWidgetSetting.SLOW_SCREENS_BY_TTID]: 'count()',
+            [PerformanceWidgetSetting.SLOW_SCREENS_BY_COLD_START]:
+              'count_starts(measurements.app_start_cold)',
+            [PerformanceWidgetSetting.SLOW_SCREENS_BY_WARM_START]:
+              'count_starts(measurements.app_start_warm)',
+          } as any
+        )[props.chartSetting];
         eventView.fields = [{field: 'transaction'}, {field}, {field: sortField}];
         eventView.sorts = [
           {
@@ -134,16 +161,18 @@ function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
         ];
 
         // Change data set to metrics
-        eventView.dataset = DiscoverDatasets.METRICS;
+        eventView.dataset = dataset;
         extraQueryParams = {
           ...extraQueryParams,
-          dataset: DiscoverDatasets.METRICS,
+          ...queryParams,
         };
 
         // Update query
         const mutableSearch = new MutableSearch(eventView.query);
-        mutableSearch.addFilterValue('event.type', 'transaction');
-        mutableSearch.addFilterValue('transaction.op', 'ui.load');
+        if (!useEap) {
+          mutableSearch.addFilterValue('event.type', 'transaction');
+        }
+        mutableSearch.addFilterValue(segmentOp, 'ui.load');
         eventView.query = appendReleaseFilters(
           mutableSearch,
           primaryRelease,
@@ -196,19 +225,21 @@ function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
           const partialDataParam = true;
 
           eventView.additionalConditions.setFilterValues('transaction', [
-            provided.widgetData.list.data[selectedListIndex].transaction as string,
+            provided.widgetData.list.data[selectedListIndex]!.transaction as string,
           ]);
 
-          eventView.dataset = DiscoverDatasets.METRICS;
+          eventView.dataset = dataset;
           extraQueryParams = {
             ...extraQueryParams,
-            dataset: DiscoverDatasets.METRICS,
+            ...queryParams,
           };
 
           eventView.fields = [{field}, {field: 'release'}];
           const mutableSearch = new MutableSearch(eventView.query);
-          mutableSearch.addFilterValue('event.type', 'transaction');
-          mutableSearch.addFilterValue('transaction.op', 'ui.load');
+          if (!useEap) {
+            mutableSearch.addFilterValue('event.type', 'transaction');
+          }
+          mutableSearch.addFilterValue(segmentOp, 'ui.load');
           eventView.query = appendReleaseFilters(
             mutableSearch,
             primaryRelease,
@@ -257,111 +288,109 @@ function MobileReleaseComparisonListWidget(props: PerformanceWidgetProps) {
     chart: chartQuery,
   };
 
-  const assembleAccordionItems = provided =>
+  const assembleAccordionItems = (provided: ComponentData) =>
     getItems(provided).map(item => ({header: item, content: getChart(provided)}));
 
-  const getChart = provided =>
-    function () {
-      const transformedReleaseSeries: {
-        [releaseVersion: string]: Series;
-      } = {};
+  const getChart = (provided: ComponentData) => {
+    const transformedReleaseSeries: Record<string, Series> = {};
 
-      const series = provided.widgetData.chart.data;
-      if (defined(series)) {
-        series.forEach(({seriesName: release, data}) => {
-          const isPrimary = release === primaryRelease;
+    const series = provided.widgetData.chart.data;
+    if (defined(series)) {
+      series.forEach(({seriesName: release, data}) => {
+        const isPrimary = release === primaryRelease;
 
-          const label = release;
-          const seriesData =
-            data.map(datum => {
-              return {
-                name: datum.name,
-                value: datum.value,
-              } as SeriesDataUnit;
-            }) ?? [];
+        const label = release;
+        const seriesData =
+          data.map(datum => {
+            return {
+              name: datum.name,
+              value: datum.value,
+            } as SeriesDataUnit;
+          }) ?? [];
 
-          const color = isPrimary ? CHART_PALETTE[3][0] : CHART_PALETTE[3][1];
-          transformedReleaseSeries[release] = {
-            seriesName: formatVersion(label),
-            color,
-            data: seriesData,
-          };
-        });
-      }
+        const colors = theme.chart.getColorPalette(3);
+        const color = isPrimary ? colors[0] : colors[1];
+        transformedReleaseSeries[release] = {
+          seriesName: formatVersion(label, true),
+          color,
+          data: seriesData,
+        };
+      });
+    }
 
-      return (
-        <Chart
-          height={props.chartHeight}
-          data={Object.values(transformedReleaseSeries)}
-          loading={provided.widgetData.chart.isLoading}
-          grid={{
-            left: '0',
-            right: '0',
-            top: '8px',
-            bottom: '0',
-          }}
-          type={ChartType.LINE}
-          aggregateOutputFormat="duration"
-          tooltipFormatterOptions={{
-            valueFormatter: value =>
-              tooltipFormatterUsingAggregateOutputType(value, 'duration'),
-          }}
-          error={provided.widgetData.chart.error}
-          disableXAxis
-          showLegend={false}
-        />
-      );
-    };
+    return (
+      <Chart
+        height={props.chartHeight}
+        data={Object.values(transformedReleaseSeries)}
+        loading={provided.widgetData.chart.isLoading}
+        grid={{
+          left: '0',
+          right: '0',
+          top: '8px',
+          bottom: '0',
+        }}
+        type={ChartType.LINE}
+        aggregateOutputFormat="duration"
+        tooltipFormatterOptions={{
+          valueFormatter: value =>
+            tooltipFormatterUsingAggregateOutputType(value, 'duration'),
+        }}
+        // @ts-expect-error TS(2339): Property 'error' does not exist on type 'WidgetDat... Remove this comment to see the full error message
+        error={provided.widgetData.chart.error}
+        disableXAxis
+        showLegend={false}
+      />
+    );
+  };
+
+  const moduleURLBuilder = useModuleURLBuilder();
 
   const isAppStartup = [
     PerformanceWidgetSetting.SLOW_SCREENS_BY_COLD_START,
     PerformanceWidgetSetting.SLOW_SCREENS_BY_WARM_START,
   ].includes(props.chartSetting);
-  const targetModulePath = isAppStartup
-    ? '/performance/mobile/app-startup/'
-    : '/performance/mobile/screens/';
+  const targetModulePath = moduleURLBuilder(ModuleName.MOBILE_VITALS);
   const targetQueryParams = isAppStartup
     ? {
+        tab: 'app_start' satisfies TabKey,
         app_start_type:
           props.chartSetting === PerformanceWidgetSetting.SLOW_SCREENS_BY_COLD_START
             ? 'cold'
             : 'warm',
       }
-    : {};
-  const getItems = provided =>
-    provided.widgetData.list.data.map(
-      listItem =>
-        function () {
-          const transaction = (listItem.transaction as string | undefined) ?? '';
+    : {tab: 'screen_load' satisfies TabKey};
+  const getItems = (provided: ComponentData) =>
+    provided.widgetData.list.data.map((listItem, i) => {
+      const transaction = (listItem.transaction as string | undefined) ?? '';
 
-          return (
-            <Fragment>
-              <GrowLink
-                to={normalizeUrl({
-                  pathname: `${targetModulePath}spans/`,
-                  query: {
-                    project: listItem['project.id'],
-                    transaction,
-                    primaryRelease,
-                    secondaryRelease,
-                    ...normalizeDateTimeParams(location.query),
-                    ...targetQueryParams,
-                  },
-                })}
-              >
-                <Truncate value={transaction} maxLength={40} />
-              </GrowLink>
-              <RightAlignedCell>
-                <StyledDurationWrapper>
-                  <PerformanceDuration milliseconds={listItem[field]} abbreviation />
-                </StyledDurationWrapper>
-              </RightAlignedCell>
-            </Fragment>
-          );
-        }
-    );
+      return (
+        <Fragment key={i}>
+          <GrowLink
+            to={{
+              pathname: `${targetModulePath}/details/`,
+              query: {
+                project: listItem['project.id'],
+                transaction,
+                primaryRelease,
+                secondaryRelease,
+                ...normalizeDateTimeParams(location.query),
+                ...targetQueryParams,
+              },
+            }}
+          >
+            <Truncate value={transaction} maxLength={40} />
+          </GrowLink>
+          <RightAlignedCell>
+            <StyledDurationWrapper>
+              {/* milliseconds expects a number */}
+              <PerformanceDuration milliseconds={listItem[field] as any} abbreviation />
+            </StyledDurationWrapper>
+          </RightAlignedCell>
+        </Fragment>
+      );
+    });
 
-  const Visualizations = [
+  const Visualizations: GenericPerformanceWidgetProps<DataType>['Visualizations'] = [
     {
       component: provided =>
         isLoadingReleases || provided.widgetData.chart.loading ? (

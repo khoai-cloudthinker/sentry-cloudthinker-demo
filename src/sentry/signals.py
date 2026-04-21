@@ -55,7 +55,7 @@ class receivers_raise_on_send:
 
 
 class BetterSignal(Signal):
-    def connect(self, receiver=None, **kwargs):
+    def connect(self, receiver=None, *args, **kwargs):
         """
         Support decorator syntax:
 
@@ -66,7 +66,7 @@ class BetterSignal(Signal):
         """
 
         def wrapped(func):
-            return super(BetterSignal, self).connect(func, **kwargs)
+            return super(BetterSignal, self).connect(func, *args, **kwargs)
 
         if receiver is None:
             return wrapped
@@ -102,7 +102,8 @@ event_received = BetterSignal()  # ["ip", "project"]
 event_accepted = BetterSignal()  # ["ip", "data", "project"]
 
 # Organization Onboarding Signals
-project_created = BetterSignal()  # ["project", "user", "user_id", "default_rules"]
+project_created = BetterSignal()  # ["project", "user", "default_rules"]
+project_transferred = BetterSignal()  # ["old_org_id", "project"]
 
 first_event_received = BetterSignal()  # ["project", "event"]
 # We use signal for consistency with other places but
@@ -112,13 +113,14 @@ first_transaction_received = BetterSignal()  # ["project", "event"]
 first_profile_received = BetterSignal()  # ["project"]
 first_replay_received = BetterSignal()  # ["project"]
 first_feedback_received = BetterSignal()  # ["project"]
+first_flag_received = BetterSignal()  # ["project"]
 first_new_feedback_received = BetterSignal()  # ["project"]
 first_cron_monitor_created = BetterSignal()  # ["project", "user", "from_upsert"]
 cron_monitor_created = BetterSignal()  # ["project", "user", "from_upsert"]
 first_cron_checkin_received = BetterSignal()  # ["project", "monitor_id"]
+first_insight_span_received = BetterSignal()  # ["project", "module"]
 member_invited = BetterSignal()  # ["member", "user"]
 member_joined = BetterSignal()  # ["organization_member_id", "organization_id", "user_id"]
-issue_tracker_used = BetterSignal()  # ["plugin", "project", "user"]
 plugin_enabled = BetterSignal()  # ["plugin", "project", "user"]
 
 email_verified = BetterSignal()  # ["email"]
@@ -133,7 +135,7 @@ save_search_created = BetterSignal()  # ["project", "user"]
 inbound_filter_toggled = BetterSignal()  # ["project"]
 sso_enabled = BetterSignal()  # ["organization_id", "user_id", "provider"]
 data_scrubber_enabled = BetterSignal()  # ["organization"]
-# ["project", "rule", "user", "rule_type", "is_api_token", "duplicate_rule", "wizard_v3"]
+# ["project", "rule", "user", "rule_type", "is_api_token", "duplicate_rule", "wizard_v3", "query_type"]
 alert_rule_created = BetterSignal()
 alert_rule_edited = BetterSignal()  # ["project", "rule", "user", "rule_type", "is_api_token"]
 repo_linked = BetterSignal()  # ["repo", "user"]

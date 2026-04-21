@@ -13,7 +13,6 @@ import {
   getCrashReportApiIntroduction,
   getCrashReportInstallDescription,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/feedbackOnboarding';
-import {getJavaMetricsOnboarding} from 'sentry/components/onboarding/gettingStartedDoc/utils/metricsOnboarding';
 import {t, tct} from 'sentry/locale';
 import {getPackageVersion} from 'sentry/utils/gettingStartedDocs/getPackageVersion';
 
@@ -21,6 +20,11 @@ export enum PackageManager {
   GRADLE = 'gradle',
   MAVEN = 'maven',
   SBT = 'sbt',
+}
+
+export enum YesNo {
+  YES = 'yes',
+  NO = 'no',
 }
 
 const packageManagerName: Record<PackageManager, string> = {
@@ -44,6 +48,19 @@ const platformOptions = {
       {
         label: packageManagerName[PackageManager.SBT],
         value: PackageManager.SBT,
+      },
+    ],
+  },
+  opentelemetry: {
+    label: t('OpenTelemetry'),
+    items: [
+      {
+        label: t('With OpenTelemetry'),
+        value: YesNo.YES,
+      },
+      {
+        label: t('Without OpenTelemetry'),
+        value: YesNo.NO,
       },
     ],
   },
@@ -117,14 +134,33 @@ const getMavenInstallSnippet = (params: Params) => `
   ...
 </build>`;
 
+const getOpenTelemetryRunSnippet = (params: Params) => `
+SENTRY_PROPERTIES_FILE=sentry.properties java -javaagent:sentry-opentelemetry-agent-${getPackageVersion(params, 'sentry.java.opentelemetry-agent', '8.0.0')}.jar -jar your-application.jar
+`;
+
+const getSentryPropertiesSnippet = (params: Params) => `
+dsn=${params.dsn.public}
+# Add data like request headers and IP for users,
+# see https://docs.sentry.io/platforms/java/data-management/data-collected/ for more info
+send-default-pii=true${
+  params.isPerformanceSelected
+    ? `
+traces-sample-rate=1.0`
+    : ''
+}`;
+
 const getConfigureSnippet = (params: Params) => `
 import io.sentry.Sentry;
 
 Sentry.init(options -> {
-  options.setDsn("${params.dsn}");${
+  options.setDsn("${params.dsn.public}");
+
+  // Add data like request headers and IP for users,
+  // see https://docs.sentry.io/platforms/java/data-management/data-collected/ for more info
+  options.setSendDefaultPii(true);${
     params.isPerformanceSelected
       ? `
-  // Set tracesSampleRate to 1.0 to capture 100% of transactions for performance monitoring.
+  // Set tracesSampleRate to 1.0 to capture 100% of transactions for tracing.
   // We recommend adjusting this value in production.
   options.setTracesSampleRate(1.0);`
       : ''
@@ -162,9 +198,9 @@ const onboarding: OnboardingConfig<PlatformOptions> = {
       configurations: [
         {
           description: tct(
-            'To see source context in Sentry, you have to generate an auth token by visiting the [link:Organization Auth Tokens] settings. You can then set the token as an environment variable that is used by the build plugins.',
+            'To see source context in Sentry, you have to generate an auth token by visiting the [link:Organization Tokens] settings. You can then set the token as an environment variable that is used by the build plugins.',
             {
-              link: <Link to="/settings/auth-tokens/" />,
+              link: <Link to={`/settings/${params.organization.slug}/auth-tokens/`} />,
             }
           ),
           language: 'bash',
@@ -225,6 +261,26 @@ const onboarding: OnboardingConfig<PlatformOptions> = {
               },
             ]
           : []),
+        ...(params.platformOptions.opentelemetry === YesNo.YES
+          ? [
+              {
+                description: tct(
+                  "When running your application, please add our [code:sentry-opentelemetry-agent] to the [code:java] command. You can download the latest version of the [code:sentry-opentelemetry-agent.jar] from [linkMC:MavenCentral]. It's also available as a [code:ZIP] containing the [code:JAR] used on this page on [linkGH:GitHub].",
+                  {
+                    code: <code />,
+                    linkMC: (
+                      <ExternalLink href="https://search.maven.org/artifact/io.sentry/sentry-opentelemetry-agent" />
+                    ),
+                    linkGH: (
+                      <ExternalLink href="https://github.com/getsentry/sentry-java/releases/" />
+                    ),
+                  }
+                ),
+                language: 'bash',
+                code: getOpenTelemetryRunSnippet(params),
+              },
+            ]
+          : []),
       ],
       additionalInfo: tct(
         'If you prefer to manually upload your source code to Sentry, please refer to [link:Manually Uploading Source Context].',
@@ -237,18 +293,34 @@ const onboarding: OnboardingConfig<PlatformOptions> = {
     },
   ],
   configure: params => [
-    {
-      type: StepType.CONFIGURE,
-      description: t(
-        "Configure Sentry as soon as possible in your application's lifecycle:"
-      ),
-      configurations: [
-        {
-          language: 'java',
-          code: getConfigureSnippet(params),
+    params.platformOptions.opentelemetry === YesNo.YES
+      ? {
+          type: StepType.CONFIGURE,
+          description: tct(
+            "Here's the [code:sentry.properties] file that goes with the [code:java] command above:",
+            {
+              code: <code />,
+            }
+          ),
+          configurations: [
+            {
+              language: 'java',
+              code: getSentryPropertiesSnippet(params),
+            },
+          ],
+        }
+      : {
+          type: StepType.CONFIGURE,
+          description: t(
+            "Configure Sentry as soon as possible in your application's lifecycle:"
+          ),
+          configurations: [
+            {
+              language: 'java',
+              code: getConfigureSnippet(params),
+            },
+          ],
         },
-      ],
-    },
   ],
   verify: () => [
     {
@@ -285,14 +357,6 @@ const onboarding: OnboardingConfig<PlatformOptions> = {
       name: t('Examples'),
       description: t('Check out our sample applications.'),
       link: 'https://github.com/getsentry/sentry-java/tree/main/sentry-samples',
-    },
-    {
-      id: 'performance-monitoring',
-      name: t('Performance Monitoring'),
-      description: t(
-        'Stay ahead of latency issues and trace every slow transaction to a poor-performing API call or database query.'
-      ),
-      link: 'https://docs.sentry.io/platforms/java/performance/',
     },
   ],
 };
@@ -351,7 +415,6 @@ const docs: Docs<PlatformOptions> = {
   platformOptions,
   feedbackOnboardingCrashApi: feedbackOnboardingCrashApiJava,
   crashReportOnboarding: feedbackOnboardingCrashApiJava,
-  customMetricsOnboarding: getJavaMetricsOnboarding(),
   onboarding,
 };
 

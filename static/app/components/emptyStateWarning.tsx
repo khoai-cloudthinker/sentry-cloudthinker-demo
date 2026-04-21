@@ -21,13 +21,13 @@ function EmptyStateWarning({small = false, withIcon = true, children, className}
     </EmptyMessage>
   ) : (
     <EmptyStreamWrapper data-test-id="empty-state" className={className}>
-      {withIcon && <IconSearch legacySize="54px" />}
+      {withIcon && <IconSearch color="gray300" legacySize="54px" />}
       {children}
     </EmptyStreamWrapper>
   );
 }
 
-const EmptyStreamWrapper = styled('div')`
+export const EmptyStreamWrapper = styled('div')`
   text-align: center;
   font-size: 22px;
   padding: ${space(4)} ${space(2)};
@@ -41,7 +41,6 @@ const EmptyStreamWrapper = styled('div')`
   }
 
   > svg {
-    fill: ${p => p.theme.gray200};
     margin-bottom: ${space(2)};
   }
 `;
@@ -49,7 +48,7 @@ const EmptyStreamWrapper = styled('div')`
 const SmallMessage = styled('div')`
   display: flex;
   align-items: center;
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
   font-size: ${p => p.theme.fontSizeExtraLarge};
   line-height: 1em;
 `;

@@ -1,4 +1,4 @@
-import {forwardRef, Fragment} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
 import {IconSettings} from 'sentry/icons/iconSettings';
@@ -8,7 +8,7 @@ import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
 import type {VirtualizedTreeNode} from 'sentry/utils/profiling/hooks/useVirtualizedTree/VirtualizedTreeNode';
 import type {VirtualizedTreeRenderedRow} from 'sentry/utils/profiling/hooks/useVirtualizedTree/virtualizedTreeUtils';
 
-export const enum CallTreeTableClassNames {
+const enum CallTreeTableClassNames {
   ROW = 'CallTreeTableRow',
   CELL = 'CallTreeTableTableCell',
   FRAME_CELL = 'CallTreeTableTableCellFrame',
@@ -235,7 +235,7 @@ export const CallTreeTableHeaderButton = styled('button')`
   border: none;
   background-color: ${props => props.theme.surface200};
   transition: background-color 100ms ease-in-out;
-  line-height: 24px;
+  line-height: 29px;
 
   svg {
     width: 10px;
@@ -384,25 +384,24 @@ interface CallTreeTableRowProps {
   onMouseEnter: () => void;
   tabIndex: number;
   top: string;
+  ref?: React.Ref<HTMLDivElement>;
 }
-export const CallTreeTableRow = forwardRef<HTMLDivElement, CallTreeTableRowProps>(
-  (props, ref) => {
-    return (
-      <div
-        ref={ref}
-        className={CallTreeTableClassNames.ROW}
-        style={{top: props.top}}
-        tabIndex={props.tabIndex}
-        onClick={props.onClick}
-        onKeyDown={props.onKeyDown}
-        onMouseEnter={props.onMouseEnter}
-        onContextMenu={props.onContextMenu}
-      >
-        {props.children}
-      </div>
-    );
-  }
-);
+export function CallTreeTableRow({ref, ...props}: CallTreeTableRowProps) {
+  return (
+    <div
+      ref={ref}
+      className={CallTreeTableClassNames.ROW}
+      style={{top: props.top}}
+      tabIndex={props.tabIndex}
+      onClick={props.onClick}
+      onKeyDown={props.onKeyDown}
+      onMouseEnter={props.onMouseEnter}
+      onContextMenu={props.onContextMenu}
+    >
+      {props.children}
+    </div>
+  );
+}
 
 interface CallTreeTableColumns {
   formatDuration: (value: number) => string;

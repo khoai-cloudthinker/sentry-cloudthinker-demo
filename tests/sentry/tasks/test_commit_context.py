@@ -8,8 +8,17 @@ import responses
 from celery.exceptions import Retry
 from django.utils import timezone
 
+from sentry.constants import ObjectStatus
 from sentry.integrations.github.integration import GitHubIntegrationProvider
-from sentry.integrations.mixins.commit_context import CommitInfo, FileBlameInfo, SourceLineInfo
+from sentry.integrations.services.integration import integration_service
+from sentry.integrations.source_code_management.commit_context import (
+    CommitContextIntegration,
+    CommitInfo,
+    FileBlameInfo,
+    SourceLineInfo,
+)
+from sentry.integrations.source_code_management.metrics import CommitContextHaltReason
+from sentry.integrations.types import EventLifecycleOutcome
 from sentry.models.commit import Commit
 from sentry.models.commitauthor import CommitAuthor
 from sentry.models.groupowner import GroupOwner, GroupOwnerType
@@ -21,22 +30,20 @@ from sentry.models.pullrequest import (
     PullRequestCommit,
 )
 from sentry.models.repository import Repository
-from sentry.services.hybrid_cloud.integration import integration_service
 from sentry.shared_integrations.exceptions import ApiError
-from sentry.tasks.commit_context import (
-    PR_COMMENT_WINDOW,
-    process_commit_context,
-    queue_comment_task_if_needed,
-)
+from sentry.silo.base import SiloMode
+from sentry.tasks.commit_context import PR_COMMENT_WINDOW, process_commit_context
+from sentry.testutils.asserts import assert_halt_metric
 from sentry.testutils.cases import IntegrationTestCase, TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
+from sentry.testutils.silo import assume_test_silo_mode
 from sentry.testutils.skips import requires_snuba
 from sentry.utils.committers import get_frame_paths
 
 pytestmark = [requires_snuba]
 
 
-class TestCommitContextMixin(TestCase):
+class TestCommitContextIntegration(TestCase):
     def setUp(self):
         self.project = self.create_project()
         self.repo = Repository.objects.create(
@@ -66,7 +73,7 @@ class TestCommitContextMixin(TestCase):
             data={
                 "message": "Kaboom!",
                 "platform": "python",
-                "timestamp": iso_format(before_now(seconds=10)),
+                "timestamp": before_now(seconds=10).isoformat(),
                 "stacktrace": {
                     "frames": [
                         {
@@ -95,7 +102,7 @@ class TestCommitContextMixin(TestCase):
         )
 
 
-class TestCommitContextAllFrames(TestCommitContextMixin):
+class TestCommitContextAllFrames(TestCommitContextIntegration):
     def setUp(self):
         super().setUp()
         self.blame_recent = FileBlameInfo(
@@ -155,9 +162,40 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
             ),
         )
 
+    @patch(
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
+    )
+    def test_inactive_integration(self, mock_get_commit_context):
+        """
+        Early return if the integration is not active
+        """
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            self.integration.update(status=ObjectStatus.DISABLED)
+
+        with self.tasks():
+            assert not GroupOwner.objects.filter(group=self.event.group).exists()
+            existing_commit = self.create_commit(
+                project=self.project,
+                repo=self.repo,
+                author=self.commit_author,
+                key="existing-commit",
+            )
+            existing_commit.update(message="")
+            assert Commit.objects.count() == 2
+            event_frames = get_frame_paths(self.event)
+            process_commit_context(
+                event_id=self.event.event_id,
+                event_platform=self.event.platform,
+                event_frames=event_frames,
+                group_id=self.event.group_id,
+                project_id=self.event.project_id,
+            )
+
+        assert not mock_get_commit_context.called
+
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_success_existing_commit(self, mock_get_commit_context, mock_record):
         """
@@ -219,7 +257,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_success_create_commit(self, mock_get_commit_context, mock_record):
         """
@@ -241,6 +279,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
             organization_id=self.organization.id, email="admin2@localhost"
         )
         created_commit = Commit.objects.get(key="commit-id")
+        assert created_commit.author is not None
         assert created_commit.author.id == created_commit_author.id
 
         assert created_commit.organization_id == self.organization.id
@@ -264,7 +303,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_success_multiple_blames(self, mock_get_commit_context, mock_record):
         """
@@ -300,7 +339,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_maps_correct_files(self, mock_get_commit_context, mock_record):
         """
@@ -371,7 +410,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_failure_no_inapp_frames(
         self, mock_get_commit_context, mock_record, mock_process_suspect_commits
@@ -384,7 +423,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
             data={
                 "message": "Kaboom!",
                 "platform": "python",
-                "timestamp": iso_format(before_now(seconds=10)),
+                "timestamp": before_now(seconds=10).isoformat(),
                 "stacktrace": {
                     "frames": [
                         {
@@ -449,7 +488,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_failure_no_blames(
         self, mock_get_commit_context, mock_record, mock_process_suspect_commits, mock_logger_info
@@ -508,7 +547,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_failure_old_blame(
         self, mock_get_commit_context, mock_record, mock_process_suspect_commits, mock_logger_info
@@ -565,7 +604,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
         side_effect=ApiError("Unknown API error"),
     )
     def test_retry_on_bad_api_error(self, mock_get_commit_context, mock_process_suspect_commits):
@@ -591,7 +630,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
         side_effect=ApiError("File not found", code=404),
     )
     def test_no_retry_on_expected_api_error(
@@ -619,7 +658,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
     @patch("celery.app.task.Task.request")
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
         side_effect=ApiError("Unknown API error"),
     )
     def test_falls_back_on_max_retries(
@@ -651,7 +690,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
     @patch("sentry.integrations.utils.commit_context.logger.exception")
     @patch("sentry.tasks.groupowner.process_suspect_commits.delay")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
         side_effect=Exception("some other error"),
     )
     def test_failure_unknown(
@@ -700,7 +739,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
     @patch("sentry.analytics.record")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames",
+        "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
     )
     def test_filters_invalid_and_dedupes_frames(self, mock_get_commit_context, mock_record):
         """
@@ -723,15 +762,6 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
                 "in_app": True,
                 "filename": "sentry/tasks.py",
                 # No lineno
-            },
-            {
-                "function": "something_else",
-                "abs_path": "/usr/src/sentry/src/sentry/invalid_1.py",
-                "module": "sentry.invalid_1",
-                "in_app": True,
-                # Bad path with backslashes
-                "filename": "sentry/invalid_1.py\\other",
-                "lineno": 39,
             },
             {
                 "function": "something_else",
@@ -794,7 +824,7 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
             group_id=self.event.group_id,
             event_id=self.event.event_id,
             # 1 was a duplicate, 2 filtered out because of missing properties
-            num_frames=3,
+            num_frames=2,
             num_unique_commits=1,
             num_unique_commit_authors=1,
             # Only 1 successfully mapped frame of the 6 total
@@ -806,10 +836,11 @@ class TestCommitContextAllFrames(TestCommitContextMixin):
 
 
 @patch(
-    "sentry.integrations.github.GitHubIntegration.get_commit_context_all_frames", return_value=[]
+    "sentry.integrations.github.integration.GitHubIntegration.get_commit_context_all_frames",
+    return_value=[],
 )
-@patch("sentry.tasks.integrations.github.pr_comment.github_comment_workflow.delay")
-class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
+@patch("sentry.integrations.source_code_management.tasks.pr_comment_workflow.delay")
+class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextIntegration):
     provider = GitHubIntegrationProvider
     base_url = "https://api.github.com"
 
@@ -1155,9 +1186,12 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
             assert not mock_comment_workflow.called
             assert len(PullRequestCommit.objects.all()) == 0
 
+    @patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
     @responses.activate
-    def test_gh_comment_debounces(self, get_jwt, mock_comment_workflow, mock_get_commit_context):
+    def test_gh_comment_debounces(
+        self, get_jwt, mock_record, mock_comment_workflow, mock_get_commit_context
+    ):
         mock_get_commit_context.return_value = [self.blame]
         self.add_responses()
         assert not GroupOwner.objects.filter(group=self.event.group).exists()
@@ -1165,7 +1199,7 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
         groupowner = GroupOwner.objects.create(
             group_id=self.event.group_id,
             type=GroupOwnerType.SUSPECT_COMMIT.value,
-            user_id="1",
+            user_id=1,
             project_id=self.event.project_id,
             organization_id=self.project.organization_id,
             context={"commitId": self.commit.id},
@@ -1178,20 +1212,35 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
         assert integration
 
         install = integration.get_installation(organization_id=self.code_mapping.organization_id)
+        assert isinstance(install, CommitContextIntegration)
 
         with self.tasks():
-            queue_comment_task_if_needed(
-                commit=self.commit, group_owner=groupowner, repo=self.repo, installation=install
+            install.queue_pr_comment_task_if_needed(
+                project=self.project,
+                commit=self.commit,
+                group_owner=groupowner,
+                group_id=self.event.group_id,
             )
-            queue_comment_task_if_needed(
-                commit=self.commit, group_owner=groupowner, repo=self.repo, installation=install
+            install.queue_pr_comment_task_if_needed(
+                project=self.project,
+                commit=self.commit,
+                group_owner=groupowner,
+                group_id=self.event.group_id,
             )
             assert mock_comment_workflow.call_count == 1
 
+        start_1, success_1, start_2, halt_2 = mock_record.mock_calls
+        assert start_1.args[0] == EventLifecycleOutcome.STARTED
+        assert success_1.args[0] == EventLifecycleOutcome.SUCCESS
+        assert start_2.args[0] == EventLifecycleOutcome.STARTED
+        assert halt_2.args[0] == EventLifecycleOutcome.HALTED
+        assert_halt_metric(mock_record, CommitContextHaltReason.ALREADY_QUEUED)
+
+    @patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
     @responses.activate
     def test_gh_comment_multiple_comments(
-        self, get_jwt, mock_comment_workflow, mock_get_commit_context
+        self, get_jwt, mock_record, mock_comment_workflow, mock_get_commit_context
     ):
         self.add_responses()
 
@@ -1200,7 +1249,7 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
         groupowner = GroupOwner.objects.create(
             group_id=self.event.group_id,
             type=GroupOwnerType.SUSPECT_COMMIT.value,
-            user_id="1",
+            user_id=1,
             project_id=self.event.project_id,
             organization_id=self.project.organization_id,
             context={"commitId": self.commit.id},
@@ -1213,6 +1262,7 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
         assert integration
 
         install = integration.get_installation(organization_id=self.code_mapping.organization_id)
+        assert isinstance(install, CommitContextIntegration)
 
         # open PR comment
         PullRequestComment.objects.create(
@@ -1225,10 +1275,23 @@ class TestGHCommentQueuing(IntegrationTestCase, TestCommitContextMixin):
         )
 
         with self.tasks():
-            queue_comment_task_if_needed(
-                commit=self.commit, group_owner=groupowner, repo=self.repo, installation=install
+            install.queue_pr_comment_task_if_needed(
+                project=self.project,
+                commit=self.commit,
+                group_owner=groupowner,
+                group_id=self.event.group_id,
             )
-            queue_comment_task_if_needed(
-                commit=self.commit, group_owner=groupowner, repo=self.repo, installation=install
+            install.queue_pr_comment_task_if_needed(
+                project=self.project,
+                commit=self.commit,
+                group_owner=groupowner,
+                group_id=self.event.group_id,
             )
             assert mock_comment_workflow.call_count == 1
+
+        start_1, success_1, start_2, halt_2 = mock_record.mock_calls
+        assert start_1.args[0] == EventLifecycleOutcome.STARTED
+        assert success_1.args[0] == EventLifecycleOutcome.SUCCESS
+        assert start_2.args[0] == EventLifecycleOutcome.STARTED
+        assert halt_2.args[0] == EventLifecycleOutcome.HALTED
+        assert_halt_metric(mock_record, CommitContextHaltReason.ALREADY_QUEUED)

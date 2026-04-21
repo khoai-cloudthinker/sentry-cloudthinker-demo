@@ -21,10 +21,14 @@ from snuba_sdk import (
 from snuba_sdk.expressions import Expression
 from snuba_sdk.orderby import Direction, OrderBy
 
-from sentry.api.event_search import ParenExpression, SearchConfig, SearchFilter
+from sentry import options
+from sentry.api.event_search import ParenExpression, QueryToken, SearchConfig, SearchFilter
+from sentry.api.exceptions import BadRequest
 from sentry.models.organization import Organization
 from sentry.replays.lib.query import all_values_for_tag_key
 from sentry.replays.usecases.query import (
+    PREFERRED_SOURCE,
+    VIEWED_BY_DENYLIST_MSG,
     Paginators,
     execute_query,
     make_full_aggregation_query,
@@ -39,6 +43,11 @@ MAX_REPLAY_LENGTH_HOURS = 1
 ELIGIBLE_SUBQUERY_SORTS = {"started_at", "browser.name", "os.name"}
 
 
+# Compatibility function for getsentry code.
+def query_replays_collection(*args, **kwargs):
+    return query_replays_collection_paginated(*args, **kwargs).response
+
+
 def query_replays_collection_paginated(
     project_ids: list[int],
     start: datetime,
@@ -48,7 +57,8 @@ def query_replays_collection_paginated(
     sort: str | None,
     limit: int,
     offset: int,
-    search_filters: Sequence[SearchFilter],
+    search_filters: Sequence[QueryToken],
+    preferred_source: PREFERRED_SOURCE,
     organization: Organization | None = None,
     actor: Any | None = None,
 ):
@@ -66,6 +76,7 @@ def query_replays_collection_paginated(
         period_start=start,
         period_stop=end,
         request_user_id=actor.id if actor else None,
+        preferred_source=preferred_source,
     )
 
 
@@ -110,6 +121,10 @@ def query_replay_viewed_by_ids(
         project_ids = project_id
     else:
         project_ids = [project_id]
+
+    for project_id in project_ids:
+        if project_id in options.get("replay.viewed-by.project-denylist"):
+            raise BadRequest(message=VIEWED_BY_DENYLIST_MSG)
 
     return execute_query(
         query=make_full_aggregation_query(
@@ -184,12 +199,17 @@ def query_replays_dataset_tagkey_values(
     end: datetime,
     environment: str | None,
     tag_key: str,
+    tag_substr_query: str | None,
     tenant_ids: dict[str, Any] | None,
 ):
-    """Query replay tagkey values. Like our other tag functionality, aggregates do not work here."""
+    """
+    Query replay tagkey values. Like our other tag functionality, aggregates do not work here.
+    This function is used by the tagstore backend, which expects a `tag_value` key in each result object.
+
+    @param tag_substr_query: used to filter tag values with a case-insensitive substring.
+    """
 
     where = []
-
     if environment:
         where.append(Condition(Column("environment"), Op.IN, environment))
 
@@ -209,6 +229,15 @@ def query_replays_dataset_tagkey_values(
         # using identity to alias the column
         aggregated_column = Function("identity", parameters=[grouped_column], alias="tag_value")
 
+    if tag_substr_query:
+        where.append(
+            Condition(
+                Function("positionCaseInsensitive", parameters=[grouped_column, tag_substr_query]),
+                Op.NEQ,
+                0,
+            )
+        )
+
     snuba_request = Request(
         dataset="replays",
         app_id="replay-backend-web",
@@ -221,6 +250,7 @@ def query_replays_dataset_tagkey_values(
                 aggregated_column,
             ],
             where=[
+                *where,
                 Condition(Column("project_id"), Op.IN, project_ids),
                 Condition(Column("timestamp"), Op.LT, end),
                 Condition(Column("timestamp"), Op.GTE, start),
@@ -230,7 +260,6 @@ def query_replays_dataset_tagkey_values(
                         Condition(Column("is_archived"), Op.IS_NULL),
                     ]
                 ),
-                *where,
             ],
             orderby=[OrderBy(Column("times_seen"), Direction.DESC)],
             groupby=[grouped_column],
@@ -313,7 +342,6 @@ def _sorted_aggregated_urls(agg_urls_column, alias):
 
 replay_url_parser_config = SearchConfig(
     numeric_keys={
-        "duration",
         "count_errors",
         "count_segments",
         "count_urls",
@@ -322,7 +350,11 @@ replay_url_parser_config = SearchConfig(
         "activity",
         "count_warnings",
         "count_infos",
+        "count_traces",
+        "count_screens",
     },
+    duration_keys={"duration"},
+    boolean_keys={"is_archived"},
 )
 
 
@@ -526,12 +558,17 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "browser": ["browser_name", "browser_version"],
     "device": ["device_name", "device_brand", "device_family", "device_model"],
     "sdk": ["sdk_name", "sdk_version"],
+    "ota_updates": ["ota_updates_channel", "ota_updates_runtime_version", "ota_updates_update_id"],
     "tags": ["tk", "tv"],
     # Nested fields.  Useful for selecting searchable fields.
     "user.id": ["user_id"],
     "user.email": ["user_email"],
     "user.username": ["user_username"],
     "user.ip": ["user_ip"],
+    "user.geo.city": ["user_geo_city"],
+    "user.geo.country_code": ["user_geo_country_code"],
+    "user.geo.region": ["user_geo_region"],
+    "user.geo.subdivision": ["user_geo_subdivision"],
     "os.name": ["os_name"],
     "os.version": ["os_version"],
     "browser.name": ["browser_name"],
@@ -542,6 +579,9 @@ FIELD_QUERY_ALIAS_MAP: dict[str, list[str]] = {
     "device.model": ["device_model"],
     "sdk.name": ["sdk_name"],
     "sdk.version": ["sdk_version"],
+    "ota_updates.channel": ["ota_updates_channel"],
+    "ota_updates.runtime_version": ["ota_updates_runtime_version"],
+    "ota_updates.update_id": ["ota_updates_update_id"],
     # Click actions
     "click.alt": ["click.alt"],
     "click.label": ["click.aria_label"],
@@ -684,6 +724,10 @@ QUERY_ALIAS_COLUMN_MAP = {
         parameters=[anyIfNonZeroIP(column_name="ip_address_v4", aliased=False)],
         alias="user_ip",
     ),
+    "user_geo_city": anyIf(column_name="user_geo_city"),
+    "user_geo_country_code": anyIf(column_name="user_geo_country_code"),
+    "user_geo_region": anyIf(column_name="user_geo_region"),
+    "user_geo_subdivision": anyIf(column_name="user_geo_subdivision"),
     "os_name": anyIf(column_name="os_name"),
     "os_version": anyIf(column_name="os_version"),
     "browser_name": anyIf(column_name="browser_name"),
@@ -694,6 +738,9 @@ QUERY_ALIAS_COLUMN_MAP = {
     "device_model": anyIf(column_name="device_model"),
     "sdk_name": anyIf(column_name="sdk_name"),
     "sdk_version": anyIf(column_name="sdk_version"),
+    "ota_updates_channel": anyIf(column_name="ota_updates_channel"),
+    "ota_updates_runtime_version": anyIf(column_name="ota_updates_runtime_version"),
+    "ota_updates_update_id": anyIf(column_name="ota_updates_update_id"),
     "tk": Function("groupArrayArray", parameters=[Column("tags.key")], alias="tk"),
     "tv": Function("groupArrayArray", parameters=[Column("tags.value")], alias="tv"),
     "click.alt": Function("groupArray", parameters=[Column("click_alt")], alias="click_alt"),
@@ -806,7 +853,7 @@ def select_from_fields(fields: list[str], user_id: int | None) -> list[Column | 
     return selection
 
 
-def _extract_children(expression: ParenExpression) -> Generator[SearchFilter, None, None]:
+def _extract_children(expression: ParenExpression) -> Generator[SearchFilter]:
     for child in expression.children:
         if isinstance(child, SearchFilter):
             yield child

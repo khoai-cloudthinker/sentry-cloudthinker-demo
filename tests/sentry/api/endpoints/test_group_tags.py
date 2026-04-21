@@ -1,5 +1,5 @@
 from sentry.testutils.cases import APITestCase, PerformanceIssueTestCase, SnubaTestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 
 
 class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
@@ -9,7 +9,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 "fingerprint": ["group-1"],
                 "tags": {"foo": "bar", "biz": "baz"},
                 "release": "releaseme",
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -18,7 +18,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 "fingerprint": ["group-1"],
                 "tags": {"foo": "quux"},
                 "release": "releaseme",
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -27,7 +27,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-2"],
                 "tags": {"abc": "xyz"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -129,7 +129,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "tags": {"foo": "bar", "biz": "baz"},
                 "environment": "prod",
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -149,7 +149,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
         self.store_event(
             data={
                 "fingerprint": ["put-me-in-group1"],
-                "timestamp": iso_format(min_ago),
+                "timestamp": min_ago.isoformat(),
                 "environment": env.name,
                 "tags": {"foo": "bar"},
             },
@@ -158,7 +158,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
         event2 = self.store_event(
             data={
                 "fingerprint": ["put-me-in-group1"],
-                "timestamp": iso_format(min_ago),
+                "timestamp": min_ago.isoformat(),
                 "environment": env2.name,
                 "tags": {"biz": "baz"},
             },
@@ -178,7 +178,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-1"],
                 "tags": {"device": "SM-G9910"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -186,7 +186,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-1"],
                 "tags": {"device": "iPhone14,3"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -194,7 +194,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-1"],
                 "tags": {"device": "random-model"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -223,7 +223,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 data={
                     "fingerprint": ["group-1"],
                     "tags": {"os": "iOS"},
-                    "timestamp": iso_format(before_now(minutes=1)),
+                    "timestamp": before_now(minutes=1).isoformat(),
                 },
                 project_id=self.project.id,
             )
@@ -232,7 +232,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 data={
                     "fingerprint": ["group-1"],
                     "tags": {"os": "android"},
-                    "timestamp": iso_format(before_now(minutes=1)),
+                    "timestamp": before_now(minutes=1).isoformat(),
                 },
                 project_id=self.project.id,
             )
@@ -240,7 +240,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-1"],
                 "tags": {"os": "windows"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -266,7 +266,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 data={
                     "fingerprint": ["group-1"],
                     "tags": {"device.class": "1"},
-                    "timestamp": iso_format(before_now(minutes=1)),
+                    "timestamp": before_now(minutes=1).isoformat(),
                 },
                 project_id=self.project.id,
             )
@@ -275,7 +275,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
                 data={
                     "fingerprint": ["group-1"],
                     "tags": {"device.class": "2"},
-                    "timestamp": iso_format(before_now(minutes=1)),
+                    "timestamp": before_now(minutes=1).isoformat(),
                 },
                 project_id=self.project.id,
             )
@@ -283,7 +283,7 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
             data={
                 "fingerprint": ["group-1"],
                 "tags": {"device.class": "3"},
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -303,3 +303,202 @@ class GroupTagsTest(APITestCase, SnubaTestCase, PerformanceIssueTestCase):
         assert top_values[0]["value"] == "high"
         assert top_values[1]["value"] == "low"
         assert top_values[2]["value"] == "medium"
+
+    def test_flags(self):
+        event1 = self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "tags": {"foo": "bar"},
+                "release": "releaseme",
+                "timestamp": before_now(minutes=1).isoformat(),
+                "contexts": {
+                    "flags": {
+                        "values": [
+                            {"flag": "hello", "result": True},
+                            {"flag": "goodbye", "result": False},
+                        ]
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "timestamp": before_now(minutes=2).isoformat(),
+                "contexts": {
+                    "flags": {
+                        "values": [
+                            {"flag": "hello", "result": False},
+                            {"flag": "world", "result": True},
+                        ]
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "timestamp": before_now(minutes=3).isoformat(),
+                "contexts": {"flags": {"values": [{"flag": "hello", "result": False}]}},
+            },
+            project_id=self.project.id,
+        )
+
+        self.store_event(
+            data={
+                "fingerprint": ["group-2"],
+                "timestamp": before_now(minutes=1).isoformat(),
+                "contexts": {
+                    "flags": {
+                        "values": [
+                            {"flag": "hello", "result": False},
+                            {"flag": "group2", "result": True},
+                        ]
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+
+        self.login_as(user=self.user)
+
+        url = f"/api/0/issues/{event1.group.id}/tags/?useFlagsBackend=1"
+        response = self.client.get(url, format="json")
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 3
+
+        data = sorted(response.data, key=lambda r: r["key"])
+
+        assert data[0]["key"] == "goodbye"
+        assert len(data[0]["topValues"]) == 1
+        assert data[0]["topValues"][0]["value"] == "false"
+        assert data[0]["topValues"][0]["count"] == 1
+        assert data[0]["totalValues"] == 1
+
+        assert data[1]["key"] == "hello"
+        assert len(data[1]["topValues"]) == 2
+        assert data[1]["topValues"][0]["value"] == "false"
+        assert data[1]["topValues"][0]["count"] == 2
+        assert data[1]["topValues"][1]["value"] == "true"
+        assert data[1]["topValues"][1]["count"] == 1
+        assert data[1]["totalValues"] == 3
+
+        assert data[2]["key"] == "world"
+        assert len(data[2]["topValues"]) == 1
+        assert data[2]["topValues"][0]["value"] == "true"
+        assert data[2]["topValues"][0]["count"] == 1
+        assert data[2]["totalValues"] == 1
+
+        # Use the key= queryparam to grab results for specific tags
+        url = f"/api/0/issues/{event1.group.id}/tags/?key=hello&key=world&useFlagsBackend=1"
+        response = self.client.get(url, format="json")
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 2
+
+        data = sorted(response.data, key=lambda r: r["key"])
+        assert data[0]["key"] == "hello"
+        assert data[1]["key"] == "world"
+
+    def test_flags_limit(self):
+        for i in range(10):
+            event = self.store_event(
+                data={
+                    "fingerprint": ["group-1"],
+                    "timestamp": before_now(minutes=1).isoformat(),
+                    "contexts": {
+                        "flags": {
+                            "values": [
+                                {"flag": "hello", "result": i},
+                            ]
+                        }
+                    },
+                },
+                project_id=self.project.id,
+            )
+        self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "timestamp": before_now(minutes=1).isoformat(),
+                "contexts": {
+                    "flags": {
+                        "values": [
+                            {"flag": "hello", "result": 3},
+                        ]
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+        self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "timestamp": before_now(minutes=1).isoformat(),
+                "contexts": {
+                    "flags": {
+                        "values": [
+                            {"flag": "hello", "result": 4},
+                        ]
+                    }
+                },
+            },
+            project_id=self.project.id,
+        )
+        for _ in range(2):
+            self.store_event(
+                data={
+                    "fingerprint": ["group-1"],
+                    "timestamp": before_now(minutes=1).isoformat(),
+                    "contexts": {
+                        "flags": {
+                            "values": [
+                                {"flag": "hello", "result": 7},
+                            ]
+                        }
+                    },
+                },
+                project_id=self.project.id,
+            )
+
+        self.login_as(user=self.user)
+        url = f"/api/0/issues/{event.group.id}/tags/?useFlagsBackend=1&limit=3"
+        response = self.client.get(url, format="json")
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert response.data[0]["key"] == "hello"
+        assert len(response.data[0]["topValues"]) == 3
+        assert response.data[0]["totalValues"] == 14
+
+        # Assert top values are the most seen values
+        top_values = sorted(response.data[0]["topValues"], key=lambda r: r["value"])
+        assert len(top_values) == 3
+        assert top_values[0]["value"] == "3"
+        assert top_values[1]["value"] == "4"
+        assert top_values[2]["value"] == "7"
+
+    def test_flags_reserved_tag_key(self):
+        # Flag backend should not handle reserved tag keys differently.
+        # The `sentry:` prefix used for reserved tags should not be stripped from the input or stored.
+        event1 = self.store_event(
+            data={
+                "fingerprint": ["group-1"],
+                "release": "releaseme",
+                "timestamp": before_now(minutes=1).isoformat(),
+                "contexts": {"flags": {"values": [{"flag": "release", "result": True}]}},
+            },
+            project_id=self.project.id,
+        )
+
+        self.login_as(user=self.user)
+
+        url = f"/api/0/issues/{event1.group.id}/tags/?useFlagsBackend=1&key=sentry:release"
+        response = self.client.get(url, format="json")
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 0
+
+        url = f"/api/0/issues/{event1.group.id}/tags/?useFlagsBackend=1&key=release"
+        response = self.client.get(url, format="json")
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert response.data[0]["key"] == "release"

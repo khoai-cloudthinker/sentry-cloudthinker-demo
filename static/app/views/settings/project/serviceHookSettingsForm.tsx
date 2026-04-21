@@ -9,9 +9,10 @@ import Panel from 'sentry/components/panels/panel';
 import PanelBody from 'sentry/components/panels/panelBody';
 import PanelHeader from 'sentry/components/panels/panelHeader';
 import {t} from 'sentry/locale';
-import type {Organization, ServiceHook} from 'sentry/types';
+import type {ServiceHook} from 'sentry/types/integrations';
+import type {Organization} from 'sentry/types/organization';
 import {browserHistory} from 'sentry/utils/browserHistory';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
+import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 
 const EVENT_CHOICES = ['event.alert', 'event.created'];
 
@@ -65,7 +66,7 @@ export default class ServiceHookSettingsForm extends Component<Props> {
               inline={false}
               help={t('The event types you wish to subscribe to.')}
             >
-              {({name, value, onChange}) => (
+              {({name, value, onChange}: any) => (
                 <MultipleCheckbox onChange={onChange} value={value} name={name}>
                   {EVENT_CHOICES.map(event => (
                     <MultipleCheckbox.Item key={event} value={event}>

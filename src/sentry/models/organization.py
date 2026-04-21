@@ -1,57 +1,59 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from enum import IntEnum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.conf import settings
 from django.db import models, router, transaction
-from django.db.models import QuerySet
+from django.db.models.functions.text import Upper
 from django.urls import NoReverseMatch, reverse
 from django.utils import timezone
 from django.utils.functional import cached_property
 
 from bitfield import TypedClassBitField
-from sentry import features, roles
+from sentry import roles
 from sentry.app import env
-from sentry.backup.scopes import RelocationScope
+from sentry.backup.dependencies import PrimaryKeyMap
+from sentry.backup.helpers import ImportFlags
+from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.constants import (
     ALERTS_MEMBER_WRITE_DEFAULT,
     EVENTS_MEMBER_ADMIN_DEFAULT,
     RESERVED_ORGANIZATION_SLUGS,
 )
-from sentry.db.models import (
-    BaseManager,
-    BoundedPositiveIntegerField,
-    OptionManager,
-    region_silo_model,
-    sane_repr,
-)
+from sentry.db.models import BoundedPositiveIntegerField, region_silo_model, sane_repr
 from sentry.db.models.fields.slug import SentryOrgSlugField
-from sentry.db.models.outboxes import ReplicatedRegionModel
+from sentry.db.models.indexes import IndexWithPostgresNameLimits
+from sentry.db.models.manager.base import BaseManager
+from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.db.models.utils import slugify_instance
 from sentry.db.postgres.transactions import in_test_hide_transaction_boundary
+from sentry.hybridcloud.outbox.base import ReplicatedRegionModel
+from sentry.hybridcloud.outbox.category import OutboxCategory
+from sentry.hybridcloud.services.organization_mapping import organization_mapping_service
 from sentry.locks import locks
-from sentry.models.options.option import OptionMixin
-from sentry.models.outbox import OutboxCategory
+from sentry.notifications.services import notifications_service
+from sentry.organizations.absolute_url import has_customer_domain, organization_absolute_url
 from sentry.roles.manager import Role
-from sentry.services.hybrid_cloud.notifications import notifications_service
-from sentry.services.hybrid_cloud.organization_mapping import organization_mapping_service
-from sentry.services.hybrid_cloud.user import RpcUser, RpcUserProfile
-from sentry.services.hybrid_cloud.user.service import user_service
-from sentry.types.organization import OrganizationAbsoluteUrlMixin
+from sentry.users.services.user import RpcUser, RpcUserProfile
+from sentry.users.services.user.service import user_service
 from sentry.utils.http import is_using_customer_domain
 from sentry.utils.retries import TimedRetryPolicy
-from sentry.utils.snowflake import SnowflakeIdMixin, generate_snowflake_id
+from sentry.utils.snowflake import generate_snowflake_id, save_with_snowflake_id, snowflake_id_model
 
-SENTRY_USE_SNOWFLAKE = getattr(settings, "SENTRY_USE_SNOWFLAKE", False)
+if TYPE_CHECKING:
+    from sentry.models.options.organization_option import OrganizationOptionManager
+
 NON_MEMBER_SCOPES = frozenset(["org:write", "project:write", "team:write"])
+ORGANIZATION_NAME_MAX_LENGTH = 64
 
 
 class OrganizationStatus(IntEnum):
     ACTIVE = 0
     PENDING_DELETION = 1
     DELETION_IN_PROGRESS = 2
+    RELOCATION_PENDING_APPROVAL = 3
 
     # alias for OrganizationStatus.ACTIVE
     VISIBLE = 0
@@ -81,18 +83,19 @@ OrganizationStatus_labels = {
     OrganizationStatus.ACTIVE: "active",
     OrganizationStatus.PENDING_DELETION: "pending deletion",
     OrganizationStatus.DELETION_IN_PROGRESS: "deletion in progress",
+    OrganizationStatus.RELOCATION_PENDING_APPROVAL: "relocation pending approval",
 }
 
 
 class OrganizationManager(BaseManager["Organization"]):
-    def get_for_user_ids(self, user_ids: Collection[int]) -> QuerySet:
+    def get_for_user_ids(self, user_ids: Collection[int]) -> BaseQuerySet[Organization]:
         """Returns the QuerySet of all organizations that a set of Users have access to."""
         return self.filter(
             status=OrganizationStatus.ACTIVE,
             member_set__user_id__in=user_ids,
         )
 
-    def get_for_team_ids(self, team_ids: Sequence[int]) -> QuerySet:
+    def get_for_team_ids(self, team_ids: Sequence[int]) -> BaseQuerySet[Organization]:
         """Returns the QuerySet of all organizations that a set of Teams have access to."""
         from sentry.models.team import Team
 
@@ -101,7 +104,7 @@ class OrganizationManager(BaseManager["Organization"]):
             id__in=Team.objects.filter(id__in=team_ids).values("organization"),
         )
 
-    def get_for_user(self, user, scope=None, only_visible=True):
+    def get_for_user(self, user, scope=None, only_visible=True) -> list[Organization]:
         """
         Returns a set of all organizations a user has access to.
         """
@@ -109,12 +112,6 @@ class OrganizationManager(BaseManager["Organization"]):
 
         if not user.is_authenticated:
             return []
-
-        if settings.SENTRY_PUBLIC and scope is None:
-            if only_visible:
-                return list(self.filter(status=OrganizationStatus.ACTIVE))
-            else:
-                return list(self.filter())
 
         qs = OrganizationMember.objects.filter(user_id=user.id).select_related("organization")
         if only_visible:
@@ -126,7 +123,7 @@ class OrganizationManager(BaseManager["Organization"]):
             return [r.organization for r in results if scope in r.get_scopes()]
         return [r.organization for r in results]
 
-    def get_organizations_where_user_is_owner(self, user_id: int) -> QuerySet:
+    def get_organizations_where_user_is_owner(self, user_id: int) -> BaseQuerySet[Organization]:
         """
         Returns a QuerySet of all organizations where a user has the top priority role.
         The default top priority role in Sentry is owner.
@@ -142,10 +139,9 @@ class OrganizationManager(BaseManager["Organization"]):
         return owner_role_orgs
 
 
+@snowflake_id_model
 @region_silo_model
-class Organization(
-    ReplicatedRegionModel, OptionMixin, OrganizationAbsoluteUrlMixin, SnowflakeIdMixin
-):
+class Organization(ReplicatedRegionModel):
     """
     An organization represents a group of individuals which maintain ownership of projects.
     """
@@ -154,14 +150,14 @@ class Organization(
     replication_version = 4
 
     __relocation_scope__ = RelocationScope.Organization
-    name = models.CharField(max_length=64)
+    name = models.CharField(max_length=ORGANIZATION_NAME_MAX_LENGTH)
     slug: models.Field[str, str] = SentryOrgSlugField(unique=True)
     status = BoundedPositiveIntegerField(
         choices=OrganizationStatus.as_choices(), default=OrganizationStatus.ACTIVE.value
     )
     date_added = models.DateTimeField(default=timezone.now)
     default_role = models.CharField(max_length=32, default=str(roles.get_default().id))
-    is_test = models.BooleanField(default=False)
+    is_test = models.BooleanField(default=False, db_default=False)
 
     class flags(TypedClassBitField):
         # WARNING: Only add flags to the bottom of this list
@@ -189,7 +185,7 @@ class Organization(
         # Temporarily opt out of new visibility features and ui
         disable_new_visibility_features: bool
 
-        # Require and enforce email verification for all members.
+        # Require and enforce email verification for all members. (deprecated, not in use)
         require_email_verification: bool
 
         # Enable codecov integration.
@@ -197,6 +193,12 @@ class Organization(
 
         # Disable org-members from creating new projects
         disable_member_project_creation: bool
+
+        # Prevent superuser access to an organization
+        prevent_superuser_access: bool
+
+        # Disable org-members from inviting members
+        disable_member_invite: bool
 
         bitfield_default = 1
 
@@ -208,8 +210,9 @@ class Organization(
     class Meta:
         app_label = "sentry"
         db_table = "sentry_organization"
-        # TODO: Once we're on a version of Django that supports functional indexes,
-        # include index on `upper((slug::text))` here.
+        indexes = (
+            IndexWithPostgresNameLimits(Upper("slug"), name="sentry_organization_slug_upper_idx"),
+        )
 
     __repr__ = sane_repr("owner_id", "name", "slug")
 
@@ -241,10 +244,11 @@ class Organization(
                 slugify_target = slugify_target.lower().replace("_", "-").strip("-")
                 slugify_instance(self, slugify_target, reserved=RESERVED_ORGANIZATION_SLUGS)
 
-        if SENTRY_USE_SNOWFLAKE:
-            self.save_with_snowflake_id(
-                self.snowflake_redis_key,
-                lambda: super(Organization, self).save(*args, **kwargs),
+        if settings.SENTRY_USE_SNOWFLAKE:
+            save_with_snowflake_id(
+                instance=self,
+                snowflake_redis_key=self.snowflake_redis_key,
+                save_callback=lambda: super(Organization, self).save(*args, **kwargs),
             )
         else:
             super().save(*args, **kwargs)
@@ -253,16 +257,16 @@ class Organization(
     def reserve_snowflake_id(cls):
         return generate_snowflake_id(cls.snowflake_redis_key)
 
-    def delete(self, **kwargs):
+    def delete(self, *args, **kwargs):
         if self.is_default:
             raise Exception("You cannot delete the default organization.")
-        return super().delete(**kwargs)
+        return super().delete(*args, **kwargs)
 
     def handle_async_replication(self, shard_identifier: int) -> None:
-        from sentry.services.hybrid_cloud.organization_mapping.serial import (
+        from sentry.hybridcloud.services.organization_mapping.serial import (
             update_organization_mapping_from_instance,
         )
-        from sentry.services.hybrid_cloud.organization_mapping.service import (
+        from sentry.hybridcloud.services.organization_mapping.service import (
             organization_mapping_service,
         )
         from sentry.types.region import get_local_region
@@ -309,10 +313,11 @@ class Organization(
         )
 
         with in_test_hide_transaction_boundary():
-            return user_service.get_many(filter={"user_ids": list(owners)})
+            return user_service.get_many_by_id(ids=list(owners))
 
     def get_default_owner(self) -> RpcUser:
         if not hasattr(self, "_default_owner"):
+            # TODO: Investigate how an org can have no owners
             self._default_owner = self.get_owners()[0]
         return self._default_owner
 
@@ -323,10 +328,12 @@ class Organization(
         if there is no owner. Used for analytics primarily.
         """
         if not hasattr(self, "_default_owner_id"):
-            owners = self.get_owners()
-            if len(owners) == 0:
+            owner_ids = self.get_members_with_org_roles(roles=[roles.get_top_dog().id]).values_list(
+                "user_id", flat=True
+            )
+            if len(owner_ids) == 0:
                 return None
-            self._default_owner_id = owners[0].id
+            self._default_owner_id = owner_ids[0]
         return self._default_owner_id
 
     @classmethod
@@ -351,7 +358,7 @@ class Organization(
                 organization_id__in=org_ids_to_query, role=roles.get_top_dog().id
             ).values_list("organization_id", "user_id")
 
-            for (org_id, user_id) in queried_owner_ids:
+            for org_id, user_id in queried_owner_ids:
                 # An org may have multiple owners. Here we mimic the behavior of
                 # `get_default_owner`, which is to use the first one in the query
                 # result's iteration order.
@@ -405,17 +412,17 @@ class Organization(
         return members_with_role
 
     @property
-    def option_manager(self) -> OptionManager:
+    def option_manager(self) -> OrganizationOptionManager:
         from sentry.models.options.organization_option import OrganizationOption
 
         return OrganizationOption.objects
 
     def _handle_requirement_change(self, request, task):
-        from sentry.models.apikey import is_api_key_auth
-
-        actor_id = request.user.id if request.user and request.user.is_authenticated else None
+        actor_id = request.user.id if request.user.is_authenticated else None
         api_key_id = (
-            request.auth.id if hasattr(request, "auth") and is_api_key_auth(request.auth) else None
+            request.auth.entity_id
+            if request.auth is not None and request.auth.kind == "api_key"
+            else None
         )
         ip_address = request.META["REMOTE_ADDR"]
 
@@ -429,17 +436,9 @@ class Organization(
         )
 
     def handle_2fa_required(self, request):
-        from sentry.tasks.auth import remove_2fa_non_compliant_members
+        from sentry.tasks.auth.auth import remove_2fa_non_compliant_members
 
         self._handle_requirement_change(request, remove_2fa_non_compliant_members)
-
-    def handle_email_verification_required(self, request):
-        from sentry.tasks.auth import remove_email_verification_non_compliant_members
-
-        if features.has("organizations:required-email-verification", self):
-            self._handle_requirement_change(
-                request, remove_email_verification_non_compliant_members
-            )
 
     @staticmethod
     def get_url_viewname() -> str:
@@ -461,6 +460,28 @@ class Organization(
         except NoReverseMatch:
             return reverse(Organization.get_url_viewname())
 
+    @cached_property
+    def __has_customer_domain(self) -> bool:
+        """
+        Check if the current organization is using or has access to customer domains.
+        """
+        return has_customer_domain()
+
+    def absolute_url(self, path: str, query: str | None = None, fragment: str | None = None) -> str:
+        """
+        Get an absolute URL to `path` for this organization.
+
+        This method takes customer-domains into account and will update the path when
+        customer-domains are active.
+        """
+        return organization_absolute_url(
+            has_customer_domain=self.__has_customer_domain,
+            slug=self.slug,
+            path=path,
+            query=query,
+            fragment=fragment,
+        )
+
     def get_scopes(self, role: Role) -> frozenset[str]:
         """
         Note that scopes for team-roles are filtered through this method too.
@@ -474,3 +495,24 @@ class Organization(
         if not self.get_option("sentry:alerts_member_write", ALERTS_MEMBER_WRITE_DEFAULT):
             scopes.discard("alerts:write")
         return frozenset(scopes)
+
+    def get_option(
+        self, key: str, default: Any | None = None, validate: Callable[[object], bool] | None = None
+    ) -> Any:
+        return self.option_manager.get_value(self, key, default, validate)
+
+    def update_option(self, key: str, value: Any) -> bool:
+        return self.option_manager.set_value(self, key, value)
+
+    def delete_option(self, key: str) -> None:
+        self.option_manager.unset_value(self, key)
+
+    def normalize_before_relocation_import(
+        self, pk_map: PrimaryKeyMap, scope: ImportScope, flags: ImportFlags
+    ) -> int | None:
+        old_pk = super().normalize_before_relocation_import(pk_map, scope, flags)
+        if old_pk is None:
+            return None
+        if flags.hide_organizations:
+            self.status = OrganizationStatus.RELOCATION_PENDING_APPROVAL
+        return old_pk

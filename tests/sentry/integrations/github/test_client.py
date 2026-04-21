@@ -6,7 +6,6 @@ from unittest import mock
 import orjson
 import pytest
 import responses
-from django.core import mail
 from django.test import override_settings
 from django.utils import timezone
 from requests import Request
@@ -14,18 +13,22 @@ from responses import matchers
 
 from sentry.constants import ObjectStatus
 from sentry.integrations.github.blame import create_blame_query, generate_file_path_mapping
-from sentry.integrations.github.client import GitHubAppsClient
+from sentry.integrations.github.client import GitHubApiClient
 from sentry.integrations.github.integration import GitHubIntegration
-from sentry.integrations.mixins.commit_context import CommitInfo, FileBlameInfo, SourceLineInfo
-from sentry.integrations.notify_disable import notify_disable
-from sentry.integrations.request_buffer import IntegrationRequestBuffer
+from sentry.integrations.source_code_management.commit_context import (
+    CommitInfo,
+    FileBlameInfo,
+    SourceLineInfo,
+)
+from sentry.integrations.types import EventLifecycleOutcome
+from sentry.models.pullrequest import PullRequest, PullRequestComment
 from sentry.models.repository import Repository
 from sentry.shared_integrations.exceptions import ApiError, ApiRateLimitedError
 from sentry.shared_integrations.response.base import BaseApiResponse
 from sentry.silo.base import SiloMode
 from sentry.silo.util import PROXY_BASE_PATH, PROXY_OI_HEADER, PROXY_SIGNATURE_HEADER
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers.datetime import freeze_time
+from sentry.testutils.helpers.integrations import get_installation_of_type
 from sentry.testutils.silo import control_silo_test
 from sentry.utils.cache import cache
 from tests.sentry.integrations.test_helpers import add_control_silo_proxy_response
@@ -37,7 +40,7 @@ GITHUB_CODEOWNERS = {
 }
 
 
-class GitHubAppsClientTest(TestCase):
+class GitHubApiClientTest(TestCase):
     @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
     def setUp(self, get_jwt):
         ten_days = timezone.now() + timedelta(days=10)
@@ -59,9 +62,9 @@ class GitHubAppsClientTest(TestCase):
             external_id=123,
             integration_id=self.integration.id,
         )
-        install = self.integration.get_installation(organization_id=self.organization.id)
-        assert isinstance(install, GitHubIntegration)
-        self.install = install
+        self.install = get_installation_of_type(
+            GitHubIntegration, self.integration, self.organization.id
+        )
         self.github_client = self.install.get_client()
 
     @responses.activate
@@ -132,8 +135,9 @@ class GitHubAppsClientTest(TestCase):
         assert responses.calls[0].response.status_code == 404
 
     @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @responses.activate
-    def test_get_stacktrace_link(self, get_jwt):
+    def test_get_stacktrace_link(self, mock_record, get_jwt):
         path = "/src/sentry/integrations/github/client.py"
         version = "master"
         url = "https://api.github.com/repos/{}/contents/{}?ref={}".format(
@@ -151,6 +155,14 @@ class GitHubAppsClientTest(TestCase):
             source_url
             == "https://github.com/Test-Organization/foo/blob/master/src/sentry/integrations/github/client.py"
         )
+        assert (
+            len(mock_record.mock_calls) == 4
+        )  # get_stacktrace_link calls check_file, which also has metrics
+        start1, start2, halt1, halt2 = mock_record.mock_calls
+        assert start1.args[0] == EventLifecycleOutcome.STARTED
+        assert start2.args[0] == EventLifecycleOutcome.STARTED  # check_file
+        assert halt1.args[0] == EventLifecycleOutcome.SUCCESS  # check_file
+        assert halt2.args[0] == EventLifecycleOutcome.SUCCESS
 
     @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
     @responses.activate
@@ -204,8 +216,9 @@ class GitHubAppsClientTest(TestCase):
         return_value=GITHUB_CODEOWNERS["html_url"],
     )
     @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
+    @mock.patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
     @responses.activate
-    def test_get_codeowner_file(self, mock_jwt, mock_check_file):
+    def test_get_codeowner_file(self, mock_record, mock_jwt, mock_check_file):
         self.config = self.create_code_mapping(
             repo=self.repo,
             project=self.project,
@@ -223,6 +236,11 @@ class GitHubAppsClientTest(TestCase):
             responses.calls[0].request.headers["Content-Type"] == "application/raw; charset=utf-8"
         )
         assert result == GITHUB_CODEOWNERS
+        assert (
+            len(mock_record.mock_calls) == 2
+        )  # check_file is mocked in this test, so there will be no metrics logged for it
+        assert mock_record.mock_calls[0].args[0] == EventLifecycleOutcome.STARTED
+        assert mock_record.mock_calls[1].args[0] == EventLifecycleOutcome.SUCCESS
 
     @responses.activate
     def test_get_cached_repo_files_caching_functionality(self):
@@ -236,14 +254,14 @@ class GitHubAppsClientTest(TestCase):
         repo_key = f"github:repo:{self.repo.name}:source-code"
         assert cache.get(repo_key) is None
         with mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1"):
-            files = self.github_client.get_cached_repo_files(self.repo.name, "master")
+            files = self.install.get_cached_repo_files(self.repo.name, "master", 0)
             assert cache.get(repo_key) == files
             # Calling a second time should work
-            files = self.github_client.get_cached_repo_files(self.repo.name, "master")
+            files = self.install.get_cached_repo_files(self.repo.name, "master", 0)
             assert cache.get(repo_key) == files
             # Calling again after the cache has been cleared should still work
             cache.delete(repo_key)
-            files = self.github_client.get_cached_repo_files(self.repo.name, "master")
+            files = self.install.get_cached_repo_files(self.repo.name, "master", 0)
             assert cache.get(repo_key) == files
 
     @responses.activate
@@ -263,7 +281,7 @@ class GitHubAppsClientTest(TestCase):
         repo_key = f"github:repo:{self.repo.name}:all"
         assert cache.get(repo_key) is None
         with mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1"):
-            files = self.github_client.get_cached_repo_files(self.repo.name, "master")
+            files = self.install.get_cached_repo_files(self.repo.name, "master", 0)
             assert files == ["src/foo.py"]
 
     @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
@@ -304,7 +322,55 @@ class GitHubAppsClientTest(TestCase):
         )
 
         self.github_client.update_comment(
-            repo=self.repo.name, comment_id="1", data={"body": "world"}
+            repo=self.repo.name, issue_id="1", comment_id="1", data={"body": "world"}
+        )
+        assert responses.calls[1].response.status_code == 200
+        assert responses.calls[1].request.body == b'{"body": "world"}'
+
+    @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
+    @responses.activate
+    def test_update_pr_comment(self, get_jwt):
+        responses.add(
+            method=responses.POST,
+            url=f"https://api.github.com/repos/{self.repo.name}/issues/1/comments",
+            status=201,
+            json={
+                "id": 1,
+                "node_id": "MDEyOklzc3VlQ29tbWVudDE=",
+                "url": f"https://api.github.com/repos/{self.repo.name}/issues/comments/1",
+                "html_url": f"https://github.com/{self.repo.name}/issues/1#issuecomment-1",
+                "body": "hello",
+                "created_at": "2023-05-23T17:00:00Z",
+                "updated_at": "2023-05-23T17:00:00Z",
+                "issue_url": f"https://api.github.com/repos/{self.repo.name}/issues/1",
+                "author_association": "COLLABORATOR",
+            },
+        )
+        self.github_client.create_pr_comment(
+            repo=self.repo, pr=PullRequest(key="1"), data={"body": "hello"}
+        )
+
+        responses.add(
+            method=responses.PATCH,
+            url=f"https://api.github.com/repos/{self.repo.name}/issues/comments/1",
+            json={
+                "id": 1,
+                "node_id": "MDEyOklzc3VlQ29tbWVudDE=",
+                "url": f"https://api.github.com/repos/{self.repo.name}/issues/comments/1",
+                "html_url": f"https://github.com/{self.repo.name}/issues/1#issuecomment-1",
+                "body": "world",
+                "created_at": "2011-04-14T16:00:49Z",
+                "updated_at": "2011-04-14T16:00:49Z",
+                "issue_url": f"https://api.github.com/repos/{self.repo.name}/issues/1",
+                "author_association": "COLLABORATOR",
+            },
+        )
+
+        self.github_client.update_pr_comment(
+            repo=self.repo,
+            pr=PullRequest(key="1"),
+            pr_comment=PullRequestComment(external_id="1"),
+            data={"body": "world"},
         )
         assert responses.calls[1].response.status_code == 200
         assert responses.calls[1].request.body == b'{"body": "world"}'
@@ -331,27 +397,35 @@ class GitHubAppsClientTest(TestCase):
         del stored_reactions["url"]
         assert reactions == stored_reactions
 
+    @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
     @responses.activate
-    def test_disable_email(self):
-        with self.tasks():
-            notify_disable(
-                self.organization, self.integration.provider, self.github_client._get_redis_key()
-            )
-        assert len(mail.outbox) == 1
-        msg = mail.outbox[0]
-        assert msg.subject == "Action required: re-authenticate or fix your Github integration"
-        assert (
-            self.organization.absolute_url(
-                f"/settings/{self.organization.slug}/integrations/{self.integration.provider}"
-            )
-            in msg.body
+    def test_get_merge_commit_sha_from_commit(self, get_jwt):
+        merge_commit_sha = "jkl123"
+        pull_requests = [{"merge_commit_sha": merge_commit_sha, "state": "closed"}]
+        commit_sha = "asdf"
+        responses.add(
+            responses.GET,
+            f"https://api.github.com/repos/{self.repo.name}/commits/{commit_sha}/pulls",
+            json=pull_requests,
         )
-        assert (
-            self.organization.absolute_url(
-                f"/settings/{self.organization.slug}/integrations/{self.integration.provider}/?referrer=disabled-integration"
-            )
-            in msg.body
+
+        sha = self.github_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha == merge_commit_sha
+
+    @mock.patch("sentry.integrations.github.client.get_jwt", return_value="jwt_token_1")
+    @responses.activate
+    def test_get_merge_commit_sha_from_commit_open_pr(self, get_jwt):
+        merge_commit_sha = "jkl123"
+        pull_requests = [{"merge_commit_sha": merge_commit_sha, "state": "open"}]
+        commit_sha = "asdf"
+        responses.add(
+            responses.GET,
+            f"https://api.github.com/repos/{self.repo.name}/commits/{commit_sha}/pulls",
+            json=pull_requests,
         )
+
+        sha = self.github_client.get_merge_commit_sha_from_commit(repo=self.repo, sha=commit_sha)
+        assert sha is None
 
 
 @control_silo_test
@@ -419,22 +493,22 @@ class GithubProxyClientTest(TestCase):
             # Regular API requests should use access tokens
             token = self.gh_client._get_token(prepared_request=access_token_request)
             self.integration.refresh_from_db()
-            assert mock_jwt.called
-            assert mock_refresh_token.called
+            assert mock_jwt.call_count == 1
+            assert mock_refresh_token.call_count == 1
             assert token == self.access_token == self.integration.metadata["access_token"]
 
             # If the access token isn't expired, don't refresh it with an API call
             mock_refresh_token.reset_mock()
             mock_jwt.reset_mock()
             token = self.gh_client._get_token(prepared_request=access_token_request)
-            assert not mock_refresh_token.called
-            assert not mock_jwt.called
+            assert mock_refresh_token.call_count == 0
+            assert mock_jwt.call_count == 0
             assert token == self.access_token == self.integration.metadata["access_token"]
 
             # Meta, app-installation requests should use jwts
             token = self.gh_client._get_token(prepared_request=jwt_request)
-            assert mock_jwt.called
-            assert not mock_refresh_token.called
+            assert mock_jwt.call_count == 1
+            assert mock_refresh_token.call_count == 0
             assert token == self.jwt
 
     @responses.activate
@@ -487,7 +561,7 @@ class GithubProxyClientTest(TestCase):
         "sentry.integrations.github.client.GithubProxyClient._get_token", return_value=access_token
     )
     def test_integration_proxy_is_active(self, mock_get_token):
-        class GithubProxyTestClient(GitHubAppsClient):
+        class GithubProxyTestClient(GitHubApiClient):
             _use_proxy_url_for_tests = True
 
             def assert_proxy_request(self, request, is_proxy=True):
@@ -500,7 +574,7 @@ class GithubProxyClientTest(TestCase):
                 if is_proxy:
                     assert request.headers[PROXY_OI_HEADER] is not None
 
-        expected_proxy_path = "repos/test-repo/issues"
+        expected_proxy_path = "repos/test-repo/issues/123"
         control_proxy_responses = add_control_silo_proxy_response(
             method=responses.GET,
             path=expected_proxy_path,
@@ -517,7 +591,7 @@ class GithubProxyClientTest(TestCase):
 
         with override_settings(SILO_MODE=SiloMode.MONOLITH):
             client = GithubProxyTestClient(integration=self.integration)
-            client.get_issues("test-repo")
+            client.get_issue("test-repo", "123")
             request = responses.calls[0].request
 
             assert github_responses.call_count == 1
@@ -528,7 +602,7 @@ class GithubProxyClientTest(TestCase):
         responses.calls.reset()
         with override_settings(SILO_MODE=SiloMode.CONTROL):
             client = GithubProxyTestClient(integration=self.integration)
-            client.get_issues("test-repo")
+            client.get_issue("test-repo", "123")
             request = responses.calls[0].request
 
             assert github_responses.call_count == 2
@@ -540,7 +614,7 @@ class GithubProxyClientTest(TestCase):
         assert control_proxy_responses.call_count == 0
         with override_settings(SILO_MODE=SiloMode.REGION):
             client = GithubProxyTestClient(integration=self.integration)
-            client.get_issues("test-repo")
+            client.get_issue("test-repo", "123")
             request = responses.calls[0].request
 
             assert control_proxy_responses.call_count == 1
@@ -646,137 +720,6 @@ class GitHubClientFileBlameIntegrationDisableTest(TestCase):
             repo=self.repo,
             code_mapping=None,  # type: ignore[arg-type]
         )
-
-    @mock.patch("sentry.integrations.github.client.get_jwt", return_value=ApiError)
-    @responses.activate
-    def test_fatal_and_disable_integration(self, get_jwt):
-        """
-        fatal fast shut off with disable flag on, integration should be broken and disabled
-        """
-        responses.add(
-            responses.POST,
-            status=403,
-            url="https://api.github.com/graphql",
-            json={
-                "message": "This installation has been suspended",
-                "documentation_url": "https://docs.github.com/rest/reference/apps#create-an-installation-access-token-for-an-app",
-            },
-        )
-
-        self.github_client.integration = None
-        with pytest.raises(Exception):
-            self.github_client.get_blame_for_files([self.file], extra={})
-
-        buffer = IntegrationRequestBuffer(self.github_client._get_redis_key())
-        self.integration.refresh_from_db()
-        assert self.integration.status == ObjectStatus.DISABLED
-        assert [len(item) == 0 for item in buffer._get_broken_range_from_buffer()]
-        assert len(buffer._get_all_from_buffer()) == 0
-
-    @responses.activate
-    def test_error_integration(self):
-        """
-        recieve two errors and errors are recorded, integration is not broken yet so no disable
-        """
-        responses.add(
-            method=responses.GET,
-            url="https://api.github.com/rate_limit",
-            body=orjson.dumps(
-                {
-                    "resources": {
-                        "graphql": {
-                            "limit": 5000,
-                            "used": 1,
-                            "remaining": 4999,
-                            "reset": 1613064000,
-                        }
-                    }
-                }
-            ).decode(),
-            status=200,
-            content_type="application/json",
-        )
-
-        responses.add(
-            responses.POST,
-            status=404,
-            url="https://api.github.com/graphql",
-            json={
-                "message": "Not found",
-            },
-        )
-        responses.add(
-            responses.POST,
-            status=404,
-            url="https://api.github.com/graphql",
-            json={
-                "message": "Not found",
-            },
-        )
-        self.github_client.integration = None
-        with pytest.raises(Exception):
-            self.github_client.get_blame_for_files([self.file], extra={})
-        with pytest.raises(Exception):
-            self.github_client.get_blame_for_files([self.file], extra={})
-        buffer = IntegrationRequestBuffer(self.github_client._get_redis_key())
-        assert (
-            int(buffer._get_all_from_buffer()[0]["error_count"]) == 2
-        )  # 2 from graphql, 2 from rate_limt check
-        assert buffer.is_integration_broken() is False
-
-    @responses.activate
-    @freeze_time("2022-01-01 03:30:00")
-    def test_slow_integration_is_not_broken_or_disabled(self):
-        """
-        slow test with disable flag on
-        put errors and success in buffer for 10 days, assert integration is not broken or disabled
-        """
-
-        responses.add(
-            responses.POST,
-            status=404,
-            url="https://api.github.com/graphql",
-            json={
-                "message": "Not found",
-            },
-        )
-        buffer = IntegrationRequestBuffer(self.github_client._get_redis_key())
-        now = datetime.now() - timedelta(hours=1)
-        for i in reversed(range(10)):
-            with freeze_time(now - timedelta(days=i)):
-                buffer.record_error()
-                buffer.record_success()
-        self.github_client.integration = None
-        with pytest.raises(Exception):
-            self.github_client.get_blame_for_files([self.file], extra={})
-        assert buffer.is_integration_broken() is False
-        self.integration.refresh_from_db()
-        assert self.integration.status == ObjectStatus.ACTIVE
-
-    @responses.activate
-    @freeze_time("2022-01-01 03:30:00")
-    def test_a_slow_integration_is_broken(self):
-        """
-        slow shut off with disable flag on
-        put errors in buffer for 10 days, assert integration is broken and disabled
-        """
-        responses.add(
-            responses.POST,
-            status=404,
-            url="https://api.github.com/graphql",
-            json={"message": "Not found"},
-        )
-        buffer = IntegrationRequestBuffer(self.github_client._get_redis_key())
-        now = datetime.now() - timedelta(hours=1)
-        for i in reversed(range(10)):
-            with freeze_time(now - timedelta(days=i)):
-                buffer.record_error()
-        self.github_client.integration = None
-        assert self.integration.status == ObjectStatus.ACTIVE
-        with pytest.raises(Exception):
-            self.github_client.get_blame_for_files([self.file], extra={})
-        self.integration.refresh_from_db()
-        assert self.integration.status == ObjectStatus.DISABLED
 
 
 class GitHubClientFileBlameQueryBuilderTest(GitHubClientFileBlameBase):
@@ -1363,18 +1306,24 @@ class GitHubClientFileBlameResponseTest(GitHubClientFileBlameBase):
                 ),
             ],
         )
-        assert self.github_client.check_cache(cache_key)["data"] == self.data
+        cached_1 = self.github_client.check_cache(cache_key)
+        assert isinstance(cached_1, dict)
+        assert cached_1["data"] == self.data
         # Calling a second time should work
         response = self.github_client.get_blame_for_files(
             [self.file1, self.file2, self.file3], extra={}
         )
-        assert self.github_client.check_cache(cache_key)["data"] == self.data
+        cached_2 = self.github_client.check_cache(cache_key)
+        assert isinstance(cached_2, dict)
+        assert cached_2["data"] == self.data
         # Calling again after the cache has been cleared should still work
         cache.delete(cache_key)
         response = self.github_client.get_blame_for_files(
             [self.file1, self.file2, self.file3], extra={}
         )
-        assert self.github_client.check_cache(cache_key)["data"] == self.data
+        cached_3 = self.github_client.check_cache(cache_key)
+        assert isinstance(cached_3, dict)
+        assert cached_3["data"] == self.data
         assert (
             self.github_client.get_blame_for_files([self.file1, self.file2], extra={}) != response
         )

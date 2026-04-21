@@ -11,13 +11,13 @@ from rest_framework.response import Response
 
 from sentry.api.base import Endpoint
 from sentry.middleware.ratelimit import RatelimitMiddleware
-from sentry.models.user import User
 from sentry.ratelimits.config import RateLimitConfig, get_default_rate_limits_for_group
 from sentry.ratelimits.utils import get_rate_limit_config, get_rate_limit_value
 from sentry.testutils.cases import APITestCase, BaseTestCase, TestCase
 from sentry.testutils.helpers.datetime import freeze_time
 from sentry.testutils.silo import all_silo_test, assume_test_silo_mode_of
 from sentry.types.ratelimit import RateLimit, RateLimitCategory
+from sentry.users.models.user import User
 
 
 @all_silo_test
@@ -33,13 +33,13 @@ class RatelimitMiddlewareTest(TestCase, BaseTestCase):
         enforce_rate_limit = True
 
         def get(self):
-            return Response({"ok": True})
+            raise NotImplementedError
 
     class TestEndpointNoRateLimits(Endpoint):
         enforce_rate_limit = False
 
         def get(self):
-            return Response({"ok": True})
+            raise NotImplementedError
 
     _test_endpoint = TestEndpoint.as_view()
     _test_endpoint_no_rate_limits = TestEndpointNoRateLimits.as_view()
@@ -118,6 +118,39 @@ class RatelimitMiddlewareTest(TestCase, BaseTestCase):
             response = self.middleware.process_view(request, self._test_endpoint, [], {})
             assert request.will_be_rate_limited
             assert response
+            assert "You are attempting to use this endpoint too frequently. Limit is 0 requests in 100 seconds" in response.serialize().decode(  # type: ignore[attr-defined]
+                "utf-8"
+            )
+            assert response["Access-Control-Allow-Methods"] == "GET"
+            assert response["Access-Control-Allow-Origin"] == "*"
+            assert response["Access-Control-Allow-Headers"]
+            assert response["Access-Control-Expose-Headers"]
+
+    @patch("sentry.middleware.ratelimit.get_rate_limit_value")
+    @patch("sentry.ratelimits.utils.ratelimiter.is_limited_with_value")
+    @override_settings(ENFORCE_CONCURRENT_RATE_LIMITS=True)
+    def test_positive_concurrent_rate_limit_response_headers(
+        self, is_limited_with_value, default_rate_limit_mock
+    ):
+        request = self.factory.get("/")
+
+        with (
+            freeze_time("2000-01-01"),
+            patch.object(RatelimitMiddlewareTest.TestEndpoint, "enforce_rate_limit", True),
+            patch("sentry.ratelimits.concurrent.rate_limit_info") as rate_limit_info,
+        ):
+            rate_limit_info.return_value = (1, False, 0)
+
+            default_rate_limit_mock.return_value = RateLimit(
+                limit=0, window=100, concurrent_limit=1
+            )
+            is_limited_with_value.return_value = (False, 0, 0)
+            response = self.middleware.process_view(request, self._test_endpoint, [], {})
+            assert request.will_be_rate_limited
+            assert response
+            assert "You are attempting to go above the allowed concurrency for this endpoint. Concurrency limit is 1" in response.serialize().decode(  # type: ignore[attr-defined]
+                "utf-8"
+            )
             assert response["Access-Control-Allow-Methods"] == "GET"
             assert response["Access-Control-Allow-Origin"] == "*"
             assert response["Access-Control-Allow-Headers"]
@@ -288,7 +321,8 @@ class CallableRateLimitConfigEndpoint(Endpoint):
     permission_classes = (AllowAny,)
     enforce_rate_limit = True
 
-    def rate_limits(request):
+    @staticmethod
+    def rate_limits(*a, **k):
         return {
             "GET": {
                 RateLimitCategory.IP: RateLimit(limit=20, window=1),
@@ -315,9 +349,7 @@ urlpatterns = [
 ]
 
 
-@override_settings(
-    ROOT_URLCONF="tests.sentry.middleware.test_ratelimit_middleware", SENTRY_SELF_HOSTED=False
-)
+@override_settings(ROOT_URLCONF=__name__, SENTRY_SELF_HOSTED=False)
 class TestRatelimitHeader(APITestCase):
     endpoint = "ratelimit-header-endpoint"
 
@@ -377,9 +409,7 @@ class TestRatelimitHeader(APITestCase):
         assert int(response["X-Sentry-Rate-Limit-Limit"]) == 2
 
 
-@override_settings(
-    ROOT_URLCONF="tests.sentry.middleware.test_ratelimit_middleware", SENTRY_SELF_HOSTED=False
-)
+@override_settings(ROOT_URLCONF=__name__, SENTRY_SELF_HOSTED=False)
 class TestConcurrentRateLimiter(APITestCase):
     endpoint = "concurrent-endpoint"
 
@@ -429,9 +459,7 @@ class TestConcurrentRateLimiter(APITestCase):
             )
 
 
-@override_settings(
-    ROOT_URLCONF="tests.sentry.middleware.test_ratelimit_middleware", SENTRY_SELF_HOSTED=False
-)
+@override_settings(ROOT_URLCONF=__name__, SENTRY_SELF_HOSTED=False)
 class TestCallableRateLimitConfig(APITestCase):
     endpoint = "callable-config-endpoint"
 

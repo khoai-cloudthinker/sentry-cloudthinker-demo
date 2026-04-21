@@ -29,18 +29,19 @@ class DummyOAuth2Callback(OAuth2Callback):
 
 class DummyOAuth2Provider(OAuth2Provider):
     name = "dummy"
+    key = "oauth2_dummy"
 
-    def get_client_id(self):
+    def get_client_id(self) -> str:
         raise NotImplementedError
 
-    def get_client_secret(self):
+    def get_client_secret(self) -> str:
         raise NotImplementedError
 
     def get_refresh_token_url(self) -> str:
         raise NotImplementedError
 
     def build_config(self, state):
-        pass
+        raise NotImplementedError
 
     def get_auth_pipeline(self):
         return [DummyOAuth2Login(), DummyOAuth2Callback()]

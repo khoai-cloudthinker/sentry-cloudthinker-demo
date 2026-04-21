@@ -1,9 +1,9 @@
 import {Fragment} from 'react';
-import styled from '@emotion/styled';
 
-import {Alert} from 'sentry/components/alert';
+import {Alert} from 'sentry/components/core/alert';
 import ExternalLink from 'sentry/components/links/externalLink';
 import {StepType} from 'sentry/components/onboarding/gettingStartedDoc/step';
+import {StoreCrashReportsConfig} from 'sentry/components/onboarding/gettingStartedDoc/storeCrashReportsConfig';
 import type {
   Docs,
   OnboardingConfig,
@@ -12,24 +12,12 @@ import {
   getCrashReportApiIntroduction,
   getCrashReportInstallDescription,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/feedbackOnboarding';
-import exampleSnippets from 'sentry/components/onboarding/gettingStartedDoc/utils/metricsExampleSnippets';
-import {metricTagsExplanation} from 'sentry/components/onboarding/gettingStartedDoc/utils/metricsOnboarding';
 import {t, tct} from 'sentry/locale';
-import {getPackageVersion} from 'sentry/utils/gettingStartedDocs/getPackageVersion';
 
 const getVerifySnippet = () => `
 using Sentry; // On the top of the script
 
 SentrySdk.CaptureMessage("Test event");`;
-
-const getMetricsConfigureSnippet = () => `
-public override void Configure(SentryUnityOptions options)
-{
-    options.ExperimentalMetrics = new ExperimentalMetricsOptions
-    {
-      EnableCodeLocations = true
-    };
-}`;
 
 const onboarding: OnboardingConfig = {
   install: params => [
@@ -47,15 +35,11 @@ const onboarding: OnboardingConfig = {
         {
           language: 'url',
           partialLoading: params.sourcePackageRegistries.isLoading,
-          code: `https://github.com/getsentry/unity.git#${getPackageVersion(
-            params,
-            'sentry.dotnet.unity',
-            '1.5.0'
-          )}`,
+          code: 'https://github.com/getsentry/unity.git',
         },
       ],
       additionalInfo: (
-        <AlertWithoutMarginBottom type="info">
+        <Alert type="info">
           {tct(
             'The Unity SDK now supports line numbers for IL2CPP. The feature is currently in beta, but you can enable it at [code:Tools -> Sentry -> Advanced -> IL2CPP] line numbers. To learn more check out our [link:docs].',
             {
@@ -65,7 +49,7 @@ const onboarding: OnboardingConfig = {
               ),
             }
           )}
-        </AlertWithoutMarginBottom>
+        </Alert>
       ),
     },
   ],
@@ -73,13 +57,13 @@ const onboarding: OnboardingConfig = {
     {
       type: StepType.CONFIGURE,
       description: tct(
-        "Access the Sentry configuration window by going to Unity's top menu: [toolsCode:Tools] > [sentryCode:Sentry] and enter the following DSN:",
-        {toolsCode: <code />, sentryCode: <code />}
+        "Access the Sentry configuration window by going to Unity's top menu: [code:Tools] > [code:Sentry] and enter the following DSN:",
+        {code: <code />}
       ),
       configurations: [
         {
           language: 'url',
-          code: params.dsn,
+          code: params.dsn.public,
         },
       ],
       additionalInfo: (
@@ -94,7 +78,7 @@ const onboarding: OnboardingConfig = {
       ),
     },
   ],
-  verify: () => [
+  verify: params => [
     {
       type: StepType.VERIFY,
       description: t(
@@ -128,6 +112,15 @@ const onboarding: OnboardingConfig = {
             }
           )}
         </Fragment>
+      ),
+    },
+    {
+      title: t('Further Settings'),
+      description: (
+        <StoreCrashReportsConfig
+          organization={params.organization}
+          projectSlug={params.projectSlug}
+        />
       ),
     },
   ],
@@ -168,107 +161,10 @@ SentrySdk.CaptureUserFeedback(eventId, "user@example.com", "It broke.", "The Use
   nextSteps: () => [],
 };
 
-const metricsOnboarding: OnboardingConfig = {
-  install: () => [
-    {
-      type: StepType.INSTALL,
-      description: tct(
-        'You need a minimum version [codeVersion:2.0.0] of the Unity SDK installed.',
-        {
-          codeVersion: <code />,
-        }
-      ),
-    },
-  ],
-  configure: () => [
-    {
-      type: StepType.CONFIGURE,
-      description: t(
-        'Once the SDK is installed or updated, you can enable the experimental metrics feature and code locations being emitted in your RuntimeConfiguration.'
-      ),
-      configurations: [
-        {
-          language: 'csharp',
-          code: getMetricsConfigureSnippet(),
-        },
-      ],
-    },
-  ],
-  verify: () => [
-    {
-      type: StepType.VERIFY,
-      description: tct(
-        "Then you'll be able to add metrics as [codeCounters:counters], [codeSets:sets], [codeDistribution:distributions], [codeGauge:gauges], and [codeTimings:timings].",
-        {
-          codeCounters: <code />,
-          codeSets: <code />,
-          codeDistribution: <code />,
-          codeGauge: <code />,
-          codeTimings: <code />,
-        }
-      ),
-      configurations: [
-        {
-          description: metricTagsExplanation,
-        },
-        {
-          description: t('Try out these examples:'),
-          code: [
-            {
-              label: 'Counter',
-              value: 'counter',
-              language: 'csharp',
-              code: exampleSnippets.dotnet.counter,
-            },
-            {
-              label: 'Distribution',
-              value: 'distribution',
-              language: 'csharp',
-              code: exampleSnippets.dotnet.distribution,
-            },
-            {
-              label: 'Set',
-              value: 'set',
-              language: 'csharp',
-              code: exampleSnippets.dotnet.set,
-            },
-            {
-              label: 'Gauge',
-              value: 'gauge',
-              language: 'csharp',
-              code: exampleSnippets.dotnet.gauge,
-            },
-          ],
-        },
-        {
-          description: t(
-            'With a bit of delay you can see the data appear in the Sentry UI.'
-          ),
-        },
-        {
-          description: tct(
-            'Learn more about metrics and how to configure them, by reading the [docsLink:docs].',
-            {
-              docsLink: (
-                <ExternalLink href="https://docs.sentry.io/platforms/unity/metrics/" />
-              ),
-            }
-          ),
-        },
-      ],
-    },
-  ],
-};
-
 const docs: Docs = {
   onboarding,
   feedbackOnboardingCrashApi: feedbackOnboarding,
   crashReportOnboarding: feedbackOnboarding,
-  customMetricsOnboarding: metricsOnboarding,
 };
 
 export default docs;
-
-const AlertWithoutMarginBottom = styled(Alert)`
-  margin-bottom: 0;
-`;

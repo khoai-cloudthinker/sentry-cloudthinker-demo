@@ -1,7 +1,8 @@
-import type {LocationDescriptorObject} from 'history';
+import type {Location, LocationDescriptorObject} from 'history';
 
 import {PAGE_URL_PARAM} from 'sentry/constants/pageFilters';
-import type {Organization, OrganizationSummary} from 'sentry/types';
+import type {DateString} from 'sentry/types/core';
+import type {Organization} from 'sentry/types/organization';
 import {getTimeStampFromTableDateField} from 'sentry/utils/dates';
 import type {
   EventLite,
@@ -11,41 +12,110 @@ import type {
   TraceSplitResults,
 } from 'sentry/utils/performance/quickTrace/types';
 import {isTraceSplitResult, reduceTrace} from 'sentry/utils/performance/quickTrace/utils';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
+import normalizeUrl from 'sentry/utils/url/normalizeUrl';
+import type {DomainView} from 'sentry/views/insights/pages/useFilters';
+import {prefersStackedNav} from 'sentry/views/nav/prefersStackedNav';
+import {
+  TRACE_SOURCE_TO_NON_INSIGHT_ROUTES,
+  TRACE_SOURCE_TO_NON_INSIGHT_ROUTES_LEGACY,
+  TraceViewSources,
+} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
+import type {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
+import {getTransactionSummaryBaseUrl} from 'sentry/views/performance/transactionSummary/utils';
+import {getPerformanceBaseUrl} from 'sentry/views/performance/utils';
 
 import {DEFAULT_TRACE_ROWS_LIMIT} from './limitExceededMessage';
 import type {TraceInfo} from './types';
 
-export function getTraceDetailsUrl(
-  organization: Pick<OrganizationSummary, 'slug' | 'features'>,
-  traceSlug: string,
-  dateSelection,
-  timestamp?: string | number,
-  eventId?: string,
-  spanId?: string,
-  demo?: string
-): LocationDescriptorObject {
-  const {start, end, statsPeriod} = dateSelection;
+function getBaseTraceUrl(
+  organization: Organization,
+  source?: TraceViewSources,
+  view?: DomainView
+) {
+  const routesMap = prefersStackedNav(organization)
+    ? TRACE_SOURCE_TO_NON_INSIGHT_ROUTES
+    : TRACE_SOURCE_TO_NON_INSIGHT_ROUTES_LEGACY;
 
-  const queryParams = {
-    statsPeriod,
-    [PAGE_URL_PARAM.PAGE_START]: start,
-    [PAGE_URL_PARAM.PAGE_END]: end,
-  };
+  if (source === TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY) {
+    return normalizeUrl(
+      `/organizations/${organization.slug}/${
+        view
+          ? getTransactionSummaryBaseUrl(organization, view, true)
+          : routesMap.performance_transaction_summary
+      }`
+    );
+  }
+
+  return normalizeUrl(
+    `/organizations/${organization.slug}/${
+      view
+        ? getPerformanceBaseUrl(organization.slug, view, true)
+        : source && source in routesMap
+          ? routesMap[source]
+          : routesMap.traces
+    }`
+  );
+}
+
+export function getTraceDetailsUrl({
+  organization,
+  traceSlug,
+  dateSelection,
+  timestamp,
+  spanId,
+  eventId,
+  targetId,
+  demo,
+  location,
+  source,
+  view,
+}: {
+  // @TODO add a type for dateSelection
+  dateSelection: any;
+  location: Location;
+  organization: Organization;
+  traceSlug: string;
+  demo?: string;
+  eventId?: string;
+  source?: TraceViewSources;
+  spanId?: string;
+  // targetId represents the span id of the transaction. It will replace eventId once all links
+  // to trace view are updated to use spand ids of transactions instead of event ids.
+  targetId?: string;
+  timestamp?: string | number;
+  view?: DomainView;
+}): LocationDescriptorObject {
+  const baseUrl = getBaseTraceUrl(organization, source, view);
+  const queryParams: Record<string, string | number | undefined | DateString | string[]> =
+    {
+      ...location.query,
+      statsPeriod: dateSelection.statsPeriod,
+      [PAGE_URL_PARAM.PAGE_START]: dateSelection.start,
+      [PAGE_URL_PARAM.PAGE_END]: dateSelection.end,
+    };
+
+  if (shouldForceRouteToOldView(organization, timestamp)) {
+    return {
+      pathname: normalizeUrl(`${baseUrl}/trace/${traceSlug}/`),
+      query: queryParams,
+    };
+  }
 
   if (organization.features.includes('trace-view-v1')) {
     if (spanId) {
-      queryParams.node = [`span-${spanId}`, `txn-${eventId}`];
+      const path: TraceTree.NodePath[] = [`span-${spanId}`, `txn-${targetId ?? eventId}`];
+      queryParams.node = path;
     }
+
     return {
-      pathname: normalizeUrl(
-        `/organizations/${organization.slug}/performance/trace/${traceSlug}/`
-      ),
+      pathname: normalizeUrl(`${baseUrl}/trace/${traceSlug}/`),
       query: {
         ...queryParams,
         timestamp: getTimeStampFromTableDateField(timestamp),
         eventId,
+        targetId,
         demo,
+        source,
       },
     };
   }
@@ -55,11 +125,30 @@ export function getTraceDetailsUrl(
   }
 
   return {
-    pathname: normalizeUrl(
-      `/organizations/${organization.slug}/performance/trace/${traceSlug}/`
-    ),
+    pathname: normalizeUrl(`${baseUrl}/trace/${traceSlug}/`),
     query: queryParams,
   };
+}
+
+/**
+ * Single tenant, on-premise etc. users may not have span extraction enabled.
+ *
+ * This code can be removed at the time we're sure all STs have rolled out span extraction.
+ */
+export function shouldForceRouteToOldView(
+  organization: Organization,
+  timestamp: string | number | undefined
+) {
+  const usableTimestamp = getTimeStampFromTableDateField(timestamp);
+  if (!usableTimestamp) {
+    // Timestamps must always be provided for the new view, if it doesn't exist, fall back to the old view.
+    return true;
+  }
+
+  return (
+    organization.extraOptions?.traces.checkSpanExtractionDate &&
+    organization.extraOptions?.traces.spansExtractionDate > usableTimestamp
+  );
 }
 
 function transactionVisitor() {
@@ -149,10 +238,10 @@ export function getTraceInfo(
 }
 
 export function shortenErrorTitle(title: string): string {
-  return title.split(':')[0];
+  return title.split(':')[0]!;
 }
 
-export function isRootTransaction(trace: TraceFullDetailed): boolean {
-  // Root transactions has no parent_span_id
-  return trace.parent_span_id === null;
+export function isRootEvent(value: TraceTree.NodeValue): boolean {
+  // Root events has no parent_span_id
+  return !!value && 'parent_span_id' in value && value.parent_span_id === null;
 }

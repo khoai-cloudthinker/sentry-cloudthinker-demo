@@ -1,5 +1,5 @@
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import CreateAlertButton from 'sentry/components/createAlertButton';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
@@ -25,9 +25,9 @@ function MissingAlertsButtons({organization, projectSlug}: Props) {
       >
         {t('Create Alert')}
       </CreateAlertButton>
-      <Button size="sm" external href={DOCS_URL}>
+      <LinkButton size="sm" external href={DOCS_URL}>
         {t('Learn More')}
-      </Button>
+      </LinkButton>
     </ButtonBar>
   );
 }

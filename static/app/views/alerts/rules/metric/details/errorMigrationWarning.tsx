@@ -6,9 +6,10 @@ import {
   promptsUpdate,
   usePromptsCheck,
 } from 'sentry/actionCreators/prompts';
-import Alert from 'sentry/components/alert';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {Alert} from 'sentry/components/core/alert';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import {IconClose, IconEdit} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import type {Project} from 'sentry/types/project';
@@ -17,10 +18,7 @@ import {setApiQueryData, useQueryClient} from 'sentry/utils/queryClient';
 import useApi from 'sentry/utils/useApi';
 import useOrganization from 'sentry/utils/useOrganization';
 import type {MetricRule} from 'sentry/views/alerts/rules/metric/types';
-import {
-  hasIgnoreArchivedFeatureFlag,
-  ruleNeedsErrorMigration,
-} from 'sentry/views/alerts/utils/migrationUi';
+import {ruleNeedsErrorMigration} from 'sentry/views/alerts/utils/migrationUi';
 
 interface ErrorMigrationWarningProps {
   project?: Project;
@@ -45,8 +43,7 @@ export function ErrorMigrationWarning({project, rule}: ErrorMigrationWarningProp
   const api = useApi();
   const organization = useOrganization();
   const queryClient = useQueryClient();
-  const showErrorMigrationWarning =
-    rule && hasIgnoreArchivedFeatureFlag(organization) && ruleNeedsErrorMigration(rule);
+  const showErrorMigrationWarning = rule && ruleNeedsErrorMigration(rule);
   const isCreatedAfterMigration = rule && createdOrModifiedAfterMigration(rule);
   const prompt = usePromptsCheck(
     {
@@ -91,7 +88,7 @@ export function ErrorMigrationWarning({project, rule}: ErrorMigrationWarningProp
         projectId: project?.id,
       }),
       () => {
-        const dimissedTs = new Date().getTime() / 1000;
+        const dimissedTs = Date.now() / 1000;
         return {
           data: {dismissed_ts: dimissedTs},
           features: {[METRIC_ALERT_IGNORE_ARCHIVED_ISSUES]: {dismissed_ts: dimissedTs}},
@@ -101,37 +98,39 @@ export function ErrorMigrationWarning({project, rule}: ErrorMigrationWarningProp
   };
 
   return (
-    <Alert
-      type="warning"
-      showIcon
-      trailingItems={
-        <ButtonBar gap={1}>
-          <LinkButton
-            to={{
-              pathname: `/organizations/${organization.slug}/alerts/metric-rules/${
-                project?.slug ?? rule?.projects?.[0]
-              }/${rule.id}/`,
-              query: {migration: '1'},
-            }}
-            size="xs"
-            icon={<IconEdit />}
-          >
-            {t('Exclude archived issues')}
-          </LinkButton>
-          <DismissButton
-            priority="link"
-            icon={<IconClose />}
-            onClick={dismissPrompt}
-            aria-label={t('Dismiss Alert')}
-            title={t('Dismiss Alert')}
-          />
-        </ButtonBar>
-      }
-    >
-      {t(
-        "Alert rules can now exclude errors associated with archived issues. Please make sure to review the rule's alert thresholds after editing."
-      )}
-    </Alert>
+    <Alert.Container>
+      <Alert
+        type="warning"
+        showIcon
+        trailingItems={
+          <ButtonBar gap={1}>
+            <LinkButton
+              to={{
+                pathname: `/organizations/${organization.slug}/alerts/metric-rules/${
+                  project?.slug ?? rule?.projects?.[0]
+                }/${rule.id}/`,
+                query: {migration: '1'},
+              }}
+              size="xs"
+              icon={<IconEdit />}
+            >
+              {t('Exclude archived issues')}
+            </LinkButton>
+            <DismissButton
+              priority="link"
+              icon={<IconClose />}
+              onClick={dismissPrompt}
+              aria-label={t('Dismiss Alert')}
+              title={t('Dismiss Alert')}
+            />
+          </ButtonBar>
+        }
+      >
+        {t(
+          "Alert rules can now exclude errors associated with archived issues. Please make sure to review the rule's alert thresholds after editing."
+        )}
+      </Alert>
+    </Alert.Container>
   );
 }
 

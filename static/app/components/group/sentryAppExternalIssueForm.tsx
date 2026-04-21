@@ -1,10 +1,15 @@
+import {useExternalIssues} from 'sentry/components/group/externalIssuesList/useExternalIssues';
 import {t} from 'sentry/locale';
-import ExternalIssueStore from 'sentry/stores/externalIssueStore';
-import type {Group, PlatformExternalIssue, SentryAppInstallation} from 'sentry/types';
 import type {Event} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
+import type {
+  PlatformExternalIssue,
+  SentryAppInstallation,
+} from 'sentry/types/integrations';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
 import getStacktraceBody from 'sentry/utils/getStacktraceBody';
 import {addQueryParamsToExistingUrl} from 'sentry/utils/queryString';
+import useOrganization from 'sentry/utils/useOrganization';
 import type {SchemaFormConfig} from 'sentry/views/settings/organizationIntegrations/sentryAppExternalForm';
 import SentryAppExternalForm from 'sentry/views/settings/organizationIntegrations/sentryAppExternalForm';
 
@@ -27,6 +32,8 @@ function SentryAppExternalIssueForm({
   onSubmitSuccess,
   sentryAppInstallation,
 }: Props) {
+  const organization = useOrganization();
+  const {onCreateExternalIssue} = useExternalIssues({group, organization});
   const contentArr = getStacktraceBody(event);
   const isFeedback = (group.issueCategory as string) === 'feedback';
 
@@ -42,8 +49,8 @@ function SentryAppExternalIssueForm({
       element="issue-link"
       extraFields={{groupId: group.id}}
       extraRequestBody={{projectId: group.project.id}}
-      onSubmitSuccess={issue => {
-        ExternalIssueStore.add(issue);
+      onSubmitSuccess={(issue: PlatformExternalIssue) => {
+        onCreateExternalIssue(issue);
         onSubmitSuccess(issue);
       }}
       // Needs to bind to access this.props
@@ -55,7 +62,7 @@ function SentryAppExternalIssueForm({
         switch (field.default) {
           case 'issue.title':
             return group.title;
-          case 'issue.description':
+          case 'issue.description': {
             const queryParams = {referrer: appName};
             const url = addQueryParamsToExistingUrl(group.permalink, queryParams);
             const shortId = group.shortId;
@@ -81,6 +88,7 @@ function SentryAppExternalIssueForm({
                   sourceRow
                 )
               : t('Sentry Issue: [%s](%s)%s', shortId, url, stackTrace);
+          }
           default:
             return '';
         }

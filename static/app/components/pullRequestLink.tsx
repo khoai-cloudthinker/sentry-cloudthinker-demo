@@ -1,10 +1,10 @@
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import ExternalLink from 'sentry/components/links/externalLink';
 import {IconBitbucket, IconGithub, IconGitlab} from 'sentry/icons';
 import {space} from 'sentry/styles/space';
-import type {PullRequest, Repository} from 'sentry/types';
+import type {PullRequest, Repository} from 'sentry/types/integrations';
 
 function renderIcon(repo: Repository) {
   if (!repo.provider) {
@@ -39,20 +39,20 @@ function PullRequestLink({pullRequest, repository, inline}: Props) {
     return <span>{displayId}</span>;
   }
 
-  return !inline ? (
-    <Button
+  return inline ? (
+    <ExternalPullLink href={pullRequest.externalUrl}>
+      {renderIcon(repository)}
+      {displayId}
+    </ExternalPullLink>
+  ) : (
+    <LinkButton
       external
       href={pullRequest.externalUrl}
       size="sm"
       icon={renderIcon(repository)}
     >
       {displayId}
-    </Button>
-  ) : (
-    <ExternalPullLink href={pullRequest.externalUrl}>
-      {renderIcon(repository)}
-      {displayId}
-    </ExternalPullLink>
+    </LinkButton>
   );
 }
 
@@ -60,6 +60,10 @@ const ExternalPullLink = styled(ExternalLink)`
   display: inline-flex;
   align-items: center;
   gap: ${space(0.5)};
+
+  svg {
+    flex-shrink: 0;
+  }
 `;
 
 export default PullRequestLink;

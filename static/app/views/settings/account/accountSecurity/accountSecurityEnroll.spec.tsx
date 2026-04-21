@@ -1,6 +1,5 @@
 import {AuthenticatorsFixture} from 'sentry-fixture/authenticators';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
@@ -18,8 +17,6 @@ const usorg = OrganizationFixture({
 });
 
 describe('AccountSecurityEnroll', function () {
-  jest.spyOn(window.location, 'assign').mockImplementation(() => {});
-
   describe('Totp', function () {
     const authenticator = AuthenticatorsFixture().Totp({
       isEnrolled: false,
@@ -34,16 +31,11 @@ describe('AccountSecurityEnroll', function () {
       ],
     });
 
-    const routerContext = RouterContextFixture([
-      {
-        router: {
-          ...RouterFixture(),
-          params: {authId: authenticator.authId},
-        },
-      },
-    ]);
+    const router = RouterFixture({
+      params: {authId: authenticator.authId},
+    });
 
-    let location;
+    let location: any;
     beforeEach(function () {
       location = window.location;
       window.location = location;
@@ -66,7 +58,10 @@ describe('AccountSecurityEnroll', function () {
     });
 
     it('does not have enrolled circle indicator', function () {
-      render(<AccountSecurityEnroll />, {context: routerContext});
+      render(<AccountSecurityEnroll />, {
+        router,
+        deprecatedRouterMocks: true,
+      });
 
       expect(
         screen.getByRole('status', {name: 'Authentication Method Inactive'})
@@ -74,7 +69,10 @@ describe('AccountSecurityEnroll', function () {
     });
 
     it('has qrcode component', function () {
-      render(<AccountSecurityEnroll />, {context: routerContext});
+      render(<AccountSecurityEnroll />, {
+        router,
+        deprecatedRouterMocks: true,
+      });
 
       expect(screen.getByLabelText('Enrollment QR Code')).toBeInTheDocument();
     });
@@ -99,7 +97,10 @@ describe('AccountSecurityEnroll', function () {
         body: [usorg],
       });
 
-      render(<AccountSecurityEnroll />, {context: routerContext});
+      render(<AccountSecurityEnroll />, {
+        router,
+        deprecatedRouterMocks: true,
+      });
 
       await userEvent.type(screen.getByRole('textbox', {name: 'OTP Code'}), 'otp{enter}');
 
@@ -137,7 +138,10 @@ describe('AccountSecurityEnroll', function () {
         body: [usorg],
       });
 
-      render(<AccountSecurityEnroll />, {context: routerContext});
+      render(<AccountSecurityEnroll />, {
+        router,
+        deprecatedRouterMocks: true,
+      });
 
       await userEvent.type(screen.getByRole('textbox', {name: 'OTP Code'}), 'otp{enter}');
 
@@ -164,16 +168,15 @@ describe('AccountSecurityEnroll', function () {
       });
 
       const pushMock = jest.fn();
-      const routerContextWithMock = RouterContextFixture([
-        {
-          router: {
-            ...RouterFixture({push: pushMock}),
-            params: {authId: authenticator.authId},
-          },
-        },
-      ]);
+      const routerWithMock = RouterFixture({
+        push: pushMock,
+        params: {authId: authenticator.authId},
+      });
 
-      render(<AccountSecurityEnroll />, {context: routerContextWithMock});
+      render(<AccountSecurityEnroll />, {
+        router: routerWithMock,
+        deprecatedRouterMocks: true,
+      });
 
       expect(pushMock).toHaveBeenCalledWith('/settings/account/security/');
     });

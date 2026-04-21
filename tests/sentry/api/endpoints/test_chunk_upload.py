@@ -1,3 +1,4 @@
+import math
 from hashlib import sha1
 
 import pytest
@@ -44,7 +45,7 @@ class ChunkUploadTest(APITestCase):
         assert response.data["chunkSize"] == settings.SENTRY_CHUNK_UPLOAD_BLOB_SIZE
         assert response.data["chunksPerRequest"] == MAX_CHUNKS_PER_REQUEST
         assert response.data["maxRequestSize"] == MAX_REQUEST_SIZE
-        assert response.data["maxFileSize"] == options.get("system.maximum-file-size")
+        assert response.data["maxFileSize"] == MAX_FILE_SIZE
         assert response.data["concurrency"] == MAX_CONCURRENCY
         assert response.data["hashAlgorithm"] == HASH_ALGORITHM
         assert response.data["url"] == generate_region_url() + self.url
@@ -56,6 +57,13 @@ class ChunkUploadTest(APITestCase):
             )
 
             assert response.data["url"] == options.get("system.upload-url-prefix") + self.url
+
+        assert math.log2(response.data["chunkSize"]) % 1 == 0, (
+            "chunkSize is not a power of two. This change will break Sentry CLI versions ≤2.39.1, "
+            "since these versions only support chunk sizes which are a power of two. Chunk uploads "
+            "will error in these versions when the CLI receives a chunk size which is not a power "
+            "of two from the server, and there is no way for users to work around the error."
+        )
 
     def test_relative_url_support(self):
         # Starting `sentry-cli@1.70.1` we added a support for relative chunk-uploads urls
@@ -155,14 +163,6 @@ class ChunkUploadTest(APITestCase):
                 format="json",
             )
             assert response.data["url"] == generate_region_url() + self.url
-
-    def test_large_uploads(self):
-        with self.feature("organizations:large-debug-files"):
-            response = self.client.get(
-                self.url, HTTP_AUTHORIZATION=f"Bearer {self.token.token}", format="json"
-            )
-
-        assert response.data["maxFileSize"] == MAX_FILE_SIZE
 
     def test_wrong_api_token(self):
         with assume_test_silo_mode(SiloMode.CONTROL):

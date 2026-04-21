@@ -9,7 +9,7 @@ from rest_framework.response import Response
 
 from sentry import features
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import EnvironmentMixin, region_silo_endpoint
+from sentry.api.base import region_silo_endpoint
 from sentry.api.bases.team import TeamEndpoint
 from sentry.api.utils import get_date_range_from_params
 from sentry.models.project import Project
@@ -18,9 +18,9 @@ from sentry.utils.dates import floor_to_utc_day
 
 
 @region_silo_endpoint
-class TeamReleaseCountEndpoint(TeamEndpoint, EnvironmentMixin):
+class TeamReleaseCountEndpoint(TeamEndpoint):
     publish_status = {
-        "GET": ApiPublishStatus.UNKNOWN,
+        "GET": ApiPublishStatus.PRIVATE,
     }
 
     def get(self, request: Request, team) -> Response:
@@ -47,8 +47,8 @@ class TeamReleaseCountEndpoint(TeamEndpoint, EnvironmentMixin):
         )
 
         agg_project_counts = {}
-        project_avgs = defaultdict(int)
-        this_week_totals = defaultdict(int)
+        project_avgs: dict[int, float] = defaultdict(int)
+        this_week_totals: dict[int, int] = defaultdict(int)
         this_week_start = now() - timedelta(days=7)
         for row in per_project_daily_release_counts:
             project_avgs[row["projects"]] += row["count"]
@@ -56,8 +56,8 @@ class TeamReleaseCountEndpoint(TeamEndpoint, EnvironmentMixin):
             if row["bucket"] >= this_week_start:
                 this_week_totals[row["projects"]] += row["count"]
 
-        for row in project_avgs:
-            project_avgs[row] = (project_avgs[row] / (end - start).days) * 7
+        for project_id in project_avgs:
+            project_avgs[project_id] = (project_avgs[project_id] / (end - start).days) * 7
 
         current_day = start.date()
         end_date = end.date()

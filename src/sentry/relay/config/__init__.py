@@ -1,25 +1,18 @@
+from __future__ import annotations
+
 import logging
 import uuid
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal, NotRequired, TypedDict
 
 import sentry_sdk
-from sentry_sdk import Hub, capture_exception
+from sentry_sdk import capture_exception
 
 from sentry import features, killswitches, options, quotas, utils
 from sentry.constants import HEALTH_CHECK_GLOBS, ObjectStatus
 from sentry.datascrubbing import get_datascrubbing_settings, get_pii_config
 from sentry.dynamic_sampling import generate_rules
-from sentry.dynamic_sampling.rules.utils import (
-    Condition,
-    EqCondition,
-    GlobCondition,
-    GtCondition,
-    GteCondition,
-    LtCondition,
-    LteCondition,
-)
 from sentry.grouping.api import get_grouping_config_dict_for_project
 from sentry.ingest.inbound_filters import (
     FilterStatKeys,
@@ -27,6 +20,7 @@ from sentry.ingest.inbound_filters import (
     _FilterSpec,
     get_all_filter_specs,
     get_filter_key,
+    get_generic_filters,
 )
 from sentry.ingest.transaction_clusterer import ClustererNamespace
 from sentry.ingest.transaction_clusterer.meta import get_clusterer_meta
@@ -45,34 +39,35 @@ from sentry.relay.config.metric_extraction import (
 )
 from sentry.relay.utils import to_camel_case_name
 from sentry.sentry_metrics.use_case_id_registry import CARDINALITY_LIMIT_USE_CASES
-from sentry.sentry_metrics.visibility import get_metrics_blocking_state_for_relay_config
 from sentry.utils import metrics
 from sentry.utils.http import get_origins
 from sentry.utils.options import sample_modulo
 
 from .measurements import CUSTOM_MEASUREMENT_LIMIT
 
-#: These features will be listed in the project config.
-#
-# NOTE: These features must be sorted or the tests will fail!
+# These features will be listed in the project config.
 EXPOSABLE_FEATURES = [
     "organizations:continuous-profiling",
-    "organizations:custom-metrics",
     "organizations:device-class-synthesis",
+    "organizations:performance-queries-mongodb-extraction",
     "organizations:profiling",
-    "organizations:session-replay-combined-envelope-items",
     "organizations:session-replay-recording-scrubbing",
+    "organizations:session-replay-video-disabled",
     "organizations:session-replay",
     "organizations:standalone-span-ingestion",
-    "organizations:transaction-name-mark-scrubbed-as-sanitized",
-    "organizations:transaction-name-normalize",
-    "organizations:user-feedback-ingest",
     "projects:discard-transaction",
-    "projects:extract-transaction-from-segment-span",
     "projects:profiling-ingest-unsampled-profiles",
     "projects:span-metrics-extraction",
-    "projects:span-metrics-double-write-distributions-as-gauges",
+    "projects:span-metrics-extraction-addons",
+    "organizations:indexed-spans-extraction",
+    "organizations:ingest-spans-in-eap",
+    "projects:ingest-spans-in-eap",
     "projects:relay-otel-endpoint",
+    "organizations:ourlogs-ingestion",
+    "organizations:view-hierarchy-scrubbing",
+    "projects:ourlogs-breadcrumb-extraction",
+    "organizations:performance-issues-spans",
+    "organizations:relay-playstation-ingestion",
 ]
 
 EXTRACT_METRICS_VERSION = 1
@@ -97,19 +92,21 @@ def get_exposed_features(project: Project) -> Sequence[str]:
 
         if has_feature:
             metrics.incr(
-                "sentry.relay.config.features", tags={"outcome": "enabled", "feature": feature}
+                "sentry.relay.config.features",
+                tags={"outcome": "enabled", "feature": feature},
             )
             active_features.append(feature)
         else:
             metrics.incr(
-                "sentry.relay.config.features", tags={"outcome": "disabled", "feature": feature}
+                "sentry.relay.config.features",
+                tags={"outcome": "disabled", "feature": feature},
             )
 
     return active_features
 
 
 def get_public_key_configs(
-    project: Project, full_config: bool, project_keys: Sequence[ProjectKey] | None = None
+    project_keys: Iterable[ProjectKey] | None = None,
 ) -> list[Mapping[str, Any]]:
     public_keys: list[Mapping[str, Any]] = []
     for project_key in project_keys or ():
@@ -147,28 +144,6 @@ def get_filter_settings(project: Project) -> Mapping[str, Any]:
 
         error_messages += project.get_option(f"sentry:{FilterTypes.ERROR_MESSAGES}") or []
 
-    # This option was defaulted to string but was changed at runtime to a boolean due to an error in the
-    # implementation. In order to bring it back to a string, we need to repair on read stored options. This is
-    # why the value true is determined by either "1" or True.
-    enable_react = project.get_option("filters:react-hydration-errors") in ("1", True)
-    if enable_react:
-        # 418 - Hydration failed because the initial UI does not match what was rendered on the server.
-        # 419 - The server could not finish this Suspense boundary, likely due to an error during server rendering. Switched to client rendering.
-        # 422 - There was an error while hydrating this Suspense boundary. Switched to client rendering.
-        # 423 - There was an error while hydrating. Because the error happened outside of a Suspense boundary, the entire root will switch to client rendering.
-        # 425 - Text content does not match server-rendered HTML.
-        error_messages += [
-            "*https://reactjs.org/docs/error-decoder.html?invariant={418,419,422,423,425}*"
-        ]
-
-    if project.get_option("filters:chunk-load-error") == "1":
-        # ChunkLoadError: Loading chunk 3662 failed.\n(error:
-        # https://DOMAIN.com/_next/static/chunks/29107295-0151559bd23117ba.js)
-        error_messages += [
-            "ChunkLoadError: Loading chunk *",
-            "*Uncaught *: ChunkLoadError: Loading chunk *",
-        ]
-
     if error_messages:
         filter_settings["errorMessages"] = {"patterns": error_messages}
 
@@ -184,46 +159,21 @@ def get_filter_settings(project: Project) -> Mapping[str, Any]:
         filter_settings["csp"] = {"disallowedSources": csp_disallowed_sources}
 
     try:
-        generic_filters = _get_generic_project_filters()
-    except Exception:
+        # At the end we compute the generic inbound filters, which are inbound filters expressible with a
+        # conditional DSL that Relay understands.
+        generic_filters = get_generic_filters(project)
+        if generic_filters is not None:
+            filter_settings["generic"] = generic_filters
+    except Exception as e:
+        sentry_sdk.capture_exception(e)
         logger.exception(
             "Exception while building Relay project config: error building generic filters"
         )
-    else:
-        if generic_filters and len(generic_filters["filters"]) > 0:
-            filter_settings["generic"] = generic_filters
 
     return filter_settings
 
 
-class GenericFilter(TypedDict):
-    id: str
-    isEnabled: bool
-    condition: (
-        Condition
-        | EqCondition
-        | GteCondition
-        | GtCondition
-        | LteCondition
-        | LtCondition
-        | GlobCondition
-        | None
-    )
-
-
-class GenericFiltersConfig(TypedDict):
-    version: int
-    filters: Sequence[GenericFilter]
-
-
-def _get_generic_project_filters() -> GenericFiltersConfig:
-    return {
-        "version": 1,
-        "filters": [],
-    }
-
-
-def get_quotas(project: Project, keys: Sequence[ProjectKey] | None = None) -> list[str]:
+def get_quotas(project: Project, keys: Iterable[ProjectKey] | None = None) -> list[str]:
     try:
         computed_quotas = [
             quota.to_json() for quota in quotas.backend.get_quotas(project, keys=keys)
@@ -253,107 +203,105 @@ class CardinalityLimit(TypedDict):
 class CardinalityLimitOption(TypedDict):
     rollout_rate: NotRequired[float]
     limit: CardinalityLimit
+    projects: NotRequired[list[int]]
 
 
 def get_metrics_config(timeout: TimeChecker, project: Project) -> Mapping[str, Any] | None:
     metrics_config = {}
 
-    if features.has("organizations:relay-cardinality-limiter", project.organization):
-        passive_limits = options.get("relay.cardinality-limiter.passive-limits-by-org").get(
-            str(project.organization.id), []
-        )
+    passive_limits = options.get("relay.cardinality-limiter.passive-limits-by-org").get(
+        str(project.organization.id), []
+    )
 
-        existing_ids: set[str] = set()
-        cardinality_limits: list[CardinalityLimit] = []
-        for namespace in CARDINALITY_LIMIT_USE_CASES:
-            timeout.check()
-            option = options.get(
-                f"sentry-metrics.cardinality-limiter.limits.{namespace.value}.per-org"
-            )
-            if not option or not len(option) == 1:
-                # Multiple quotas are not supported
-                continue
-
-            quota = option[0]
-            id = namespace.value
-
-            limit: CardinalityLimit = {
-                "id": id,
-                "window": {
-                    "windowSeconds": quota["window_seconds"],
-                    "granularitySeconds": quota["granularity_seconds"],
-                },
-                "limit": quota["limit"],
-                "scope": "organization",
-                "namespace": namespace.value,
-            }
-            if id in passive_limits:
-                limit["passive"] = True
-            cardinality_limits.append(limit)
-            existing_ids.add(id)
-
-        project_limit_options: list[CardinalityLimitOption] = project.get_option(
-            "relay.cardinality-limiter.limits", []
-        )
-        organization_limit_options: list[CardinalityLimitOption] = project.organization.get_option(
-            "relay.cardinality-limiter.limits", []
-        )
-        option_limit_options: list[CardinalityLimitOption] = options.get(
-            "relay.cardinality-limiter.limits", []
-        )
-
-        for clo in project_limit_options + organization_limit_options + option_limit_options:
-            rollout_rate = clo.get("rollout_rate", 1.0)
-            if (project.organization.id % 100000) / 100000 >= rollout_rate:
-                continue
-
-            try:
-                limit = clo["limit"]
-                if clo["limit"]["id"] in existing_ids:
-                    # skip if a limit with the same id already exists
-                    continue
-                cardinality_limits.append(limit)
-                existing_ids.add(clo["limit"]["id"])
-            except KeyError:
-                pass
-
-        metrics_config["cardinalityLimits"] = cardinality_limits
-
-    if features.has("organizations:metrics-blocking", project.organization):
-        metrics_blocking_state = get_metrics_blocking_state_for_relay_config(project)
+    existing_ids: set[str] = set()
+    cardinality_limits: list[CardinalityLimit] = []
+    for namespace in CARDINALITY_LIMIT_USE_CASES:
         timeout.check()
-        if metrics_blocking_state is not None:
-            metrics_config.update(metrics_blocking_state)  # type: ignore[arg-type]
+        option = options.get(f"sentry-metrics.cardinality-limiter.limits.{namespace.value}.per-org")
+        if not option or not len(option) == 1:
+            # Multiple quotas are not supported
+            continue
+
+        quota = option[0]
+        id = namespace.value
+
+        limit: CardinalityLimit = {
+            "id": id,
+            "window": {
+                "windowSeconds": quota["window_seconds"],
+                "granularitySeconds": quota["granularity_seconds"],
+            },
+            "limit": quota["limit"],
+            "scope": "organization",
+            "namespace": namespace.value,
+        }
+        if id in passive_limits:
+            limit["passive"] = True
+        cardinality_limits.append(limit)
+        existing_ids.add(id)
+
+    project_limit_options: list[CardinalityLimitOption] = project.get_option(
+        "relay.cardinality-limiter.limits", []
+    )
+    organization_limit_options: list[CardinalityLimitOption] = project.organization.get_option(
+        "relay.cardinality-limiter.limits", []
+    )
+    option_limit_options: list[CardinalityLimitOption] = options.get(
+        "relay.cardinality-limiter.limits", []
+    )
+
+    for clo in project_limit_options + organization_limit_options + option_limit_options:
+        rollout_rate = clo.get("rollout_rate", 1.0)
+        if (project.organization.id % 100000) / 100000 >= rollout_rate:
+            continue
+
+        projects = clo.get("projects")
+        if projects is not None and project.id not in projects:
+            # projects list is defined but the current project is not in the list
+            continue
+
+        try:
+            limit = clo["limit"]
+            if clo["limit"]["id"] in existing_ids:
+                # skip if a limit with the same id already exists
+                continue
+            cardinality_limits.append(limit)
+            existing_ids.add(clo["limit"]["id"])
+        except KeyError:
+            pass
+
+    metrics_config["cardinalityLimits"] = cardinality_limits
 
     return metrics_config or None
 
 
 def get_project_config(
-    project: Project, full_config: bool = True, project_keys: Sequence[ProjectKey] | None = None
-) -> "ProjectConfig":
+    project: Project, project_keys: Iterable[ProjectKey] | None = None
+) -> ProjectConfig:
     """Constructs the ProjectConfig information.
     :param project: The project to load configuration for. Ensure that
         organization is bound on this object; otherwise it will be loaded from
         the database.
-    :param full_config: True if only the full config is required, False
-        if only the restricted (for external relays) is required
-        (default True, i.e. full configuration)
     :param project_keys: Pre-fetched project keys for performance. However, if
         no project keys are provided it is assumed that the config does not
         need to contain auth information (this is the case when used in
         python's StoreView)
     :return: a ProjectConfig object for the given project
     """
-    with sentry_sdk.push_scope() as scope:
+    with sentry_sdk.isolation_scope() as scope:
         scope.set_tag("project", project.id)
         with (
             sentry_sdk.start_transaction(name="get_project_config"),
             metrics.timer("relay.config.get_project_config.duration"),
         ):
-            return _get_project_config(project, full_config=full_config, project_keys=project_keys)
+            return _get_project_config(project, project_keys=project_keys)
 
 
 def get_dynamic_sampling_config(timeout: TimeChecker, project: Project) -> Mapping[str, Any] | None:
+    if options.get("dynamic-sampling.config.killswitch"):
+        # This killswitch will cause extra load, and should only be used for AM1->AM2 migration.
+        return None
+
     if features.has("organizations:dynamic-sampling", project.organization):
         return {"version": 2, "rules": generate_rules(project)}
 
@@ -421,11 +369,14 @@ class SpanDescriptionRule(TypedDict):
 
 def _should_extract_abnormal_mechanism(project: Project) -> bool:
     return sample_modulo(
-        "sentry-metrics.releasehealth.abnormal-mechanism-extraction-rate", project.organization_id
+        "sentry-metrics.releasehealth.abnormal-mechanism-extraction-rate",
+        project.organization_id,
     )
 
 
-def _get_browser_performance_profiles(organization: Organization) -> list[dict[str, Any]]:
+def _get_desktop_browser_performance_profiles(
+    organization: Organization,
+) -> list[dict[str, Any]]:
     return [
         {
             "name": "Chrome",
@@ -435,28 +386,28 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.15,
                     "p10": 900.0,
                     "p50": 1600.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "lcp",
                     "weight": 0.30,
                     "p10": 1200.0,
                     "p50": 2400.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "cls",
                     "weight": 0.15,
                     "p10": 0.1,
                     "p50": 0.25,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "ttfb",
                     "weight": 0.10,
                     "p10": 200.0,
                     "p50": 400.0,
-                    "optional": False,
+                    "optional": True,
                 },
             ],
             "condition": {
@@ -473,14 +424,14 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.15,
                     "p10": 900.0,
                     "p50": 1600.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "lcp",
                     "weight": 0.30,
                     "p10": 1200.0,
                     "p50": 2400.0,
-                    "optional": True,
+                    "optional": True,  # Only available on Firefox 122 and beyond
                 },
                 {
                     "measurement": "cls",
@@ -494,7 +445,7 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.10,
                     "p10": 200.0,
                     "p50": 400.0,
-                    "optional": False,
+                    "optional": True,
                 },
             ],
             "condition": {
@@ -511,7 +462,7 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.15,
                     "p10": 900.0,
                     "p50": 1600.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "lcp",
@@ -532,7 +483,7 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.10,
                     "p10": 200.0,
                     "p50": 400.0,
-                    "optional": False,
+                    "optional": True,
                 },
             ],
             "condition": {
@@ -549,28 +500,28 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.15,
                     "p10": 900.0,
                     "p50": 1600.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "lcp",
                     "weight": 0.30,
                     "p10": 1200.0,
                     "p50": 2400.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "cls",
                     "weight": 0.15,
                     "p10": 0.1,
                     "p50": 0.25,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "ttfb",
                     "weight": 0.10,
                     "p10": 200.0,
                     "p50": 400.0,
-                    "optional": False,
+                    "optional": True,
                 },
             ],
             "condition": {
@@ -587,28 +538,28 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
                     "weight": 0.15,
                     "p10": 900.0,
                     "p50": 1600.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "lcp",
                     "weight": 0.30,
                     "p10": 1200.0,
                     "p50": 2400.0,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "cls",
                     "weight": 0.15,
                     "p10": 0.1,
                     "p50": 0.25,
-                    "optional": False,
+                    "optional": True,
                 },
                 {
                     "measurement": "ttfb",
                     "weight": 0.10,
                     "p10": 200.0,
                     "p50": 400.0,
-                    "optional": False,
+                    "optional": True,
                 },
             ],
             "condition": {
@@ -681,7 +632,322 @@ def _get_browser_performance_profiles(organization: Organization) -> list[dict[s
     ]
 
 
-def _get_mobile_performance_profiles(organization: Organization) -> list[dict[str, Any]]:
+def _get_mobile_browser_performance_profiles(
+    organization: Organization,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "Chrome Mobile",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 1800.0,
+                    "p50": 3000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.30,
+                    "p10": 2500.0,
+                    "p50": 4000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.15,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": True,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 800.0,
+                    "p50": 1800.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Chrome Mobile",
+            },
+        },
+        {
+            "name": "Firefox Mobile",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 1800.0,
+                    "p50": 3000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.30,
+                    "p10": 2500.0,
+                    "p50": 4000.0,
+                    "optional": True,  # Only available on Firefox 122 and beyond
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.0,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": False,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 800.0,
+                    "p50": 1800.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Firefox Mobile",
+            },
+        },
+        {
+            "name": "Safari Mobile",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 1800.0,
+                    "p50": 3000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.0,
+                    "p10": 2500.0,
+                    "p50": 4000.0,
+                    "optional": False,
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.0,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": False,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 800.0,
+                    "p50": 1800.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Mobile Safari",
+            },
+        },
+        {
+            "name": "Edge Mobile",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 1800.0,
+                    "p50": 3000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.30,
+                    "p10": 2500.0,
+                    "p50": 4000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.15,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": True,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 800.0,
+                    "p50": 1800.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Edge Mobile",
+            },
+        },
+        {
+            "name": "Opera Mobile",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 1800.0,
+                    "p50": 3000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.30,
+                    "p10": 2500.0,
+                    "p50": 4000.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.15,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": True,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 800.0,
+                    "p50": 1800.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Opera Mobile",
+            },
+        },
+        {
+            "name": "Chrome Mobile INP",
+            "scoreComponents": [
+                {
+                    "measurement": "inp",
+                    "weight": 1.0,
+                    "p10": 200.0,
+                    "p50": 500.0,
+                    "optional": False,
+                },
+            ],
+            "condition": {
+                "op": "or",
+                "inner": [
+                    {
+                        "op": "eq",
+                        "name": "event.contexts.browser.name",
+                        "value": "Chrome Mobile",
+                    },
+                ],
+            },
+        },
+        {
+            "name": "Edge Mobile INP",
+            "scoreComponents": [
+                {
+                    "measurement": "inp",
+                    "weight": 1.0,
+                    "p10": 200.0,
+                    "p50": 500.0,
+                    "optional": False,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Edge Mobile",
+            },
+        },
+        {
+            "name": "Opera Mobile INP",
+            "scoreComponents": [
+                {
+                    "measurement": "inp",
+                    "weight": 1.0,
+                    "p10": 200.0,
+                    "p50": 500.0,
+                    "optional": False,
+                },
+            ],
+            "condition": {
+                "op": "eq",
+                "name": "event.contexts.browser.name",
+                "value": "Opera Mobile",
+            },
+        },
+    ]
+
+
+def _get_default_browser_performance_profiles(
+    organization: Organization,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "Default",
+            "scoreComponents": [
+                {
+                    "measurement": "fcp",
+                    "weight": 0.15,
+                    "p10": 900.0,
+                    "p50": 1600.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "lcp",
+                    "weight": 0.30,
+                    "p10": 1200.0,
+                    "p50": 2400.0,
+                    "optional": True,
+                },
+                {
+                    "measurement": "cls",
+                    "weight": 0.15,
+                    "p10": 0.1,
+                    "p50": 0.25,
+                    "optional": True,
+                },
+                {
+                    "measurement": "ttfb",
+                    "weight": 0.10,
+                    "p10": 200.0,
+                    "p50": 400.0,
+                    "optional": True,
+                },
+            ],
+            "condition": {
+                "op": "and",
+                "inner": [],
+            },
+        },
+        {
+            "name": "Default INP",
+            "scoreComponents": [
+                {
+                    "measurement": "inp",
+                    "weight": 1.0,
+                    "p10": 200.0,
+                    "p50": 500.0,
+                    "optional": False,
+                },
+            ],
+            "condition": {
+                "op": "and",
+                "inner": [],
+            },
+        },
+    ]
+
+
+def _get_mobile_performance_profiles(
+    organization: Organization,
+) -> list[dict[str, Any]]:
     if not features.has(
         "organizations:performance-calculate-mobile-perf-score-relay", organization
     ):
@@ -727,8 +993,16 @@ def _get_mobile_performance_profiles(organization: Organization) -> list[dict[st
                     {
                         "op": "or",
                         "inner": [
-                            {"op": "eq", "name": "event.sdk.name", "value": "sentry.cocoa"},
-                            {"op": "eq", "name": "event.sdk.name", "value": "sentry.java.android"},
+                            {
+                                "op": "eq",
+                                "name": "event.sdk.name",
+                                "value": "sentry.cocoa",
+                            },
+                            {
+                                "op": "eq",
+                                "name": "event.sdk.name",
+                                "value": "sentry.java.android",
+                            },
                         ],
                     },
                     {"op": "eq", "name": "event.contexts.trace.op", "value": "ui.load"},
@@ -739,21 +1013,21 @@ def _get_mobile_performance_profiles(organization: Organization) -> list[dict[st
 
 
 def _get_project_config(
-    project: Project, full_config: bool = True, project_keys: Sequence[ProjectKey] | None = None
-) -> "ProjectConfig":
+    project: Project, project_keys: Iterable[ProjectKey] | None = None
+) -> ProjectConfig:
     if project.status != ObjectStatus.ACTIVE:
         return ProjectConfig(project, disabled=True)
 
-    public_keys = get_public_key_configs(project, full_config, project_keys=project_keys)
+    public_keys = get_public_key_configs(project_keys=project_keys)
 
-    with Hub.current.start_span(op="get_public_config"):
+    with sentry_sdk.start_span(op="get_public_config"):
         now = datetime.now(timezone.utc)
         cfg = {
             "disabled": False,
             "slug": project.slug,
             "lastFetch": now,
-            "lastChange": project.get_option("sentry:relay-rev-lastchange", now),
-            "rev": project.get_option("sentry:relay-rev", uuid.uuid4().hex),
+            "lastChange": now,
+            "rev": uuid.uuid4().hex,
             "publicKeys": public_keys,
             "config": {
                 "allowedDomains": list(get_origins(project)),
@@ -781,16 +1055,13 @@ def _get_project_config(
     add_experimental_config(config, "sampling", get_dynamic_sampling_config, project)
 
     # Rules to replace high cardinality transaction names
-    add_experimental_config(config, "txNameRules", get_transaction_names_config, project)
+    if not features.has("projects:transaction-name-clustering-disabled", project):
+        add_experimental_config(config, "txNameRules", get_transaction_names_config, project)
 
     # Mark the project as ready if it has seen >= 10 clusterer runs.
     # This prevents projects from prematurely marking all URL transactions as sanitized.
     if get_clusterer_meta(ClustererNamespace.TRANSACTIONS, project)["runs"] >= MIN_CLUSTERER_RUNS:
         config["txNameReady"] = True
-
-    if not full_config:
-        # This is all we need for external Relay processors
-        return ProjectConfig(project, **cfg)
 
     config["breakdownsV2"] = project.get_option("sentry:breakdowns")
 
@@ -809,10 +1080,14 @@ def _get_project_config(
         # is however currently both only applied to transaction metrics in
         # Relay, and only used to tag transaction metrics in Sentry.
         add_experimental_config(
-            config, "metricConditionalTagging", get_metric_conditional_tagging_rules, project
+            config,
+            "metricConditionalTagging",
+            get_metric_conditional_tagging_rules,
+            project,
         )
 
-        add_experimental_config(config, "metricExtraction", get_metric_extraction_config, project)
+        if metric_extraction := get_metric_extraction_config(project):
+            config["metricExtraction"] = metric_extraction
 
     config["sessionMetrics"] = {
         "version": (
@@ -823,24 +1098,26 @@ def _get_project_config(
     }
 
     performance_score_profiles = [
-        *_get_browser_performance_profiles(project.organization),
+        *_get_desktop_browser_performance_profiles(project.organization),
+        *_get_mobile_browser_performance_profiles(project.organization),
         *_get_mobile_performance_profiles(project.organization),
+        *_get_default_browser_performance_profiles(project.organization),
     ]
     if performance_score_profiles:
         config["performanceScore"] = {"profiles": performance_score_profiles}
 
-    with Hub.current.start_span(op="get_filter_settings"):
+    with sentry_sdk.start_span(op="get_filter_settings"):
         if filter_settings := get_filter_settings(project):
             config["filterSettings"] = filter_settings
-    with Hub.current.start_span(op="get_grouping_config_dict_for_project"):
+    with sentry_sdk.start_span(op="get_grouping_config_dict_for_project"):
         grouping_config = get_grouping_config_dict_for_project(project)
         if grouping_config is not None:
             config["groupingConfig"] = grouping_config
-    with Hub.current.start_span(op="get_event_retention"):
+    with sentry_sdk.start_span(op="get_event_retention"):
         event_retention = quotas.backend.get_event_retention(project.organization)
         if event_retention is not None:
             config["eventRetention"] = event_retention
-    with Hub.current.start_span(op="get_all_quotas"):
+    with sentry_sdk.start_span(op="get_all_quotas"):
         if quotas_config := get_quotas(project, keys=project_keys):
             config["quotas"] = quotas_config
 
@@ -1011,7 +1288,7 @@ def _filter_option_to_config_setting(flt: _FilterSpec, setting: str) -> Mapping[
 #: When you increment this version, outdated Relays will stop extracting
 #: transaction metrics.
 #: See https://github.com/getsentry/relay/blob/6181c6e80b9485ed394c40bc860586ae934704e2/relay-dynamic-config/src/metrics.rs#L85
-TRANSACTION_METRICS_EXTRACTION_VERSION = 5
+TRANSACTION_METRICS_EXTRACTION_VERSION = 6
 
 
 class CustomMeasurementSettings(TypedDict):

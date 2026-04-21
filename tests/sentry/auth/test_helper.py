@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from typing import TypedDict
 from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
@@ -5,19 +8,15 @@ from django.db import models, router, transaction
 from django.test import Client, RequestFactory
 
 from sentry import audit_log
-from sentry.auth.helper import (
-    OK_LINK_IDENTITY,
-    AuthHelper,
-    AuthHelperSessionStore,
-    AuthIdentityHandler,
-)
+from sentry.auth.helper import OK_LINK_IDENTITY, AuthHelper, AuthIdentityHandler
 from sentry.auth.providers.dummy import DummyProvider
+from sentry.auth.store import FLOW_LOGIN, FLOW_SETUP_PROVIDER, AuthHelperSessionStore
+from sentry.hybridcloud.models.outbox import outbox_context
 from sentry.models.auditlogentry import AuditLogEntry
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
 from sentry.models.organizationmember import InviteStatus, OrganizationMember
-from sentry.models.outbox import outbox_context
-from sentry.services.hybrid_cloud.organization.serial import serialize_rpc_organization
+from sentry.organizations.services.organization.serial import serialize_rpc_organization
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
 from sentry.testutils.hybrid_cloud import HybridCloudTestMixin
@@ -29,8 +28,16 @@ from sentry.utils.redis import clusters
 def _set_up_request():
     request = RequestFactory().post("/auth/sso/")
     request.user = AnonymousUser()
+    request.auth = None
     request.session = Client().session
     return request
+
+
+class _Identity(TypedDict):
+    id: str
+    email: str
+    name: str
+    data: dict[str, str]
 
 
 class AuthIdentityHandlerTest(TestCase):
@@ -42,7 +49,7 @@ class AuthIdentityHandlerTest(TestCase):
             organization_id=self.organization.id, provider=self.provider
         )
         self.email = "test@example.com"
-        self.identity = {
+        self.identity: _Identity = {
             "id": "1234",
             "email": self.email,
             "name": "Morty",
@@ -60,7 +67,7 @@ class AuthIdentityHandlerTest(TestCase):
             rpc_organization = serialize_rpc_organization(self.organization)
         return AuthIdentityHandler(
             self.auth_provider_inst,
-            DummyProvider(self.provider),
+            DummyProvider(),
             rpc_organization,
             self.request,
             identity,
@@ -279,8 +286,9 @@ class HandleAttachIdentityTest(AuthIdentityHandlerTest, HybridCloudTestMixin):
     def test_new_identity_with_existing_om_idp_flags(self, mock_messages):
         user = self.set_up_user()
         with assume_test_silo_mode(SiloMode.REGION):
-            with assume_test_silo_mode(SiloMode.REGION), outbox_context(
-                transaction.atomic(using=router.db_for_write(OrganizationMember))
+            with (
+                assume_test_silo_mode(SiloMode.REGION),
+                outbox_context(transaction.atomic(using=router.db_for_write(OrganizationMember))),
             ):
                 existing_om = OrganizationMember.objects.create(
                     user_id=user.id,
@@ -478,17 +486,17 @@ class AuthHelperTest(TestCase):
 
     @mock.patch("sentry.auth.helper.messages")
     def test_login(self, mock_messages):
-        final_step = self._test_pipeline(AuthHelper.FLOW_LOGIN)
+        final_step = self._test_pipeline(FLOW_LOGIN)
         assert final_step.url == f"/auth/login/{self.organization.slug}/"
 
     @mock.patch("sentry.auth.helper.messages")
     def test_setup_provider(self, mock_messages):
-        final_step = self._test_pipeline(AuthHelper.FLOW_SETUP_PROVIDER)
+        final_step = self._test_pipeline(FLOW_SETUP_PROVIDER)
         assert final_step.url == f"/settings/{self.organization.slug}/auth/"
 
     @mock.patch("sentry.auth.helper.messages")
     def test_referrer_state(self, mock_messages):
-        final_step = self._test_pipeline(flow=AuthHelper.FLOW_SETUP_PROVIDER, referrer="foobar")
+        final_step = self._test_pipeline(flow=FLOW_SETUP_PROVIDER, referrer="foobar")
         assert final_step.url == f"/settings/{self.organization.slug}/auth/"
 
 

@@ -12,19 +12,21 @@ import {
 } from 'sentry/components/searchSyntax/parser';
 import {
   isAutogroupedNode,
+  isEAPErrorNode,
+  isEAPSpanNode,
   isSpanNode,
   isTraceErrorNode,
   isTransactionNode,
-} from 'sentry/views/performance/newTraceDetails/guards';
-import type {
-  TraceTree,
-  TraceTreeNode,
-} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
+} from 'sentry/views/performance/newTraceDetails/traceGuards';
+import type {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
+import type {TraceTreeNode} from 'sentry/views/performance/newTraceDetails/traceModels/traceTreeNode';
 
 export type TraceSearchResult = {
   index: number;
   value: TraceTreeNode<TraceTree.NodeValue>;
 };
+
+const {info, fmt} = Sentry.logger;
 
 /**
  * Evaluates the infix token representation against the token list. The logic is the same as
@@ -38,11 +40,11 @@ export type TraceSearchResult = {
  */
 export function searchInTraceTreeTokens(
   tree: TraceTree,
-  tokens: TokenResult<Token>[],
+  tokens: Array<TokenResult<Token>>,
   previousNode: TraceTreeNode<TraceTree.NodeValue> | null,
   cb: (
     results: [
-      ReadonlyArray<TraceSearchResult>,
+      readonly TraceSearchResult[],
       Map<TraceTreeNode<TraceTree.NodeValue>, number>,
       {resultIndex: number | undefined; resultIteratorIndex: number | undefined} | null,
     ]
@@ -66,8 +68,8 @@ export function searchInTraceTreeTokens(
     return handle;
   }
 
-  if (postfix.length === 1 && postfix[0].type === Token.FREE_TEXT) {
-    return searchInTraceTreeText(tree, postfix[0].value, previousNode, cb);
+  if (postfix.length === 1 && postfix[0]!.type === Token.FREE_TEXT) {
+    return searchInTraceTreeText(tree, postfix[0]!.value, previousNode, cb);
   }
 
   let i = 0;
@@ -78,8 +80,8 @@ export function searchInTraceTreeTokens(
   function searchSingleToken() {
     const ts = performance.now();
     while (i < count && performance.now() - ts < 12) {
-      const node = tree.list[i];
-      if (evaluateTokenForValue(postfix[0], resolveValueFromKey(node, postfix[0]))) {
+      const node = tree.list[i]!;
+      if (evaluateTokenForValue(postfix[0]!, resolveValueFromKey(node, postfix[0]!))) {
         resultsForSingleToken.push({index: i, value: node});
         resultLookup.set(node, matchCount);
 
@@ -101,7 +103,7 @@ export function searchInTraceTreeTokens(
     }
   }
 
-  if (postfix.length <= 1 && postfix[0].type === Token.FILTER) {
+  if (postfix.length <= 1 && postfix[0]!.type === Token.FILTER) {
     handle.id = requestAnimationFrame(searchSingleToken);
     return handle;
   }
@@ -122,25 +124,27 @@ export function searchInTraceTreeTokens(
   const left: Map<TraceTreeNode<TraceTree.NodeValue>, number> = new Map();
   const right: Map<TraceTreeNode<TraceTree.NodeValue>, number> = new Map();
 
-  const stack: (
-    | ProcessedTokenResult
-    | Map<TraceTreeNode<TraceTree.NodeValue>, number>
-  )[] = [];
+  const stack: Array<
+    ProcessedTokenResult | Map<TraceTreeNode<TraceTree.NodeValue>, number>
+  > = [];
 
   function search(): void {
     const ts = performance.now();
     if (!bool) {
       while (ti < postfix.length) {
-        const token = postfix[ti];
+        const token = postfix[ti]!;
         if (token.type === Token.LOGIC_BOOLEAN) {
           bool = token;
           if (stack.length < 2) {
             Sentry.captureMessage('Unbalanced tree - missing left or right token');
-            typeof handle.id === 'number' && window.cancelAnimationFrame(handle.id);
+            info(fmt`Unbalanced tree - missing left or right token`);
+            if (typeof handle.id === 'number') {
+              window.cancelAnimationFrame(handle.id);
+            }
             cb([[], resultLookup, null]);
             return;
           }
-          // @ts-expect-error the type guard is handled and expected
+          // @ts-expect-error TS(2322): Type 'Map<TraceTreeNode<NodeValue>, number> | Proc... Remove this comment to see the full error message
           rightToken = stack.pop()!;
           leftToken = stack.pop()!;
           break;
@@ -155,7 +159,10 @@ export function searchInTraceTreeTokens(
       Sentry.captureMessage(
         'Invalid state in searchInTraceTreeTokens, missing boolean token'
       );
-      typeof handle.id === 'number' && window.cancelAnimationFrame(handle.id);
+      info(fmt`Invalid state in searchInTraceTreeTokens, missing boolean token`);
+      if (typeof handle.id === 'number') {
+        window.cancelAnimationFrame(handle.id);
+      }
       cb([[], resultLookup, null]);
       return;
     }
@@ -163,14 +170,17 @@ export function searchInTraceTreeTokens(
       Sentry.captureMessage(
         'Invalid state in searchInTraceTreeTokens, missing left or right token'
       );
-      typeof handle.id === 'number' && window.cancelAnimationFrame(handle.id);
+      info(fmt`Invalid state in searchInTraceTreeTokens, missing left or right token`);
+      if (typeof handle.id === 'number') {
+        window.cancelAnimationFrame(handle.id);
+      }
       cb([[], resultLookup, null]);
       return;
     }
 
     if (li < count && !(leftToken instanceof Map)) {
       while (li < count && performance.now() - ts < 12) {
-        const node = tree.list[li];
+        const node = tree.list[li]!;
         if (evaluateTokenForValue(leftToken, resolveValueFromKey(node, leftToken))) {
           left.set(node, li);
         }
@@ -179,7 +189,7 @@ export function searchInTraceTreeTokens(
       handle.id = requestAnimationFrame(search);
     } else if (ri < count && !(rightToken instanceof Map)) {
       while (ri < count && performance.now() - ts < 12) {
-        const node = tree.list[ri];
+        const node = tree.list[ri]!;
         if (evaluateTokenForValue(rightToken, resolveValueFromKey(node, rightToken))) {
           right.set(node, ri);
         }
@@ -245,7 +255,7 @@ export function searchInTraceTreeText(
   previousNode: TraceTreeNode<TraceTree.NodeValue> | null,
   cb: (
     results: [
-      ReadonlyArray<TraceSearchResult>,
+      readonly TraceSearchResult[],
       Map<TraceTreeNode<TraceTree.NodeValue>, number>,
       {resultIndex: number | undefined; resultIteratorIndex: number | undefined} | null,
     ]
@@ -256,7 +266,7 @@ export function searchInTraceTreeText(
     resultIndex: number | undefined;
     resultIteratorIndex: number | undefined;
   } | null = null;
-  const results: Array<TraceSearchResult> = [];
+  const results: TraceSearchResult[] = [];
   const resultLookup = new Map();
 
   let i = 0;
@@ -266,7 +276,7 @@ export function searchInTraceTreeText(
   function search() {
     const ts = performance.now();
     while (i < count && performance.now() - ts < 12) {
-      const node = tree.list[i];
+      const node = tree.list[i]!;
 
       if (evaluateNodeFreeText(query, node)) {
         results.push({index: i, value: node});
@@ -309,7 +319,16 @@ function evaluateTokenForValue(token: ProcessedTokenResult, value: any): boolean
       return token.negated ? !result : result;
     }
     if (token.value.type === Token.VALUE_TEXT) {
-      return typeof value === 'string' && value.includes(token.value.value);
+      switch (typeof value) {
+        case 'string':
+          return token.negated
+            ? !value.includes(token.value.value)
+            : value.includes(token.value.value);
+        case 'boolean':
+          return token.negated ? !value : !!value;
+        default:
+          return false;
+      }
     }
     if (token.value.type === Token.VALUE_ISO_8601_DATE) {
       return (
@@ -329,7 +348,9 @@ function booleanResult(
   if (operator === BooleanOperator.AND) {
     const result = new Map();
     for (const [key, value] of left) {
-      right.has(key) && result.set(key, value);
+      if (right.has(key)) {
+        result.set(key, value);
+      }
     }
     return result;
   }
@@ -356,7 +377,9 @@ function evaluateValueDate<T extends Token.VALUE_ISO_8601_DATE>(
 
   if (typeof value === 'string') {
     value = new Date(value).getTime();
-    if (isNaN(value)) return false;
+    if (isNaN(value)) {
+      return false;
+    }
   }
 
   const query = token.parsed.value.getTime();
@@ -376,6 +399,7 @@ function evaluateValueDate<T extends Token.VALUE_ISO_8601_DATE>(
     }
     default: {
       Sentry.captureMessage('Unsupported operator for number filter, got ' + operator);
+      info(fmt`Unsupported operator for number filter, got ${operator}`);
       return false;
     }
   }
@@ -409,13 +433,20 @@ function evaluateValueNumber<T extends Token.VALUE_DURATION | Token.VALUE_NUMBER
     }
     default: {
       Sentry.captureMessage('Unsupported operator for number filter, got ' + operator);
+      info(fmt`Unsupported operator for number filter, got ${operator}`);
       return false;
     }
   }
 }
 
-// @TODO Alias self time, total time.
-const DURATION_ALIASES = new Set(['duration']);
+const TRANSACTION_DURATION_ALIASES = new Set([
+  'duration',
+  // 'transaction.duration', <-- this is an actual key
+  'transaction.total_time',
+]);
+const SPAN_DURATION_ALIASES = new Set(['duration', 'span.duration', 'span.total_time']);
+const SPAN_SELF_TIME_ALIASES = new Set(['span.self_time', 'span.exclusive_time']);
+
 // Pulls the value from the node based on the key in the token
 function resolveValueFromKey(
   node: TraceTreeNode<TraceTree.NodeValue>,
@@ -431,9 +462,31 @@ function resolveValueFromKey(
     let key: string | null = null;
     switch (token.key.type) {
       case Token.KEY_SIMPLE: {
-        if (DURATION_ALIASES.has(token.key.value) && node.space) {
+        if (
+          TRANSACTION_DURATION_ALIASES.has(token.key.value) &&
+          isTransactionNode(node) &&
+          node.space
+        ) {
           return node.space[1];
         }
+
+        if (
+          SPAN_DURATION_ALIASES.has(token.key.value) &&
+          (isSpanNode(node) || isEAPSpanNode(node)) &&
+          node.space
+        ) {
+          return node.space[1];
+        }
+
+        // TODO Abdullah Khan: Add EAPSpanNode support for exclusive_time
+        if (
+          SPAN_SELF_TIME_ALIASES.has(token.key.value) &&
+          isSpanNode(node) &&
+          node.space
+        ) {
+          return node.value.exclusive_time;
+        }
+
         key = token.key.value;
         break;
       }
@@ -441,17 +494,75 @@ function resolveValueFromKey(
       case Token.KEY_EXPLICIT_TAG:
       default: {
         Sentry.captureMessage(`Unsupported key type for filter, got ${token.key.type}`);
+        info(fmt`Unsupported key type for filter, got ${token.key.type}`);
       }
     }
 
     if (key !== null) {
+      // If the value can be accessed directly, do so,
+      // else check if the key is an entity key, sanitize it and try direct access again.
+      // @TODO support deep nested keys with dot notation
+      if (
+        key === 'has' &&
+        token.type === Token.FILTER &&
+        token.value.type === Token.VALUE_TEXT
+      ) {
+        switch (token.value.text) {
+          case 'error':
+          case 'errors': {
+            return node.errors.size > 0;
+          }
+          case 'issue':
+          case 'issues':
+            return node.errors.size > 0 || node.occurrences.size > 0;
+          case 'profile':
+          case 'profiles':
+            return node.profiles.length > 0;
+          default: {
+            break;
+          }
+        }
+      }
+
+      // Aliases for fields that do not exist on raw data
+      if (key === 'project' || key === 'project.name') {
+        // project.name and project fields do not exist on raw data and are
+        // aliases for project_slug key that does exist.
+        key = 'project_slug';
+      }
+
       // Check for direct key access.
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       if (value[key] !== undefined) {
+        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
         return value[key];
+      }
+
+      // @TODO perf optimization opportunity
+      // Entity check should be preprocessed per token, not once per token per node we are evaluating, however since
+      // we are searching <10k nodes in p99 percent of the time and the search is non blocking, we are likely fine
+      // and can be optimized later.
+      const [maybeEntity, ...rest] = key.split('.');
+      switch (maybeEntity) {
+        case 'span':
+          if (isSpanNode(node) || isEAPSpanNode(node)) {
+            // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+            return value[rest.join('.')];
+          }
+          break;
+        case 'transaction':
+          if (isTransactionNode(node)) {
+            // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+            return value[rest.join('.')];
+          }
+          break;
+        default:
+          break;
       }
     }
 
-    return key ? value[key] ?? null : null;
+    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
+    return key ? (value[key] ?? null) : null;
   }
 
   return null;
@@ -465,14 +576,16 @@ function evaluateNodeFreeText(
   query: string,
   node: TraceTreeNode<TraceTree.NodeValue>
 ): boolean {
-  if (isSpanNode(node)) {
+  if (isSpanNode(node) || isEAPSpanNode(node)) {
     if (node.value.op?.includes(query)) {
       return true;
     }
     if (node.value.description?.includes(query)) {
       return true;
     }
-    if (node.value.span_id && node.value.span_id === query) {
+
+    const spanId = 'span_id' in node.value ? node.value.span_id : node.value.event_id;
+    if (spanId && spanId === query) {
       return true;
     }
   }
@@ -498,11 +611,18 @@ function evaluateNodeFreeText(
     }
   }
 
-  if (isTraceErrorNode(node)) {
+  if (isTraceErrorNode(node) || isEAPErrorNode(node)) {
     if (node.value.level === query) {
       return true;
     }
-    if (node.value.title?.includes(query)) {
+    if (
+      isTraceErrorNode(node) &&
+      (node.value.title?.includes(query) || node.value.message?.includes(query))
+    ) {
+      return true;
+    }
+
+    if (isEAPErrorNode(node) && node.value.description?.includes(query)) {
       return true;
     }
   }

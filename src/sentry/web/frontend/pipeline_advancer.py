@@ -1,22 +1,19 @@
 from django.contrib import messages
-from django.http import HttpResponseRedirect
+from django.http import HttpRequest, HttpResponseRedirect
 from django.http.response import HttpResponseBase
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 
-from sentry.api.utils import generate_organization_url
 from sentry.identity.pipeline import IdentityProviderPipeline
 from sentry.integrations.pipeline import IntegrationPipeline
+from sentry.organizations.absolute_url import generate_organization_url
 from sentry.utils.http import absolute_uri, create_redirect_url
 from sentry.web.frontend.base import BaseView
 
 # The request doesn't contain the pipeline type (pipeline information is stored
 # in redis keyed by the pipeline name), so we try to construct multiple pipelines
 # and use whichever one works.
-PIPELINE_CLASSES = [IntegrationPipeline, IdentityProviderPipeline]
-
-
-from rest_framework.request import Request
+PIPELINE_CLASSES = (IntegrationPipeline, IdentityProviderPipeline)
 
 
 class PipelineAdvancerView(BaseView):
@@ -26,7 +23,7 @@ class PipelineAdvancerView(BaseView):
 
     csrf_protect = False
 
-    def handle(self, request: Request, provider_id: str) -> HttpResponseBase:
+    def handle(self, request: HttpRequest, provider_id: str) -> HttpResponseBase:
         pipeline = None
 
         for pipeline_cls in PIPELINE_CLASSES:

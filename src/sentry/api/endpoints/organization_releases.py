@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+import sentry_sdk
 from django.db import IntegrityError
 from django.db.models import F, Q
 from rest_framework.exceptions import ParseError
@@ -12,12 +13,12 @@ from rest_framework.serializers import ListField
 
 from sentry import analytics, release_health
 from sentry.api.api_publish_status import ApiPublishStatus
-from sentry.api.base import EnvironmentMixin, ReleaseAnalyticsMixin, region_silo_endpoint
+from sentry.api.base import ReleaseAnalyticsMixin, region_silo_endpoint
 from sentry.api.bases import NoProjects
 from sentry.api.bases.organization import OrganizationReleasesBaseEndpoint
 from sentry.api.exceptions import ConflictError, InvalidRepository
 from sentry.api.paginator import MergingOffsetPaginator, OffsetPaginator
-from sentry.api.release_search import RELEASE_FREE_TEXT_KEY, parse_search_query
+from sentry.api.release_search import FINALIZED_KEY, RELEASE_FREE_TEXT_KEY, parse_search_query
 from sentry.api.serializers import serialize
 from sentry.api.serializers.rest_framework import (
     ReleaseHeadCommitSerializer,
@@ -42,11 +43,12 @@ from sentry.search.events.constants import (
     SEMVER_PACKAGE_ALIAS,
 )
 from sentry.search.events.filter import handle_operator_negation, parse_semver
+from sentry.search.utils import get_latest_release
 from sentry.signals import release_created
 from sentry.snuba.sessions import STATS_PERIODS
 from sentry.types.activity import ActivityType
 from sentry.utils.cache import cache
-from sentry.utils.sdk import bind_organization_context, configure_scope
+from sentry.utils.sdk import bind_organization_context
 
 ERR_INVALID_STATS_PERIOD = "Invalid %s. Valid choices are %s"
 
@@ -77,6 +79,12 @@ def add_date_filter_to_queryset(queryset, filter_params):
 def _filter_releases_by_query(queryset, organization, query, filter_params):
     search_filters = parse_search_query(query)
     for search_filter in search_filters:
+        if search_filter.key.name == FINALIZED_KEY:
+            if search_filter.value.value == "true":
+                queryset = queryset.filter(date_released__isnull=False)
+            elif search_filter.value.value == "false":
+                queryset = queryset.filter(date_released__isnull=True)
+
         if search_filter.key.name == RELEASE_FREE_TEXT_KEY:
             query_q = Q(version__icontains=query)
             suffix_match = _release_suffix.match(query)
@@ -87,16 +95,26 @@ def _filter_releases_by_query(queryset, organization, query, filter_params):
 
         if search_filter.key.name == RELEASE_ALIAS:
             query_q = Q()
-            if search_filter.value.is_wildcard():
-                raw_value = search_filter.value.raw_value
-                if raw_value.endswith("*") and raw_value.startswith("*"):
-                    query_q = Q(version__contains=raw_value[1:-1])
-                elif raw_value.endswith("*"):
-                    query_q = Q(version__startswith=raw_value[:-1])
-                elif raw_value.startswith("*"):
-                    query_q = Q(version__endswith=raw_value[1:])
+            kind, value_o = search_filter.value.classify_and_format_wildcard()
+            if kind == "infix":
+                query_q = Q(version__contains=value_o)
+            elif kind == "suffix":
+                query_q = Q(version__endswith=value_o)
+            elif kind == "prefix":
+                query_q = Q(version__startswith=value_o)
             elif search_filter.operator == "!=":
-                query_q = ~Q(version=search_filter.value.value)
+                query_q = ~Q(version=value_o)
+            elif search_filter.operator == "NOT IN":
+                query_q = ~Q(version__in=value_o)
+            elif search_filter.operator == "IN":
+                query_q = Q(version__in=value_o)
+            elif value_o == "latest":
+                latest_releases = get_latest_release(
+                    projects=filter_params["project_id"],
+                    environments=filter_params.get("environment"),
+                    organization_id=organization.id,
+                )
+                query_q = Q(version__in=latest_releases)
             else:
                 query_q = Q(version=search_filter.value.value)
 
@@ -143,7 +161,7 @@ class ReleaseSerializerWithProjects(ReleaseWithVersionSerializer):
     refs = ListField(child=ReleaseHeadCommitSerializer(), required=False, allow_null=False)
 
 
-def debounce_update_release_health_data(organization, project_ids):
+def debounce_update_release_health_data(organization, project_ids: list[int]):
     """This causes a flush of snuba health data to the postgres tables once
     per minute for the given projects.
     """
@@ -210,9 +228,7 @@ def debounce_update_release_health_data(organization, project_ids):
 
 
 @region_silo_endpoint
-class OrganizationReleasesEndpoint(
-    OrganizationReleasesBaseEndpoint, EnvironmentMixin, ReleaseAnalyticsMixin
-):
+class OrganizationReleasesEndpoint(OrganizationReleasesBaseEndpoint, ReleaseAnalyticsMixin):
     publish_status = {
         "GET": ApiPublishStatus.UNKNOWN,
         "POST": ApiPublishStatus.UNKNOWN,
@@ -234,7 +250,7 @@ class OrganizationReleasesEndpoint(
             organization,
             project_ids=project_ids,
             project_slugs=project_slugs,
-            include_all_accessible="GET" != request.method,
+            include_all_accessible=False,
         )
 
     def get(self, request: Request, organization) -> Response:
@@ -256,6 +272,7 @@ class OrganizationReleasesEndpoint(
         health_stat = request.GET.get("healthStat") or "sessions"
         summary_stats_period = request.GET.get("summaryStatsPeriod") or "14d"
         health_stats_period = request.GET.get("healthStatsPeriod") or ("24h" if with_health else "")
+
         if summary_stats_period not in STATS_PERIODS:
             raise ParseError(detail=get_stats_period_detail("summaryStatsPeriod", STATS_PERIODS))
         if health_stats_period and health_stats_period not in STATS_PERIODS:
@@ -347,9 +364,11 @@ class OrganizationReleasesEndpoint(
                     organization.id,
                     filter_params["project_id"],
                     release_versions,
-                    filter_params["start"]
-                    if filter_params["start"]
-                    else datetime.utcnow() - timedelta(days=90),
+                    (
+                        filter_params["start"]
+                        if filter_params["start"]
+                        else datetime.utcnow() - timedelta(days=90)
+                    ),
                     filter_params["end"] if filter_params["end"] else datetime.utcnow(),
                 )
                 valid_versions = [
@@ -423,14 +442,17 @@ class OrganizationReleasesEndpoint(
 
         :pparam string organization_id_or_slug: the id or slug of the organization the
                                           release belongs to.
-        :param string version: a version identifier for this release.  Can
-                               be a version number, a commit hash etc.
+        :param string version: a version identifier for this release. Can
+                               be a version number, a commit hash etc. It cannot contain certain
+                               whitespace characters (`\\r`, `\\n`, `\\f`, `\\x0c`, `\\t`) or any
+                               slashes (`\\`, `/`). The version names `.`, `..` and `latest` are also
+                               reserved, and cannot be used.
         :param string ref: an optional commit reference.  This is useful if
                            a tagged version has been provided.
         :param url url: a URL that points to the release.  This can be the
                         path to an online interface to the sourcecode
                         for instance.
-        :param array projects: a list of project slugs that are involved in
+        :param array projects: a list of project ids or slugs that are involved in
                                this release
         :param datetime dateReleased: an optional date that indicates when
                                       the release went live.  If not provided
@@ -455,136 +477,159 @@ class OrganizationReleasesEndpoint(
             data=request.data, context={"organization": organization}
         )
 
-        with configure_scope() as scope:
-            if serializer.is_valid():
-                result = serializer.validated_data
-                scope.set_tag("version", result["version"])
+        scope = sentry_sdk.get_isolation_scope()
+        if serializer.is_valid():
+            result = serializer.validated_data
+            scope.set_tag("version", result["version"])
 
-                allowed_projects = {p.slug: p for p in self.get_projects(request, organization)}
+            # Get all projects that are available to the user/token
+            # Note: Does not use the "projects" data param from the request
+            projects_from_request = self.get_projects(request, organization)
+            allowed_projects = {}
+            for project in projects_from_request:
+                allowed_projects[project.slug] = project
+                allowed_projects[project.id] = project
 
-                projects = []
-                for slug in result["projects"]:
-                    if slug not in allowed_projects:
-                        return Response({"projects": ["Invalid project slugs"]}, status=400)
-                    projects.append(allowed_projects[slug])
+            projects = []
+            for id_or_slug in result["projects"]:
+                if id_or_slug not in allowed_projects:
+                    return Response({"projects": ["Invalid project ids or slugs"]}, status=400)
+                projects.append(allowed_projects[id_or_slug])
 
-                new_status = result.get("status")
-                owner_id: int | None = None
-                if owner := result.get("owner"):
-                    owner_id = owner.id
+            new_status = result.get("status")
+            owner_id: int | None = None
+            if owner := result.get("owner"):
+                owner_id = owner.id
 
-                # release creation is idempotent to simplify user
-                # experiences
-                created = False
-                try:
-                    release, created = Release.objects.get_or_create(
-                        organization_id=organization.id,
-                        version=result["version"],
-                        defaults={
-                            "ref": result.get("ref"),
-                            "url": result.get("url"),
-                            "owner_id": owner_id,
-                            "date_released": result.get("dateReleased"),
-                            "status": new_status or ReleaseStatus.OPEN,
-                            "user_agent": request.META.get("HTTP_USER_AGENT", "")[:256],
-                        },
-                    )
-                except IntegrityError:
-                    raise ConflictError(
-                        "Could not create the release it conflicts with existing data",
-                    )
-                if created:
-                    release_created.send_robust(release=release, sender=self.__class__)
-
-                if not created and new_status is not None and new_status != release.status:
-                    release.status = new_status
-                    release.save()
-
-                new_releaseprojects = []
-                for project in projects:
-                    _, releaseproject_created = release.add_project(project)
-                    if releaseproject_created:
-                        new_releaseprojects.append(project)
-
-                if release.date_released:
-                    for project in new_releaseprojects:
-                        Activity.objects.create(
-                            type=ActivityType.RELEASE.value,
-                            project=project,
-                            ident=Activity.get_version_ident(result["version"]),
-                            data={"version": result["version"]},
-                            datetime=release.date_released,
-                        )
-
-                commit_list = result.get("commits")
-                if commit_list:
-                    try:
-                        release.set_commits(commit_list)
-                        self.track_set_commits_local(
-                            request,
-                            organization_id=organization.id,
-                            project_ids=[project.id for project in projects],
-                        )
-                    except ReleaseCommitError:
-                        raise ConflictError("Release commits are currently being processed")
-
-                refs = result.get("refs")
-                if not refs:
-                    refs = [
-                        {
-                            "repository": r["repository"],
-                            "previousCommit": r.get("previousId"),
-                            "commit": r["currentId"],
-                        }
-                        for r in result.get("headCommits", [])
-                    ]
-                scope.set_tag("has_refs", bool(refs))
-                if refs:
-                    if not request.user.is_authenticated and not request.auth:
-                        scope.set_tag("failure_reason", "user_not_authenticated")
-                        return Response(
-                            {"refs": ["You must use an authenticated API token to fetch refs"]},
-                            status=400,
-                        )
-                    fetch_commits = not commit_list
-                    try:
-                        release.set_refs(refs, request.user.id, fetch=fetch_commits)
-                    except InvalidRepository as e:
-                        scope.set_tag("failure_reason", "InvalidRepository")
-                        return Response({"refs": [str(e)]}, status=400)
-
-                if not created and not new_releaseprojects:
-                    # This is the closest status code that makes sense, and we want
-                    # a unique 2xx response code so people can understand when
-                    # behavior differs.
-                    #   208 Already Reported (WebDAV; RFC 5842)
-                    status = 208
-                else:
-                    status = 201
-
-                analytics.record(
-                    "release.created",
-                    user_id=request.user.id if request.user and request.user.id else None,
+            # release creation is idempotent to simplify user
+            # experiences
+            created = False
+            try:
+                release, created = Release.objects.get_or_create(
                     organization_id=organization.id,
-                    project_ids=[project.id for project in projects],
-                    user_agent=request.META.get("HTTP_USER_AGENT", ""),
-                    created_status=status,
-                    auth_type=get_auth_api_token_type(request.auth),
+                    version=result["version"],
+                    defaults={
+                        "ref": result.get("ref"),
+                        "url": result.get("url"),
+                        "owner_id": owner_id,
+                        "date_released": result.get("dateReleased"),
+                        "status": new_status or ReleaseStatus.OPEN,
+                        "user_agent": request.META.get("HTTP_USER_AGENT", "")[:256],
+                    },
+                )
+            except IntegrityError:
+                raise ConflictError(
+                    "Could not create the release it conflicts with existing data",
                 )
 
-                if is_org_auth_token_auth(request.auth):
-                    update_org_auth_token_last_used(
-                        request.auth, [project.id for project in projects]
+            # In case of disabled Open Membership, we have to check for project-level
+            # permissions on the existing release.
+            release_projects = ReleaseProject.objects.filter(release=release)
+            existing_projects = [rp.project for rp in release_projects]
+
+            if not request.access.has_projects_access(existing_projects):
+                projects_str = ", ".join([p.slug for p in existing_projects])
+                return Response(
+                    {
+                        "projects": [
+                            f"You do not have permission to one of the projects: {projects_str}"
+                        ]
+                    },
+                    status=400,
+                )
+
+            if created:
+                release_created.send_robust(release=release, sender=self.__class__)
+
+            if not created and new_status is not None and new_status != release.status:
+                release.status = new_status
+                release.save()
+
+            new_releaseprojects = []
+            for project in projects:
+                _, releaseproject_created = release.add_project(project)
+                if releaseproject_created:
+                    new_releaseprojects.append(project)
+
+            if release.date_released:
+                for project in new_releaseprojects:
+                    Activity.objects.create(
+                        type=ActivityType.RELEASE.value,
+                        project=project,
+                        ident=Activity.get_version_ident(result["version"]),
+                        data={"version": result["version"]},
+                        datetime=release.date_released,
                     )
 
-                scope.set_tag("success_status", status)
-                return Response(serialize(release, request.user), status=status)
-            scope.set_tag("failure_reason", "serializer_error")
-            return Response(serializer.errors, status=400)
+            commit_list = result.get("commits")
+            if commit_list:
+                try:
+                    release.set_commits(commit_list)
+                    self.track_set_commits_local(
+                        request,
+                        organization_id=organization.id,
+                        project_ids=[project.id for project in projects],
+                    )
+                except ReleaseCommitError:
+                    raise ConflictError("Release commits are currently being processed")
+
+            refs = result.get("refs")
+            if not refs:
+                refs = [
+                    {
+                        "repository": r["repository"],
+                        "previousCommit": r.get("previousId"),
+                        "commit": r["currentId"],
+                    }
+                    for r in result.get("headCommits", [])
+                ]
+            scope.set_tag("has_refs", bool(refs))
+            if refs:
+                if not request.user.is_authenticated and not request.auth:
+                    scope.set_tag("failure_reason", "user_not_authenticated")
+                    return Response(
+                        {"refs": ["You must use an authenticated API token to fetch refs"]},
+                        status=400,
+                    )
+                fetch_commits = not commit_list
+                try:
+                    release.set_refs(refs, request.user.id, fetch=fetch_commits)
+                except InvalidRepository as e:
+                    scope.set_tag("failure_reason", "InvalidRepository")
+                    return Response({"refs": [str(e)]}, status=400)
+
+            if not created and not new_releaseprojects:
+                # This is the closest status code that makes sense, and we want
+                # a unique 2xx response code so people can understand when
+                # behavior differs.
+                #   208 Already Reported (WebDAV; RFC 5842)
+                status = 208
+            else:
+                status = 201
+
+            analytics.record(
+                "release.created",
+                user_id=request.user.id if request.user and request.user.id else None,
+                organization_id=organization.id,
+                project_ids=[project.id for project in projects],
+                user_agent=request.META.get("HTTP_USER_AGENT", ""),
+                created_status=status,
+                auth_type=get_auth_api_token_type(request.auth),
+            )
+
+            if is_org_auth_token_auth(request.auth):
+                update_org_auth_token_last_used(request.auth, [project.id for project in projects])
+
+            scope.set_tag("success_status", status)
+            return Response(
+                serialize(release, request.user, no_snuba_for_release_creation=True), status=status
+            )
+        scope.set_tag("failure_reason", "serializer_error")
+        return Response(serializer.errors, status=400)
 
 
 @region_silo_endpoint
-class OrganizationReleasesStatsEndpoint(OrganizationReleasesBaseEndpoint, EnvironmentMixin):
+class OrganizationReleasesStatsEndpoint(OrganizationReleasesBaseEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.UNKNOWN,
     }

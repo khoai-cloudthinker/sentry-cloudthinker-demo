@@ -3,140 +3,39 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
-import itertools
 import logging
 import threading
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar
-
-from django.utils.functional import LazyObject, empty
-from rest_framework.request import Request
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from sentry import options
-from sentry.utils import metrics, warnings
+from sentry.conf.types.service_options import ServiceOptions
 from sentry.utils.concurrent import Executor, FutureSet, ThreadedExecutor, TimedFuture
 
+# TODO: adjust modules to import from new location -- the weird `as` syntax is for mypy
+from sentry.utils.lazy_service_wrapper import LazyServiceWrapper as LazyServiceWrapper  # noqa: F401
+from sentry.utils.lazy_service_wrapper import Service as Service
+
 from .imports import import_string
-from .types import AnyCallable
 
 logger = logging.getLogger(__name__)
 
-T = TypeVar("T")
 
-
-class Service:
-    __all__: Iterable[str] = ()
-
-    def validate(self) -> None:
-        """
-        Validates the settings for this backend (i.e. such as proper connection
-        info).
-
-        Raise ``InvalidConfiguration`` if there is a configuration error.
-        """
-
-    def setup(self) -> None:
-        """
-        Initialize this service.
-        """
-
-
-if TYPE_CHECKING:
-    Proxied = TypeVar("Proxied", bound=Service)
-else:
-    Proxied = object
-
-
-class LazyServiceWrapper(LazyObject, Proxied):
-    """
-    Lazyily instantiates a standard Sentry service class.
-
-    >>> LazyServiceWrapper(BaseClass, 'path.to.import.Backend', {})
-
-    Provides an ``expose`` method for dumping public APIs to a context, such as
-    module locals:
-
-    >>> service = LazyServiceWrapper(...)
-    >>> service.expose(locals())
-    """
-
-    def __init__(
-        self,
-        backend_base: type[Proxied],
-        backend_path: str,
-        options: Mapping[str, Any],
-        dangerous: Sequence[type[Service]] | None = (),
-        metrics_path: str | None = None,
-    ):
-        super().__init__()
-        self.__dict__.update(
-            {
-                "_backend": backend_path,
-                "_options": options,
-                "_base": backend_base,
-                "_dangerous": dangerous,
-                "_metrics_path": metrics_path,
-            }
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        if self._wrapped is empty:
-            self._setup()
-
-        attr = getattr(self._wrapped, name)
-
-        # If we want to wrap in metrics, we need to make sure it's some callable,
-        # and within our list of exposed attributes. Then we can safely wrap
-        # in our metrics decorator.
-        if self._metrics_path and callable(attr) and name in self._base.__all__:
-            return metrics.wraps(
-                self._metrics_path, instance=name, tags={"backend": self._backend}
-            )(attr)
-
-        return attr
-
-    def _setup(self) -> None:
-        backend = import_string(self._backend)
-        assert issubclass(backend, Service)
-        if backend in self._dangerous:
-            warnings.warn(
-                warnings.UnsupportedBackend(
-                    "The {!r} backend for {} is not recommended "
-                    "for production use.".format(self._backend, self._base)
-                )
-            )
-        instance = backend(**self._options)
-        self._wrapped = instance
-
-    def expose(self, context: MutableMapping[str, Any]) -> None:
-        base = self._base
-        base_instance = base()
-        for key in itertools.chain(base.__all__, ("validate", "setup")):
-            if inspect.isroutine(getattr(base_instance, key)):
-                context[key] = (lambda f: lambda *a, **k: getattr(self, f)(*a, **k))(key)
-            else:
-                context[key] = getattr(base_instance, key)
-
-
-CallableT = TypeVar("CallableT", bound=Callable[..., object])
-
-
-def resolve_callable(value: str | CallableT) -> CallableT:
-    if callable(value):
-        return value
-    elif isinstance(value, str):
+def resolve_callable[CallableT: Callable[..., object]](value: str | CallableT) -> CallableT:
+    if isinstance(value, str):
         return import_string(value)
+    elif callable(value):
+        return value
     else:
         raise TypeError("Expected callable or string")
 
 
 class Context:
-    def __init__(self, request: Request, backends: dict[type[Service | None], Service]):
-        self.request = request
+    def __init__(self, backends: dict[type[Service | None], Service]):
         self.backends = backends
 
     def copy(self) -> Context:
-        return Context(self.request, self.backends.copy())
+        return Context(self.backends.copy())
 
 
 Selector = Callable[
@@ -145,7 +44,7 @@ Selector = Callable[
 ]
 
 Callback = Callable[
-    [Context, str, Mapping[str, Any], Sequence[str], Sequence[TimedFuture]],
+    [Context, str, Mapping[str, Any], Sequence[str], Sequence[TimedFuture[Any] | None]],
     None,
 ]
 
@@ -269,9 +168,7 @@ class Delegator:
             # state, we are entering the delegator for the first time and need
             # to create a new context.
             if context is None:
-                from sentry.app import env  # avoids a circular import
-
-                context = Context(env.request, {})
+                context = Context({})
 
             # If this thread already has an active backend for this base class,
             # we can safely call that backend synchronously without delegating.
@@ -347,7 +244,7 @@ class Delegator:
             # executed before the primary request is queued.  This is such a
             # strange usage pattern that I don't think it's worth optimizing
             # for.)
-            results = [None] * len(selected_backend_names)
+            results: list[TimedFuture[Any] | None] = [None] * len(selected_backend_names)
             for i, backend_name in enumerate(selected_backend_names[1:], 1):
                 try:
                     backend, executor = self.backends[backend_name]
@@ -370,7 +267,7 @@ class Delegator:
             # calling thread. (We don't have to protect this from ``KeyError``
             # since we already ensured that the primary backend exists.)
             backend, executor = self.backends[selected_backend_names[0]]
-            results[0] = executor.submit(
+            result = results[0] = executor.submit(
                 functools.partial(call_backend_method, context.copy(), backend, is_primary=True),
                 priority=0,
                 block=True,
@@ -383,14 +280,13 @@ class Delegator:
                     )
                 )
 
-            result: TimedFuture = results[0]
             return result.result()
 
         return execute
 
 
 def build_instance_from_options(
-    options: Mapping[str, object],
+    options: ServiceOptions,
     *,
     default_constructor: Callable[..., object] | None = None,
 ) -> object:
@@ -407,9 +303,11 @@ def build_instance_from_options(
     return constructor(**options.get("options", {}))
 
 
-def build_instance_from_options_of_type(
+def build_instance_from_options_of_type[
+    T
+](
     tp: type[T],
-    options: Mapping[str, object],
+    options: ServiceOptions,
     *,
     default_constructor: Callable[..., T] | None = None,
 ) -> T:
@@ -458,17 +356,17 @@ class ServiceDelegator(Delegator, Service):
     def __init__(
         self,
         backend_base: str,
-        backends: Mapping[str, Mapping[str, Any]],
-        selector_func: str | AnyCallable,
-        callback_func: str | AnyCallable | None = None,
+        backends: Mapping[str, ServiceOptions],
+        selector_func: str | Selector,
+        callback_func: str | Callback | None = None,
     ):
         super().__init__(
             import_string(backend_base),
             {
                 name: (
-                    build_instance_from_options(options),
-                    build_instance_from_options(
-                        options.get("executor", {}), default_constructor=ThreadedExecutor
+                    build_instance_from_options_of_type(Service, options),
+                    build_instance_from_options_of_type(
+                        Executor, options.get("executor", {}), default_constructor=ThreadedExecutor
                     ),
                 )
                 for name, options in backends.items()
@@ -529,9 +427,7 @@ def make_writebehind_selector(
         else:
             intkey = key
 
-        if not isinstance(intkey, int):
-            logger.error("make_writebehind_selector.invalid", extra={"received_type": type(intkey)})
-            return [move_from]
+        assert isinstance(intkey, int), intkey
 
         if rollout_rate < 0:
             if (intkey % 10000) / 10000 < rollout_rate * -1.0:

@@ -1,22 +1,25 @@
+from datetime import UTC, datetime, timedelta
 from typing import NotRequired, TypedDict
 
 from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from sentry import quotas
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.authentication import DSNAuthentication
-from sentry.api.base import EnvironmentMixin, region_silo_endpoint
+from sentry.api.base import region_silo_endpoint
 from sentry.api.bases.project import ProjectEndpoint
+from sentry.api.helpers.environments import get_environment, get_environment_func
 from sentry.api.helpers.user_reports import user_reports_filter_to_unresolved
 from sentry.api.paginator import DateTimePaginator
 from sentry.api.serializers import UserReportWithGroupSerializer, serialize
 from sentry.feedback.usecases.create_feedback import FeedbackCreationSource
 from sentry.ingest.userreport import Conflict, save_userreport
 from sentry.models.environment import Environment
-from sentry.models.projectkey import ProjectKey
 from sentry.models.userreport import UserReport
+from sentry.utils.dates import epoch
 
 
 class UserReportSerializer(serializers.ModelSerializer):
@@ -30,7 +33,7 @@ class _PaginateKwargs(TypedDict):
 
 
 @region_silo_endpoint
-class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
+class ProjectUserReportsEndpoint(ProjectEndpoint):
     owner = ApiOwner.FEEDBACK
     publish_status = {
         "GET": ApiPublishStatus.PRIVATE,  # TODO: deprecate
@@ -45,21 +48,27 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
 
         Return a list of user feedback items within this project.
 
+        *This list does not include submissions from the [User Feedback Widget](https://docs.sentry.io/product/user-feedback/#user-feedback-widget). This is because it is based on an older format called User Reports - read more [here](https://develop.sentry.dev/application/feedback-architecture/#user-reports). To return a list of user feedback items from the widget, please use the [issue API](https://docs.sentry.io/api/events/list-a-projects-issues/) with the filter `issue.category:feedback`.*
+
         :pparam string organization_id_or_slug: the id or slug of the organization.
         :pparam string project_id_or_slug: the id or slug of the project.
         :auth: required
         """
         # we don't allow read permission with DSNs
-        if isinstance(request.auth, ProjectKey):
+        if request.auth is not None and request.auth.kind == "project_key":
             return self.respond(status=401)
 
         paginate_kwargs: _PaginateKwargs = {}
         try:
-            environment = self._get_environment_from_request(request, project.organization_id)
+            environment = get_environment(request, project.organization_id)
         except Environment.DoesNotExist:
             queryset = UserReport.objects.none()
         else:
-            queryset = UserReport.objects.filter(project_id=project.id, group_id__isnull=False)
+            retention = quotas.backend.get_event_retention(organization=project.organization)
+            start = datetime.now(UTC) - timedelta(days=retention) if retention else epoch
+            queryset = UserReport.objects.filter(
+                project_id=project.id, group_id__isnull=False, date_added__gte=start
+            )
             if environment is not None:
                 queryset = queryset.filter(environment_id=environment.id)
 
@@ -77,7 +86,7 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
                 x,
                 request.user,
                 UserReportWithGroupSerializer(
-                    environment_func=self._get_environment_func(request, project.organization_id)
+                    environment_func=get_environment_func(request, project.organization_id)
                 ),
             ),
             paginator_cls=DateTimePaginator,
@@ -88,6 +97,8 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
         """
         Submit User Feedback
         ````````````````````
+
+        *We only recommend this endpoint if your Sentry SDK does not support the User Feedback API. See the [list of supported platforms](https://docs.sentry.io/product/user-feedback/setup/#supported-sdks-for-user-feedback-api).*
 
         Submit and associate user feedback with an issue.
 
@@ -108,8 +119,12 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
         :param string email: user's email address
         :param string comments: comments supplied by user
         """
-        if hasattr(request.auth, "project_id") and project.id != request.auth.project_id:
-            return self.respond(status=400)
+        if (
+            request.auth is not None
+            and request.auth.project_id is not None
+            and project.id != request.auth.project_id
+        ):
+            return self.respond(status=401)
 
         serializer = UserReportSerializer(data=request.data)
         if not serializer.is_valid():
@@ -123,7 +138,7 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
         except Conflict as e:
             return self.respond({"detail": str(e)}, status=409)
 
-        if isinstance(request.auth, ProjectKey):
+        if request.auth is not None and request.auth.kind == "project_key":
             return self.respond(status=200)
 
         return self.respond(
@@ -131,7 +146,7 @@ class ProjectUserReportsEndpoint(ProjectEndpoint, EnvironmentMixin):
                 report_instance,
                 request.user,
                 UserReportWithGroupSerializer(
-                    environment_func=self._get_environment_func(request, project.organization_id)
+                    environment_func=get_environment_func(request, project.organization_id)
                 ),
             )
         )

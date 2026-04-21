@@ -1,17 +1,17 @@
 from unittest.mock import patch
 
-from sentry.models.avatars.user_avatar import UserAvatar
+from sentry.issues.ownership.grammar import Matcher, Owner, Rule, dump_schema, resolve_actors
 from sentry.models.groupassignee import GroupAssignee
 from sentry.models.groupowner import GroupOwner, GroupOwnerType, OwnerRuleType
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.repository import Repository
-from sentry.ownership.grammar import Matcher, Owner, Rule, dump_schema, resolve_actors
-from sentry.services.hybrid_cloud.user.service import user_service
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.silo import assume_test_silo_mode_of
 from sentry.testutils.skips import requires_snuba
 from sentry.types.actor import Actor, ActorType
+from sentry.users.models.user_avatar import UserAvatar
+from sentry.users.services.user.service import user_service
 
 pytestmark = requires_snuba
 
@@ -43,7 +43,7 @@ class ProjectOwnershipTestCase(TestCase):
         return {
             "message": "Kaboom!",
             "platform": "python",
-            "timestamp": iso_format(before_now(seconds=10)),
+            "timestamp": before_now(seconds=10).isoformat(),
             "stacktrace": {
                 "frames": [
                     {
@@ -303,6 +303,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -352,6 +353,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project2.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -384,6 +386,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -427,6 +430,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -466,6 +470,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project2.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -549,6 +554,7 @@ class ProjectOwnershipTestCase(TestCase):
             data=self.python_event_data(),
             project_id=self.project2.id,
         )
+        assert self.event.group is not None
 
         GroupOwner.objects.create(
             group=self.event.group,
@@ -647,7 +653,7 @@ class ProjectOwnershipTestCase(TestCase):
         assert assignee.team_id == self.team.id
 
         # Unassign the auto-assigned user
-        GroupAssignee.objects.deassign(self.event.group)
+        GroupAssignee.objects.deassign(self.event.group, self.user)
         assert len(GroupAssignee.objects.all()) == 0
 
         # Manually assign the group to someone else
@@ -696,6 +702,75 @@ class ProjectOwnershipTestCase(TestCase):
         assert len(GroupAssignee.objects.all()) == 1
         assignee = GroupAssignee.objects.get(group=self.event.group)
         assert assignee.team_id == self.team.id
+
+    def test_autoassignment_with_multiple_codeowners(self):
+        processing_team = self.create_team(
+            organization=self.organization, slug="processing-team", members=[self.user]
+        )
+        payment_team = self.create_team(
+            organization=self.organization, slug="payment-team", members=[self.user2]
+        )
+
+        project = self.create_project(
+            organization=self.organization, teams=[processing_team, payment_team], slug="rotation"
+        )
+        data = {
+            "stacktrace": {
+                "frames": [
+                    {"abs_path": "/app/payment_service.rb", "in_app": True},
+                    {"abs_path": "/app/processing_unit.rb", "in_app": True},
+                    {"abs_path": "/app/processing_unit.rb", "in_app": True},
+                ]
+            }
+        }
+
+        event = self.store_event(
+            data=data,
+            project_id=project.id,
+        )
+
+        rules = [
+            Rule(Matcher("codeowners", "*payment*"), [Owner("team", payment_team.slug)]),
+            Rule(
+                Matcher("codeowners", "/app/processing_unit.rb"),
+                [Owner("team", processing_team.slug)],
+            ),
+        ]
+
+        ProjectOwnership.objects.create(
+            project_id=project.id, schema=dump_schema(rules), fallthrough=True
+        )
+
+        assert len(ProjectOwnership.get_issue_owners(project.id, data)) == 2
+
+        # Order of group owners should be determined by `get_issue_owners` which has the correct order
+        group_owners = [
+            GroupOwner(
+                group=event.group,
+                type=GroupOwnerType.CODEOWNERS.value,
+                user_id=None,
+                team_id=processing_team.id,
+                project=project,
+                organization=project.organization,
+                context={"rule": str(rules[1])},
+            ),
+            GroupOwner(
+                group=event.group,
+                type=GroupOwnerType.CODEOWNERS.value,
+                user_id=None,
+                team_id=payment_team.id,
+                project=project,
+                organization=project.organization,
+                context={"rule": str(rules[0])},
+            ),
+        ]
+
+        GroupOwner.objects.bulk_create(group_owners)
+
+        ProjectOwnership.handle_auto_assignment(project.id, event)
+        assert len(GroupAssignee.objects.all()) == 1
+        assignee = GroupAssignee.objects.get(group=event.group)
+        assert assignee.team_id == processing_team.id
 
 
 class ResolveActorsTestCase(TestCase):

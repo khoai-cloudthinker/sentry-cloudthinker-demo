@@ -1,59 +1,24 @@
-import type {ReactNode} from 'react';
 import {useCallback, useMemo} from 'react';
 import styled from '@emotion/styled';
 import type {LocationDescriptor} from 'history';
 
 import EmptyMessage from 'sentry/components/emptyMessage';
+import ErrorBoundary from 'sentry/components/errorBoundary';
 import {KeyValueTable} from 'sentry/components/keyValueTable';
 import Placeholder from 'sentry/components/placeholder';
 import {useReplayContext} from 'sentry/components/replays/replayContext';
 import ReplayTagsTableRow from 'sentry/components/replays/replayTagsTableRow';
 import {t} from 'sentry/locale';
+import {space} from 'sentry/styles/space';
 import useOrganization from 'sentry/utils/useOrganization';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
 import FluidHeight from 'sentry/views/replays/detail/layout/fluidHeight';
 import FluidPanel from 'sentry/views/replays/detail/layout/fluidPanel';
 import TabItemContainer from 'sentry/views/replays/detail/tabItemContainer';
 import TagFilters from 'sentry/views/replays/detail/tagPanel/tagFilters';
 import useTagFilters from 'sentry/views/replays/detail/tagPanel/useTagFilters';
+import {makeReplaysPathname} from 'sentry/views/replays/pathnames';
 
-const notTags = [
-  'browser.name',
-  'browser.version',
-  'device.brand',
-  'device.family',
-  'device.model_id',
-  'device.name',
-  'platform',
-  'releases',
-  'replayType',
-  'os.name',
-  'os.version',
-  'sdk.name',
-  'sdk.version',
-  'user.email',
-  'user.username',
-  // TODO(replay): Remove this when backend changes `name` -> `username`
-  'user.name',
-  'user.id',
-  'user.ip',
-];
-const notSearchable = [
-  'sdk.blockAllMedia',
-  'sdk.errorSampleRate ',
-  'sdk.maskAllInputs',
-  'sdk.maskAllText',
-  'sdk.networkCaptureBodies',
-  'sdk.networkDetailHasUrls',
-  'sdk.networkRequestHasHeaders',
-  'sdk.networkResponseHasHeaders',
-  'sdk.sessionSampleRate',
-  'sdk.shouldRecordCanvas',
-  'sdk.useCompression',
-  'sdk.useCompressionOption',
-];
-
-function TagPanel() {
+export default function TagPanel() {
   const organization = useOrganization();
   const {replay} = useReplayContext();
   const replayRecord = replay?.getReplay();
@@ -64,7 +29,12 @@ function TagPanel() {
     const unorderedTags = {
       ...tags,
       ...Object.fromEntries(
-        Object.entries(sdkOptions ?? {}).map(([key, value]) => ['sdk.' + key, [value]])
+        Object.entries(sdkOptions ?? {}).map(
+          ([key, value]) =>
+            key === 'name' || key === 'version'
+              ? ['sdk.' + key, [value]]
+              : ['sdk.replay.' + key, [value]] // specify tags from the replay sdk; these tags are not searchable
+        )
       ),
     };
 
@@ -72,6 +42,7 @@ function TagPanel() {
     const sortedTags = Object.keys(unorderedTags)
       .sort()
       .reduce((acc, key) => {
+        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
         acc[key] = unorderedTags[key];
         return acc;
       }, {});
@@ -83,48 +54,60 @@ function TagPanel() {
   const {items} = filterProps;
 
   const generateUrl = useCallback(
-    (name: string, value: ReactNode): LocationDescriptor => ({
-      pathname: normalizeUrl(`/organizations/${organization.slug}/replays/`),
+    (name: string, value: string): LocationDescriptor => ({
+      pathname: makeReplaysPathname({
+        path: '/',
+        organization,
+      }),
       query: {
-        query: notTags.includes(name)
-          ? `${name}:"${value}"`
-          : `tags["${name}"]:"${value}"`,
+        // The replay index endpoint treats unknown filters as tags, by default. Therefore we don't need the tags[] syntax, whether `name` is a tag or not.
+        query: `${name}:"${value}"`,
       },
     }),
-    [organization.slug]
+    [organization]
   );
 
   if (!replayRecord) {
-    return <Placeholder testId="replay-tags-loading-placeholder" height="100%" />;
+    return <PaddedPlaceholder testId="replay-tags-loading-placeholder" height="100%" />;
   }
   const filteredTags = Object.entries(items);
 
   return (
-    <FluidHeight>
-      <TagFilters tags={tags} {...filterProps} />
-      <TabItemContainer>
-        <StyledPanel>
-          <FluidPanel>
-            {filteredTags.length ? (
-              <KeyValueTable noMargin>
-                {filteredTags.map(([key, values]) => (
-                  <ReplayTagsTableRow
-                    key={key}
-                    name={key}
-                    values={values}
-                    generateUrl={notSearchable.includes(key) ? undefined : generateUrl}
-                  />
-                ))}
-              </KeyValueTable>
-            ) : (
-              <EmptyMessage>{t('No tags for this replay were found.')}</EmptyMessage>
-            )}
-          </FluidPanel>
-        </StyledPanel>
-      </TabItemContainer>
-    </FluidHeight>
+    <ErrorBoundary mini>
+      <PaddedFluidHeight>
+        <TagFilters tags={tags} {...filterProps} />
+        <TabItemContainer>
+          <StyledPanel>
+            <FluidPanel>
+              {filteredTags.length ? (
+                <KeyValueTable noMargin>
+                  {filteredTags.map(([key, values]) => (
+                    <ReplayTagsTableRow
+                      key={key}
+                      name={key}
+                      values={values}
+                      generateUrl={key.includes('sdk.replay.') ? undefined : generateUrl}
+                    />
+                  ))}
+                </KeyValueTable>
+              ) : (
+                <EmptyMessage>{t('No tags for this replay were found.')}</EmptyMessage>
+              )}
+            </FluidPanel>
+          </StyledPanel>
+        </TabItemContainer>
+      </PaddedFluidHeight>
+    </ErrorBoundary>
   );
 }
+
+const PaddedPlaceholder = styled(Placeholder)`
+  padding-top: ${space(1)};
+`;
+
+const PaddedFluidHeight = styled(FluidHeight)`
+  padding-top: ${space(1)};
+`;
 
 const StyledPanel = styled('div')`
   position: relative;
@@ -132,5 +115,3 @@ const StyledPanel = styled('div')`
   overflow: auto;
   display: grid;
 `;
-
-export default TagPanel;

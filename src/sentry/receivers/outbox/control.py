@@ -5,6 +5,7 @@ These receivers are triggered on the control silo as outbox messages
 are drained. Receivers are expected to make local state changes (tombstones)
 and perform RPC calls to propagate changes to relevant region(s).
 """
+
 from __future__ import annotations
 
 import logging
@@ -13,13 +14,15 @@ from typing import Any
 
 from django.dispatch import receiver
 
+from sentry.hybridcloud.outbox.category import OutboxCategory
+from sentry.hybridcloud.outbox.signals import process_control_outbox
+from sentry.integrations.models.integration import Integration
+from sentry.issues.services.issue import issue_service
 from sentry.models.apiapplication import ApiApplication
-from sentry.models.integrations.integration import Integration
-from sentry.models.integrations.sentry_app import SentryApp
-from sentry.models.outbox import OutboxCategory, process_control_outbox
+from sentry.organizations.services.organization import RpcOrganizationSignal, organization_service
 from sentry.receivers.outbox import maybe_process_tombstone
-from sentry.services.hybrid_cloud.issue import issue_service
-from sentry.services.hybrid_cloud.organization import RpcOrganizationSignal, organization_service
+from sentry.sentry_apps.models.sentry_app import SentryApp
+from sentry.sentry_apps.tasks.sentry_apps import clear_region_cache
 
 logger = logging.getLogger(__name__)
 
@@ -37,13 +40,17 @@ def process_integration_updates(object_identifier: int, region_name: str, **kwds
 
 @receiver(process_control_outbox, sender=OutboxCategory.SENTRY_APP_UPDATE)
 def process_sentry_app_updates(object_identifier: int, region_name: str, **kwds: Any):
+
     if (
         sentry_app := maybe_process_tombstone(
             model=SentryApp, object_identifier=object_identifier, region_name=region_name
         )
     ) is None:
         return
-    sentry_app  # Currently we do not sync any other sentry_app changes, but if we did, you can use this variable.
+
+    # Spawn a task to clear caches, as there can be 1000+ installations
+    # for a sentry app.
+    clear_region_cache.delay(sentry_app_id=sentry_app.id, region_name=region_name)
 
 
 @receiver(process_control_outbox, sender=OutboxCategory.API_APPLICATION_UPDATE)

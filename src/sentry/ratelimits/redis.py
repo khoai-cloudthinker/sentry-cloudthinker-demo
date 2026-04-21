@@ -95,7 +95,9 @@ class RedisRateLimiter(RateLimiter):
     ) -> tuple[bool, int, int]:
         """
         Does a rate limit check as well as returning the new rate limit value and when the next
-        rate limit window will start
+        rate limit window will start.
+
+        Note that the counter is incremented when the check is done.
         """
         request_time = time()
         if window is None or window == 0:
@@ -111,10 +113,14 @@ class RedisRateLimiter(RateLimiter):
             pipe.expire(redis_key, expiration)
             pipeline_result = pipe.execute()
             result = pipeline_result[0]
-        except RedisError:
+        except (RedisError, IndexError):
             # We don't want rate limited endpoints to fail when ratelimits
             # can't be updated. We do want to know when that happens.
-            logger.exception("Failed to retrieve current value from redis")
+            logger.exception("Failed to retrieve current rate limit value from redis")
             return False, 0, reset_time
 
         return result > limit, result, reset_time
+
+    def reset(self, key: str, project: Project | None = None, window: int | None = None) -> None:
+        redis_key = self._construct_redis_key(key, project=project, window=window)
+        self.client.delete(redis_key)

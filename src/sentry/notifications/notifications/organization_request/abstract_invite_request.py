@@ -6,25 +6,28 @@ from typing import TYPE_CHECKING, Any
 
 from django.urls import reverse
 
+from sentry.integrations.types import ExternalProviders
 from sentry.models.organizationmember import OrganizationMember
+from sentry.models.organizationmemberinvite import OrganizationMemberInvite
 from sentry.notifications.notifications.organization_request import OrganizationRequestNotification
 from sentry.notifications.notifications.strategies.member_write_role_recipient_strategy import (
     MemberWriteRoleRecipientStrategy,
 )
 from sentry.notifications.utils.actions import MessageAction
-from sentry.services.hybrid_cloud.user.service import user_service
 from sentry.types.actor import Actor
-from sentry.types.integrations import ExternalProviders
+from sentry.users.services.user.service import user_service
 
 if TYPE_CHECKING:
-    from sentry.models.user import User
+    from sentry.users.models.user import User
 
 
 # Abstract class for invite and join requests to inherit from
 class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC):
     RoleBasedRecipientStrategyClass = MemberWriteRoleRecipientStrategy
 
-    def __init__(self, pending_member: OrganizationMember, requester: User):
+    def __init__(
+        self, pending_member: OrganizationMember | OrganizationMemberInvite, requester: User
+    ):
         super().__init__(pending_member.organization, requester)
         self.pending_member = pending_member
 
@@ -54,10 +57,14 @@ class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC
             )
         else:
             inviter_name = ""
-            inviter = user_service.get_user(user_id=self.pending_member.inviter_id)
+            if self.pending_member.inviter_id is not None:
+                inviter = user_service.get_user(user_id=self.pending_member.inviter_id)
+            else:
+                inviter = None
             if inviter:
                 context["inviter_name"] = inviter.get_salutation_name()
-            context["inviter_name"] = inviter_name
+            else:
+                context["inviter_name"] = inviter_name
         return context
 
     def get_message_actions(
@@ -75,7 +82,7 @@ class AbstractInviteRequestNotification(OrganizationRequestNotification, abc.ABC
             MessageAction(
                 name="Reject",
                 style="danger",
-                action_id="approve_request",
+                action_id="reject_request",
                 value="reject_member",
                 label="Reject",
             ),

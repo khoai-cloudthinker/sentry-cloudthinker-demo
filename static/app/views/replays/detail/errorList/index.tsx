@@ -8,7 +8,9 @@ import JumpButtons from 'sentry/components/replays/jumpButtons';
 import {useReplayContext} from 'sentry/components/replays/replayContext';
 import useJumpButtons from 'sentry/components/replays/useJumpButtons';
 import {t} from 'sentry/locale';
+import {space} from 'sentry/styles/space';
 import useCrumbHandlers from 'sentry/utils/replays/hooks/useCrumbHandlers';
+import useCurrentHoverTime from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
 import ErrorFilters from 'sentry/views/replays/detail/errorList/errorFilters';
 import ErrorHeaderCell, {
   COLUMN_COUNT,
@@ -29,8 +31,9 @@ const cellMeasurer = {
   fixedHeight: true,
 };
 
-function ErrorList() {
-  const {currentTime, currentHoverTime, replay} = useReplayContext();
+export default function ErrorList() {
+  const {currentTime, replay} = useReplayContext();
+  const [currentHoverTime] = useCurrentHoverTime();
   const {onMouseEnter, onMouseLeave, onClickTimestamp} = useCrumbHandlers();
 
   const errorFrames = replay?.getErrorFrames();
@@ -67,7 +70,7 @@ function ErrorList() {
   });
 
   const cellRenderer = ({columnIndex, rowIndex, key, style, parent}: GridCellProps) => {
-    const error = items[rowIndex - 1];
+    const error = items[rowIndex - 1]!;
 
     return (
       <CellMeasurer
@@ -86,7 +89,11 @@ function ErrorList() {
         }) =>
           rowIndex === 0 ? (
             <ErrorHeaderCell
-              ref={e => e && registerChild?.(e)}
+              ref={e => {
+                if (e && registerChild) {
+                  registerChild(e);
+                }
+              }}
               handleSort={handleSort}
               index={columnIndex}
               sortConfig={sortConfig}
@@ -101,7 +108,11 @@ function ErrorList() {
               onMouseEnter={onMouseEnter}
               onMouseLeave={onMouseLeave}
               onClickTimestamp={onClickTimestamp}
-              ref={e => e && registerChild?.(e)}
+              ref={e => {
+                if (e && registerChild) {
+                  registerChild(e);
+                }
+              }}
               rowIndex={rowIndex}
               sortConfig={sortConfig}
               startTimestampMs={startTimestampMs}
@@ -114,7 +125,7 @@ function ErrorList() {
   };
 
   return (
-    <FluidHeight>
+    <PaddedFluidHeight>
       <ErrorFilters errorFrames={errorFrames} {...filterProps} />
       <ErrorTable data-test-id="replay-details-errors-tab">
         {errorFrames ? (
@@ -167,9 +178,13 @@ function ErrorList() {
           <Placeholder height="100%" />
         )}
       </ErrorTable>
-    </FluidHeight>
+    </PaddedFluidHeight>
   );
 }
+
+const PaddedFluidHeight = styled(FluidHeight)`
+  padding-top: ${space(1)};
+`;
 
 const OverflowHidden = styled('div')`
   position: relative;
@@ -218,5 +233,3 @@ const ErrorTable = styled(FluidHeight)`
     width: 999999999%;
   }
 `;
-
-export default ErrorList;

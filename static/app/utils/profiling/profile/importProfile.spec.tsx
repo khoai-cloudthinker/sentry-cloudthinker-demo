@@ -1,3 +1,4 @@
+import {ContinuousProfile} from 'sentry/utils/profiling/profile/continuousProfile';
 import {EventedProfile} from 'sentry/utils/profiling/profile/eventedProfile';
 import {
   importProfile,
@@ -7,7 +8,7 @@ import {JSSelfProfile} from 'sentry/utils/profiling/profile/jsSelfProfile';
 import {SampledProfile} from 'sentry/utils/profiling/profile/sampledProfile';
 
 import {SentrySampledProfile} from './sentrySampledProfile';
-import {makeSentrySampledProfile} from './sentrySampledProfile.spec';
+import {makeSentryContinuousProfile, makeSentrySampledProfile} from './testUtils';
 
 describe('importProfile', () => {
   it('imports evented profile', () => {
@@ -32,6 +33,7 @@ describe('importProfile', () => {
         },
         metadata: {} as Profiling.Schema['metadata'],
       },
+      '',
       '',
       'flamechart'
     );
@@ -61,6 +63,7 @@ describe('importProfile', () => {
         },
         metadata: {} as Profiling.Schema['metadata'],
       },
+      '',
       '',
       'flamechart'
     );
@@ -100,6 +103,7 @@ describe('importProfile', () => {
         },
       },
       '',
+      '',
       'flamechart'
     );
 
@@ -127,7 +131,7 @@ describe('importProfile', () => {
       ],
     };
 
-    const imported = importProfile(jsSelfProfile, 'profile', 'flamechart');
+    const imported = importProfile(jsSelfProfile, 'profile', '', 'flamechart');
 
     expect(imported.profiles[0]).toBeInstanceOf(JSSelfProfile);
   });
@@ -135,16 +139,25 @@ describe('importProfile', () => {
   it('imports sentry sampled profile', () => {
     const sentrySampledProfile = makeSentrySampledProfile();
 
-    const imported = importProfile(sentrySampledProfile, 'profile', 'flamegraph');
+    const imported = importProfile(sentrySampledProfile, 'profile', '', 'flamegraph');
 
     expect(imported.profiles[0]).toBeInstanceOf(SentrySampledProfile);
+  });
+
+  it('imports sentry continuous profile', () => {
+    const continuousProfile = makeSentryContinuousProfile();
+
+    const imported = importProfile(continuousProfile, 'profile', '', 'flamegraph');
+
+    expect(imported.profiles[0]).toBeInstanceOf(ContinuousProfile);
   });
 
   it('throws on unrecognized profile type', () => {
     expect(() =>
       importProfile(
-        // @ts-expect-error
+        // @ts-expect-error wrong type 'unrecognized' is on purpose
         {name: 'profile', activeProfileIndex: 0, profiles: [{type: 'unrecognized'}]},
+        '',
         '',
         'flamechart'
       )
@@ -173,7 +186,7 @@ describe('parseDroppedProfile', () => {
       reader.dispatchEvent(loadEvent);
     });
 
-    await expect(parseDroppedProfile(file)).rejects.toEqual(
+    await expect(parseDroppedProfile(file)).rejects.toBe(
       'Failed to read string contents of input file'
     );
 
@@ -197,7 +210,7 @@ describe('parseDroppedProfile', () => {
       reader.dispatchEvent(loadEvent);
     });
 
-    await expect(parseDroppedProfile(file)).rejects.toEqual(
+    await expect(parseDroppedProfile(file)).rejects.toBe(
       'Failed to read string contents of input file'
     );
 
@@ -236,6 +249,7 @@ describe('parseDroppedProfile', () => {
     const imported = importProfile(
       await parseDroppedProfile(file),
       file.name,
+      '',
       'flamechart'
     );
 
@@ -267,6 +281,7 @@ describe('parseDroppedProfile', () => {
     const imported = importProfile(
       await parseDroppedProfile(file),
       file.name,
+      '',
       'flamechart'
     );
 

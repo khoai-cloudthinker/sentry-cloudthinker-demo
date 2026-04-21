@@ -1,8 +1,7 @@
-import {type RefObject, useCallback, useState} from 'react';
+import {type RefObject, useCallback, useLayoutEffect, useState} from 'react';
 import {useResizeObserver} from '@react-aria/utils';
 
-import {useLocation} from 'sentry/utils/useLocation';
-import useOrganization from 'sentry/utils/useOrganization';
+import type {EventTag, EventTagWithMeta} from 'sentry/types/event';
 
 export const TAGS_DOCS_LINK = `https://docs.sentry.io/platform-redirect/?next=/enriching-events/tags`;
 
@@ -156,16 +155,6 @@ export function getSentryDefaultTags() {
   );
 }
 
-export function useHasNewTagsUI() {
-  const location = useLocation();
-  const organization = useOrganization();
-  return (
-    location.query.tagsTree === '1' ||
-    location.query.traceView === '1' ||
-    organization.features.includes('event-tags-tree-ui')
-  );
-}
-
 const ISSUE_DETAILS_COLUMN_BREAKPOINTS = [
   {minWidth: 1950, columnCount: 3},
   {minWidth: 700, columnCount: 2},
@@ -178,7 +167,9 @@ const ISSUE_DETAILS_COLUMN_BREAKPOINTS = [
  * rendered in the page contents, modals, and asides, we can't rely on window breakpoint to
  * accurately describe the available space.
  */
-export function useIssueDetailsColumnCount(elementRef: RefObject<HTMLElement>): number {
+export function useIssueDetailsColumnCount(
+  elementRef: RefObject<HTMLElement | null>
+): number {
   const calculateColumnCount = useCallback(() => {
     const width = elementRef.current?.clientWidth || 0;
     const breakpoint = ISSUE_DETAILS_COLUMN_BREAKPOINTS.find(
@@ -189,6 +180,13 @@ export function useIssueDetailsColumnCount(elementRef: RefObject<HTMLElement>): 
 
   const [columnCount, setColumnCount] = useState(calculateColumnCount());
 
+  // If the ref was undefined, calculate the column count again
+  useLayoutEffect(() => {
+    if (elementRef.current) {
+      setColumnCount(calculateColumnCount());
+    }
+  }, [calculateColumnCount, elementRef]);
+
   const onResize = useCallback(() => {
     const count = calculateColumnCount();
     setColumnCount(count);
@@ -197,4 +195,22 @@ export function useIssueDetailsColumnCount(elementRef: RefObject<HTMLElement>): 
   useResizeObserver({ref: elementRef, onResize});
 
   return columnCount;
+}
+
+/**
+ * Associates a list of tags with the matching meta record (or undefined)
+ * Assumes the meta record a dictionary where the keys are the index of the tag in the list.
+ * Note: Filtering the list of tags prior to calling this will result in incorrect associations.
+ */
+export function associateTagsWithMeta({
+  tags,
+  meta,
+}: {
+  tags: EventTag[];
+  meta?: Record<string, any>;
+}): EventTagWithMeta[] {
+  return tags.map((tag, index) => ({
+    ...tag,
+    meta: meta?.[index],
+  }));
 }

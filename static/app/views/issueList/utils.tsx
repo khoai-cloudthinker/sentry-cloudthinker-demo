@@ -1,12 +1,15 @@
+import type {Location, LocationDescriptorObject} from 'history';
+
 import ExternalLink from 'sentry/components/links/externalLink';
-import {DEFAULT_QUERY, NEW_DEFAULT_QUERY} from 'sentry/constants';
+import {DEFAULT_QUERY} from 'sentry/constants';
 import {t, tct} from 'sentry/locale';
+import type {Event} from 'sentry/types/event';
+import type {Group, GroupTombstoneHelper} from 'sentry/types/group';
 import type {Organization} from 'sentry/types/organization';
 
 export enum Query {
   FOR_REVIEW = 'is:unresolved is:for_review assigned_or_suggested:[me, my_teams, none]',
-  // biome-ignore lint/style/useLiteralEnumMembers: Disable for maintenance cost.
-  PRIORITIZED = NEW_DEFAULT_QUERY,
+  PRIORITIZED = DEFAULT_QUERY, // eslint-disable-line @typescript-eslint/prefer-literal-enum-member
   UNRESOLVED = 'is:unresolved',
   IGNORED = 'is:ignored',
   NEW = 'is:new',
@@ -46,9 +49,7 @@ type OverviewTab = {
 /**
  * Get a list of currently active tabs
  */
-export function getTabs(organization: Organization) {
-  const hasIssuePriority = organization.features.includes('issue-priority-ui');
-
+export function getTabs() {
   const tabs: Array<[string, OverviewTab]> = [
     [
       Query.PRIORITIZED,
@@ -56,16 +57,7 @@ export function getTabs(organization: Organization) {
         name: t('Prioritized'),
         analyticsName: 'prioritized',
         count: true,
-        enabled: hasIssuePriority,
-      },
-    ],
-    [
-      Query.UNRESOLVED,
-      {
-        name: t('Unresolved'),
-        analyticsName: 'unresolved',
-        count: true,
-        enabled: !hasIssuePriority,
+        enabled: true,
       },
     ],
     [
@@ -124,7 +116,7 @@ export function getTabs(organization: Organization) {
         name: t('Reprocessing'),
         analyticsName: 'reprocessing',
         count: true,
-        enabled: organization.features.includes('reprocessing-v2'),
+        enabled: true,
         tooltipTitle: tct(
           `These [link:reprocessing issues] will take some time to complete.
         Any new issues that are created during reprocessing will be flagged for review.`,
@@ -158,8 +150,8 @@ export function getTabs(organization: Organization) {
 /**
  * @returns queries that should have counts fetched
  */
-export function getTabsWithCounts(organization: Organization) {
-  const tabs = getTabs(organization);
+export function getTabsWithCounts() {
+  const tabs = getTabs();
   return tabs.filter(([_query, tab]) => tab.count).map(([query]) => query);
 }
 
@@ -188,21 +180,14 @@ export enum IssueSortOptions {
 
 export const DEFAULT_ISSUE_STREAM_SORT = IssueSortOptions.DATE;
 
-export function isDefaultIssueStreamSearch(
-  {query, sort}: {query: string; sort: string},
-  {organization}: {organization: Organization}
-) {
-  const defaultQuery = organization.features.includes('issue-priority-ui')
-    ? NEW_DEFAULT_QUERY
-    : DEFAULT_QUERY;
-
-  return query === defaultQuery && sort === DEFAULT_ISSUE_STREAM_SORT;
+export function isDefaultIssueStreamSearch({query, sort}: {query: string; sort: string}) {
+  return query === DEFAULT_QUERY && sort === DEFAULT_ISSUE_STREAM_SORT;
 }
 
 export function getSortLabel(key: string) {
   switch (key) {
     case IssueSortOptions.NEW:
-      return t('First Seen');
+      return t('Age');
     case IssueSortOptions.TRENDS:
       return t('Trends');
     case IssueSortOptions.FREQ:
@@ -230,9 +215,64 @@ export const DISCOVER_EXCLUSION_FIELDS: string[] = [
   'first_seen',
   'is',
   '__text',
+  'issue.priority',
+  'issue.category',
+  'issue.type',
+  'issue.seer_actionability',
+  'issue.seer_last_run',
 ];
 
 export const FOR_REVIEW_QUERIES: string[] = [Query.FOR_REVIEW];
 
 export const SAVED_SEARCHES_SIDEBAR_OPEN_LOCALSTORAGE_KEY =
   'issue-stream-saved-searches-sidebar-open';
+
+export function createIssueLink({
+  organization,
+  data,
+  eventId,
+  referrer,
+  streamIndex,
+  location,
+  query,
+}: {
+  data: Event | Group | GroupTombstoneHelper;
+  location: Location;
+  organization: Organization;
+  eventId?: string;
+  query?: string;
+  referrer?: string;
+  streamIndex?: number;
+}): LocationDescriptorObject {
+  const {id, project} = data as Group;
+  const {eventID: latestEventId, groupID} = data as Event;
+
+  // If we have passed in a custom event ID, use it; otherwise use default
+  const finalEventId = eventId ?? latestEventId;
+
+  return {
+    pathname: `/organizations/${organization.slug}/issues/${
+      latestEventId ? groupID : id
+    }/${finalEventId ? `events/${finalEventId}/` : ''}`,
+    query: {
+      referrer: referrer || 'event-or-group-header',
+      stream_index: streamIndex,
+      query,
+      // Add environment to the query if it was selected
+      ...(location.query.environment === undefined
+        ? {}
+        : {environment: location.query.environment}),
+      // This adds sort to the query if one was selected from the
+      // issues list page
+      ...(location.query.sort === undefined ? {} : {sort: location.query.sort}),
+      // This appends _allp to the URL parameters if they have no
+      // project selected ("all" projects included in results). This is
+      // so that when we enter the issue details page and lock them to
+      // a project, we can properly take them back to the issue list
+      // page with no project selected (and not the locked project
+      // selected)
+      ...(location.query.project === undefined ? {_allp: 1} : {}),
+      ...(project ? {project: project.id} : {}),
+    },
+  };
+}

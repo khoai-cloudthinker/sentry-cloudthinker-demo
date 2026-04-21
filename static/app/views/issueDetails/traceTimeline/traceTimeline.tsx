@@ -1,4 +1,4 @@
-import {useRef} from 'react';
+import {Fragment, useRef} from 'react';
 import styled from '@emotion/styled';
 
 import ErrorBoundary from 'sentry/components/errorBoundary';
@@ -19,18 +19,23 @@ interface TraceTimelineProps {
 export function TraceTimeline({event}: TraceTimelineProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const {width} = useDimensions({elementRef: timelineRef});
-  const {isError, isLoading, traceEvents} = useTraceTimelineEvents({event});
+  const {isError, isLoading, traceEvents, oneOtherIssueEvent} = useTraceTimelineEvents({
+    event,
+  });
 
   const hasTraceId = !!event.contexts?.trace?.trace_id;
 
-  let timelineStatus: string | undefined;
+  let timelineStatus: string | undefined = 'empty';
   if (hasTraceId && !isLoading) {
-    timelineStatus = traceEvents.length > 1 ? 'shown' : 'empty';
+    // When we have another issue we skip the timeline
+    timelineStatus = oneOtherIssueEvent ? 'empty' : 'shown';
   } else if (!hasTraceId) {
     timelineStatus = 'no_trace_id';
   }
 
-  useRouteAnalyticsParams(timelineStatus ? {trace_timeline_status: timelineStatus} : {});
+  useRouteAnalyticsParams({
+    trace_timeline_status: timelineStatus,
+  });
 
   if (!hasTraceId) {
     return null;
@@ -49,24 +54,28 @@ export function TraceTimeline({event}: TraceTimelineProps) {
 
   return (
     <ErrorBoundary mini>
-      <TimelineWrapper>
-        <div ref={timelineRef}>
-          <TimelineEventsContainer>
-            <TimelineOutline />
-            {/* Sets a min width of 200 for testing */}
-            <TraceTimelineEvents event={event} width={Math.max(width, 200)} />
-          </TimelineEventsContainer>
-        </div>
-        <QuestionTooltipWrapper>
-          <QuestionTooltip
-            size="sm"
-            title={t(
-              'This is a trace timeline showing all related events happening upstream and downstream of this event'
-            )}
-            position="bottom"
-          />
-        </QuestionTooltipWrapper>
-      </TimelineWrapper>
+      {timelineStatus === 'shown' && (
+        <Fragment>
+          <TimelineWrapper>
+            <div ref={timelineRef}>
+              <TimelineEventsContainer>
+                <TimelineOutline />
+                {/* Sets a min width of 200 for testing */}
+                <TraceTimelineEvents event={event} width={Math.max(width, 200)} />
+              </TimelineEventsContainer>
+            </div>
+            <QuestionTooltipWrapper>
+              <QuestionTooltip
+                size="sm"
+                title={t(
+                  'This is a trace timeline showing all related events happening upstream and downstream of this event'
+                )}
+                position="bottom"
+              />
+            </QuestionTooltipWrapper>
+          </TimelineWrapper>
+        </Fragment>
+      )}
     </ErrorBoundary>
   );
 }

@@ -1,7 +1,7 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import Alert from 'sentry/components/alert';
+import {Alert} from 'sentry/components/core/alert';
 import TraceView from 'sentry/components/events/interfaces/spans/traceView';
 import {useSpanWaterfallModelFromTransaction} from 'sentry/components/events/interfaces/spans/useSpanWaterfallModelFromTransaction';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
@@ -60,7 +60,7 @@ export function useAggregateSpans({
   };
 
   return useApiQuery<{
-    data: {[fingerprint: string]: AggregateSpanRow}[];
+    data: Array<Record<string, AggregateSpanRow>>;
     meta: any;
   }>(
     [
@@ -106,7 +106,7 @@ export function AggregateSpans({transaction, httpMethod}: Props) {
           trailingItems={<StyledCloseButton onClick={() => setIsBannerOpen(false)} />}
         >
           {tct(
-            'This is an aggregate view across [x] events. You can see how frequent each span appears in the aggregate and identify any outliers.',
+            'This is an aggregate view across [x] events. You can see how frequently each span appears in the aggregate and identify any outliers.',
             {x: event.count}
           )}
         </StyledAlert>

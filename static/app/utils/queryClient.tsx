@@ -9,36 +9,23 @@ import type {
 } from '@tanstack/react-query';
 import {useInfiniteQuery, useQueries, useQuery} from '@tanstack/react-query';
 
-import type {APIRequestMethod, ApiResult, Client, ResponseMeta} from 'sentry/api';
-import type {ParsedHeader} from 'sentry/utils/parseLinkHeader';
+import type {APIRequestMethod, ApiResult, ResponseMeta} from 'sentry/api';
+import {Client} from 'sentry/api';
 import parseLinkHeader from 'sentry/utils/parseLinkHeader';
 import type RequestError from 'sentry/utils/requestError/requestError';
-import useApi from 'sentry/utils/useApi';
 
 // Overrides to the default react-query options.
 // See https://tanstack.com/query/v4/docs/guides/important-defaults
 export const DEFAULT_QUERY_CLIENT_CONFIG: QueryClientConfig = {
   defaultOptions: {
     queries: {
+      refetchOnReconnect: false,
       refetchOnWindowFocus: false,
     },
   },
 };
 
-// XXX: We need to set persistInFlight to disable query cancellation on
-//      unmount. The current implementation of our API client does not
-//      reject on query cancellation, which causes React Query to never
-//      update from the isLoading state. This matches the library default
-//      as well [0].
-//
-//      This is slightly different from our typical usage of our api client
-//      in components, where we do not want it to resolve, since we would
-//      then have to guard our setState's against being unmounted.
-//
-//      This has the advantage of storing the result in the cache as well.
-//
-//      [0]: https://tanstack.com/query/v4/docs/guides/query-cancellation#default-behavior
-const PERSIST_IN_FLIGHT = true;
+const QUERY_API_CLIENT = new Client();
 
 export type QueryKeyEndpointOptions<
   Headers = Record<string, string>,
@@ -55,6 +42,17 @@ export type QueryKeyEndpointOptions<
 export type ApiQueryKey =
   | readonly [url: string]
   | readonly [
+      url: string,
+      options: QueryKeyEndpointOptions<
+        Record<string, string>,
+        Record<string, any>,
+        Record<string, any>
+      >,
+    ];
+export type InfiniteApiQueryKey =
+  | readonly ['infinite', url: string]
+  | readonly [
+      'infinite',
       url: string,
       options: QueryKeyEndpointOptions<
         Record<string, string>,
@@ -109,7 +107,7 @@ export type UseApiQueryResult<TData, TError> = UseQueryResult<TData, TError> & {
  * Query keys should be an array which include an endpoint URL and options such as query params.
  * This wrapper will execute the request using the query key URL.
  *
- * See https://tanstack.com/query/v4/docs/overview for docs on React Query.
+ * See https://tanstack.com/query/v5/docs/framework/react/overview for docs on React Query.
  *
  * Example usage:
  *
@@ -122,10 +120,12 @@ export function useApiQuery<TResponseData, TError = RequestError>(
   queryKey: ApiQueryKey,
   options: UseApiQueryOptions<TResponseData, TError>
 ): UseApiQueryResult<TResponseData, TError> {
-  const api = useApi({persistInFlight: PERSIST_IN_FLIGHT});
-  const queryFn = fetchDataQuery(api);
-
-  const {data, ...rest} = useQuery(queryKey, queryFn, options);
+  // eslint-disable-next-line @tanstack/query/no-rest-destructuring
+  const {data, ...rest} = useQuery({
+    queryKey,
+    queryFn: fetchDataQuery<TResponseData>,
+    ...options,
+  });
 
   const queryResult = {
     data: data?.[0],
@@ -142,15 +142,12 @@ export function useApiQuery<TResponseData, TError = RequestError>(
 export function useApiQueries<TResponseData, TError = RequestError>(
   queryKeys: ApiQueryKey[],
   options: UseApiQueryOptions<TResponseData, TError>
-): UseApiQueryResult<TResponseData, TError>[] {
-  const api = useApi({persistInFlight: PERSIST_IN_FLIGHT});
-  const queryFn = fetchDataQuery(api);
-
+): Array<UseApiQueryResult<TResponseData, TError>> {
   const results = useQueries({
     queries: queryKeys.map(queryKey => {
       return {
         queryKey,
-        queryFn,
+        queryFn: fetchDataQuery<TResponseData>,
         ...options,
       };
     }),
@@ -171,27 +168,24 @@ export function useApiQueries<TResponseData, TError = RequestError>(
 }
 
 /**
- * This method, given an `api` will return a new method which can be used as a
- * default `queryFn` with `useApiQuery` or even the raw `useQuery` hook.
+ * This method can be used as a default `queryFn` with `useApiQuery`
+ * or even the raw `useQuery` hook.
  *
- * This returned method, the `queryFn`, unwraps react-query's `QueryFunctionContext`
- * type into parts that will be passed into api.requestPromise
- *
- * See also: fetchInfiniteQuery & fetchMutation
+ * See also: fetchMutation
  */
-export function fetchDataQuery(api: Client) {
-  return function fetchDataQueryImpl(context: QueryFunctionContext<ApiQueryKey>) {
-    const [url, opts] = context.queryKey;
+export function fetchDataQuery<TResponseData = unknown>(
+  context: QueryFunctionContext<ApiQueryKey>
+): Promise<ApiResult<TResponseData>> {
+  const [url, opts] = context.queryKey;
 
-    return api.requestPromise(url, {
-      includeAllArgs: true,
-      host: opts?.host,
-      method: opts?.method ?? 'GET',
-      data: opts?.data,
-      query: opts?.query,
-      headers: opts?.headers,
-    });
-  };
+  return QUERY_API_CLIENT.requestPromise(url, {
+    includeAllArgs: true,
+    host: opts?.host,
+    method: opts?.method ?? 'GET',
+    data: opts?.data,
+    query: opts?.query,
+    headers: opts?.headers,
+  });
 }
 
 /**
@@ -213,56 +207,31 @@ export function getApiQueryData<TResponseData>(
 export function setApiQueryData<TResponseData>(
   queryClient: QueryClient,
   queryKey: ApiQueryKey,
-  updater: Updater<TResponseData, TResponseData>,
+  updater: Updater<TResponseData | undefined, TResponseData | undefined>,
   options?: SetDataOptions
 ): TResponseData | undefined {
-  const previous = queryClient.getQueryData<ApiResult<TResponseData>>(queryKey);
-
-  const newData =
-    typeof updater === 'function'
-      ? (updater as (input?: TResponseData) => TResponseData)(previous?.[0])
-      : updater;
-
-  const [_prevdata, prevStatusText, prevResponse] = previous ?? [
-    undefined,
-    undefined,
-    undefined,
-  ];
-
-  const newResponse: ApiResult<TResponseData> = [newData, prevStatusText, prevResponse];
-
-  queryClient.setQueryData(queryKey, newResponse, options);
-
-  return newResponse[0];
-}
-
-/**
- * This method, given an `api` will return a new method which can be used as a
- * default `queryFn` with `useInfiniteQuery` hook.
- *
- * This returned method, the `queryFn`, unwraps react-query's `QueryFunctionContext`
- * type into parts that will be passed into api.requestPromise including the next
- * page cursor.
- *
- * See also: fetchDataQuery & fetchMutation
- */
-export function fetchInfiniteQuery<TResponseData>(api: Client) {
-  return function fetchInfiniteQueryImpl({
-    pageParam,
+  const updateResult = queryClient.setQueryData<ApiResult<TResponseData>>(
     queryKey,
-  }: QueryFunctionContext<ApiQueryKey, undefined | ParsedHeader>): Promise<
-    ApiResult<TResponseData>
-  > {
-    const [url, endpointOptions] = queryKey;
-    return api.requestPromise(url, {
-      includeAllArgs: true,
-      headers: endpointOptions?.headers,
-      query: {
-        ...endpointOptions?.query,
-        cursor: pageParam?.cursor,
-      },
-    });
-  };
+    previous => {
+      const [prevData, prevStatusText, prevResponse] = previous ?? [
+        undefined,
+        undefined,
+        undefined,
+      ];
+      const newData =
+        typeof updater === 'function'
+          ? (updater as (input?: TResponseData) => TResponseData | undefined)(prevData)
+          : updater;
+
+      if (newData === undefined) {
+        return previous;
+      }
+      return [newData, prevStatusText, prevResponse];
+    },
+    options
+  );
+
+  return updateResult?.[0];
 }
 
 function parsePageParam(dir: 'previous' | 'next') {
@@ -279,51 +248,72 @@ function parsePageParam(dir: 'previous' | 'next') {
  *
  * See https://tanstack.com/query/v4/docs/overview for docs on React Query.
  */
-export function useInfiniteApiQuery<TResponseData>({queryKey}: {queryKey: ApiQueryKey}) {
-  const api = useApi({persistInFlight: PERSIST_IN_FLIGHT});
+export function useInfiniteApiQuery<TResponseData>({
+  queryKey,
+  enabled,
+  staleTime,
+}: {
+  queryKey: InfiniteApiQueryKey;
+  enabled?: boolean;
+  staleTime?: number;
+}) {
   return useInfiniteQuery({
     queryKey,
-    queryFn: fetchInfiniteQuery<TResponseData>(api),
+    queryFn: ({
+      pageParam,
+      queryKey: [, url, endpointOptions],
+    }): Promise<ApiResult<TResponseData>> => {
+      return QUERY_API_CLIENT.requestPromise(url, {
+        includeAllArgs: true,
+        headers: endpointOptions?.headers,
+        query: {
+          ...endpointOptions?.query,
+          cursor: pageParam?.cursor,
+        },
+      });
+    },
     getPreviousPageParam: parsePageParam('previous'),
     getNextPageParam: parsePageParam('next'),
+    initialPageParam: undefined,
+    enabled: enabled ?? true,
+    staleTime,
   });
 }
 
 type ApiMutationVariables<
-  Headers = Record<string, string>,
-  Query = Record<string, any>,
+  Headers extends Record<string, unknown> = Record<string, string>,
+  Query extends Record<string, unknown> = Record<string, any>,
+  Data extends Record<string, unknown> = Record<string, unknown>,
 > =
   | ['PUT' | 'POST' | 'DELETE', string]
-  | ['PUT' | 'POST' | 'DELETE', string, QueryKeyEndpointOptions<Headers, Query>]
   | [
       'PUT' | 'POST' | 'DELETE',
       string,
-      QueryKeyEndpointOptions<Headers, Query>,
-      Record<string, unknown>,
+      Pick<QueryKeyEndpointOptions<Headers, Query>, 'query' | 'headers'>,
+    ]
+  | [
+      'PUT' | 'POST' | 'DELETE',
+      string,
+      Pick<QueryKeyEndpointOptions<Headers, Query>, 'query' | 'headers'>,
+      Data,
     ];
 
 /**
- * This method, given an `api` will return a new method which can be used as a
- * default `queryFn` with `useMutation` hook.
+ * This method can be used as a default `mutationFn` with `useMutation` hook.
  *
- * This returned method, the `queryFn`, unwraps react-query's `QueryFunctionContext`
- * type into parts that will be passed into api.requestPromise including different
- * `method` and supports putting & posting `data.
- *
- * See also: fetchDataQuery & fetchInfiniteQuery
+ * See also: fetchDataQuery
  */
-export function fetchMutation(api: Client) {
-  return function fetchMutationImpl(variables: ApiMutationVariables) {
-    const [method, url, opts, data] = variables;
+export function fetchMutation<TResponseData = unknown>(
+  variables: ApiMutationVariables
+): Promise<TResponseData> {
+  const [method, url, opts, data] = variables;
 
-    return api.requestPromise(url, {
-      method,
-      query: opts?.query,
-      headers: opts?.headers,
-      data,
-    });
-  };
+  return QUERY_API_CLIENT.requestPromise(url, {
+    method,
+    query: opts?.query,
+    headers: opts?.headers,
+    data,
+  });
 }
 
-// eslint-disable-next-line import/export
 export * from '@tanstack/react-query';

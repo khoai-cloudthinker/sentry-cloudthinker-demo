@@ -10,12 +10,13 @@ import styled from '@emotion/styled';
 
 import waitingForEventImg from 'sentry-images/spot/waiting-for-event.svg';
 
+import {Tooltip} from 'sentry/components/core/tooltip';
+import ErrorBoundary from 'sentry/components/errorBoundary';
 import FeedbackListHeader from 'sentry/components/feedback/list/feedbackListHeader';
 import FeedbackListItem from 'sentry/components/feedback/list/feedbackListItem';
 import useListItemCheckboxState from 'sentry/components/feedback/list/useListItemCheckboxState';
 import useFeedbackQueryKeys from 'sentry/components/feedback/useFeedbackQueryKeys';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
-import {Tooltip} from 'sentry/components/tooltip';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import useFetchInfiniteListData from 'sentry/utils/api/useFetchInfiniteListData';
@@ -51,8 +52,9 @@ export default function FeedbackList() {
     loadMoreRows,
     hits,
   } = useFetchInfiniteListData<FeedbackIssueListItem>({
-    queryKey: listQueryKey,
+    queryKey: listQueryKey ?? ['infinite', ''],
     uniqueField: 'id',
+    enabled: Boolean(listQueryKey),
   });
 
   const checkboxState = useListItemCheckboxState({
@@ -76,22 +78,18 @@ export default function FeedbackList() {
     }
 
     return (
-      <CellMeasurer
-        cache={cache}
-        columnIndex={0}
-        key={key}
-        parent={parent}
-        rowIndex={index}
-      >
-        <FeedbackListItem
-          feedbackItem={item}
-          isSelected={checkboxState.isSelected(item.id)}
-          onSelect={() => {
-            checkboxState.toggleSelected(item.id);
-          }}
-          style={style}
-        />
-      </CellMeasurer>
+      <ErrorBoundary mini key={key}>
+        <CellMeasurer cache={cache} columnIndex={0} parent={parent} rowIndex={index}>
+          <FeedbackListItem
+            feedbackItem={item}
+            isSelected={checkboxState.isSelected(item.id)}
+            onSelect={() => {
+              checkboxState.toggleSelected(item.id);
+            }}
+            style={style}
+          />
+        </CellMeasurer>
+      </ErrorBoundary>
     );
   };
 
@@ -123,7 +121,6 @@ export default function FeedbackList() {
                   onRowsRendered={onRowsRendered}
                   overscanRowCount={5}
                   ref={e => {
-                    // @ts-expect-error: Cannot assign to current because it is a read-only property.
                     listRef.current = e;
                     registerChild(e);
                   }}
@@ -183,7 +180,7 @@ const Wrapper = styled('div')`
 `;
 
 const EmptyMessage = styled('div')`
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
   color: ${p => p.theme.gray400};
 
   @media (min-width: ${p => p.theme.breakpoints.small}) {

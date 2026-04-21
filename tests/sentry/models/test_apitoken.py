@@ -1,5 +1,6 @@
 import hashlib
 from datetime import timedelta
+from unittest import mock
 
 import pytest
 from django.utils import timezone
@@ -7,11 +8,10 @@ from django.utils import timezone
 from sentry.conf.server import SENTRY_SCOPE_HIERARCHY_MAPPING, SENTRY_SCOPES
 from sentry.hybridcloud.models import ApiTokenReplica
 from sentry.models.apitoken import ApiToken, NotSupported, PlaintextSecretAlreadyRead
-from sentry.models.integrations.sentry_app_installation import SentryAppInstallation
-from sentry.models.integrations.sentry_app_installation_token import SentryAppInstallationToken
+from sentry.sentry_apps.models.sentry_app_installation import SentryAppInstallation
+from sentry.sentry_apps.models.sentry_app_installation_token import SentryAppInstallationToken
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers import override_options
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
 from sentry.types.token import AuthTokenType
@@ -65,26 +65,17 @@ class ApiTokenTest(TestCase):
             assert ApiTokenReplica.objects.get(apitoken_id=token.id).organization_id is None
         assert token.organization_id is None
 
-    @override_options({"apitoken.auto-add-last-chars": True})
     def test_last_chars_are_set(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id)
         assert token.token_last_characters == token.token[-4:]
 
-    @override_options({"apitoken.auto-add-last-chars": False})
-    def test_last_chars_are_not_set(self):
-        user = self.create_user()
-        token = ApiToken.objects.create(user_id=user.id)
-        assert token.token_last_characters is None
-
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_hash_exists_on_token(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id)
         assert token.hashed_token is not None
         assert token.hashed_refresh_token is not None
 
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_hash_exists_on_user_token(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
@@ -92,32 +83,6 @@ class ApiTokenTest(TestCase):
         assert len(token.hashed_token) == 64  # sha256 hash
         assert token.hashed_refresh_token is None  # user auth tokens don't have refresh tokens
 
-    @override_options({"apitoken.save-hash-on-create": False})
-    def test_hash_does_not_exist_on_user_token_with_option_off(self):
-        user = self.create_user()
-        token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
-        assert token.hashed_token is None
-        assert token.hashed_refresh_token is None  # user auth tokens don't have refresh tokens
-
-    @override_options({"apitoken.save-hash-on-create": False})
-    def test_can_access_read_once_tokens_with_option_off(self):
-        user = self.create_user()
-        token = ApiToken.objects.create(user_id=user.id)
-        assert token.hashed_token is None
-        assert token.hashed_refresh_token is None
-
-        assert token.plaintext_token is not None
-        assert token.plaintext_refresh_token is not None
-
-        # we accessed the tokens above when we asserted it was not None
-        # accessing them again should throw an exception
-        with pytest.raises(PlaintextSecretAlreadyRead):
-            _ = token.plaintext_token
-
-        with pytest.raises(PlaintextSecretAlreadyRead):
-            _ = token.plaintext_refresh_token
-
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_plaintext_values_only_available_immediately_after_create(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id)
@@ -132,7 +97,6 @@ class ApiTokenTest(TestCase):
         with pytest.raises(PlaintextSecretAlreadyRead):
             _ = token.plaintext_refresh_token
 
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_error_when_accessing_refresh_token_on_user_token(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
@@ -140,7 +104,6 @@ class ApiTokenTest(TestCase):
         with pytest.raises(NotSupported):
             assert token.plaintext_refresh_token is not None
 
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_user_auth_token_refresh_raises_error(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
@@ -148,14 +111,12 @@ class ApiTokenTest(TestCase):
         with pytest.raises(NotSupported):
             token.refresh()
 
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_user_auth_token_sha256_hash(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
         expected_hash = hashlib.sha256(token.plaintext_token.encode()).hexdigest()
         assert expected_hash == token.hashed_token
 
-    @override_options({"apitoken.save-hash-on-create": True})
     def test_hash_updated_when_calling_update(self):
         user = self.create_user()
         token = ApiToken.objects.create(user_id=user.id)
@@ -173,6 +134,57 @@ class ApiTokenTest(TestCase):
 
         assert token.token_last_characters == "1234"
         assert token.hashed_token == new_token_expected_hash
+
+    def test_default_string_serialization(self):
+        user = self.create_user()
+        token = ApiToken.objects.create(user_id=user.id)
+
+        assert f"{token} is cool" == f"token_id={token.id} is cool"
+
+    def test_replica_string_serialization(self):
+        user = self.create_user()
+        token = ApiToken.objects.create(user_id=user.id)
+        with assume_test_silo_mode(SiloMode.REGION):
+            replica = ApiTokenReplica.objects.get(apitoken_id=token.id)
+            assert (
+                f"{replica} is swug"
+                == f"replica_token_id={replica.id}, token_id={token.id} is swug"
+            )
+
+    def test_delete_token_removes_replica(self):
+        user = self.create_user()
+
+        with outbox_runner():
+            token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
+            token.save()
+
+        # Verify replica exists
+        with assume_test_silo_mode(SiloMode.REGION):
+            assert ApiTokenReplica.objects.filter(apitoken_id=token.id).exists()
+
+        # Delete token and verify replica is removed
+        with outbox_runner():
+            token.delete()
+
+        with assume_test_silo_mode(SiloMode.REGION):
+            assert not ApiTokenReplica.objects.filter(apitoken_id=token.id).exists()
+
+    @mock.patch(
+        "sentry.hybridcloud.services.replica.region_replica_service.delete_replicated_api_token"
+    )
+    def test_handle_async_deletion_called(self, mock_delete_replica):
+        user = self.create_user()
+        token = ApiToken.objects.create(user_id=user.id, token_type=AuthTokenType.USER)
+        token_id = token.id
+
+        # Delete token and verify handle_async_deletion was called
+        with outbox_runner():
+            token.delete()
+
+        mock_delete_replica.assert_called_once_with(
+            apitoken_id=token_id,
+            region_name=mock.ANY,
+        )
 
 
 @control_silo_test

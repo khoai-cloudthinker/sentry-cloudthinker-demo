@@ -12,8 +12,11 @@ from django.urls import reverse
 
 from sentry import audit_log
 from sentry.constants import RESERVED_PROJECT_SLUGS, ObjectStatus
+from sentry.db.pending_deletion import build_pending_deletion_key
+from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
 from sentry.dynamic_sampling import DEFAULT_BIASES, RuleType
 from sentry.dynamic_sampling.rules.base import NEW_MODEL_THRESHOLD_IN_MINUTES
+from sentry.dynamic_sampling.types import DynamicSamplingMode
 from sentry.issues.highlights import get_highlight_preset_for_project
 from sentry.models.apitoken import ApiToken
 from sentry.models.auditlogentry import AuditLogEntry
@@ -27,7 +30,6 @@ from sentry.models.projectownership import ProjectOwnership
 from sentry.models.projectredirect import ProjectRedirect
 from sentry.models.projectteam import ProjectTeam
 from sentry.models.rule import Rule
-from sentry.models.scheduledeletion import RegionScheduledDeletion
 from sentry.silo.base import SiloMode
 from sentry.silo.safety import unguarded_write
 from sentry.slug.errors import DEFAULT_SLUG_ERROR_MESSAGE
@@ -35,72 +37,6 @@ from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import Feature, with_feature
 from sentry.testutils.outbox import outbox_runner
 from sentry.testutils.silo import assume_test_silo_mode
-
-
-def _dyn_sampling_data(multiple_uniform_rules=False, uniform_rule_last_position=True):
-    rules = [
-        {
-            "sampleRate": 0.7,
-            "type": "trace",
-            "active": True,
-            "condition": {
-                "op": "and",
-                "inner": [
-                    {"op": "eq", "name": "field1", "value": ["val"]},
-                    {"op": "glob", "name": "field1", "value": ["val"]},
-                ],
-            },
-            "id": -1,
-        },
-        {
-            "sampleRate": 0.8,
-            "type": "trace",
-            "active": True,
-            "condition": {
-                "op": "and",
-                "inner": [
-                    {"op": "eq", "name": "field1", "value": ["val"]},
-                ],
-            },
-            "id": -1,
-        },
-    ]
-    if uniform_rule_last_position:
-        rules.append(
-            {
-                "sampleRate": 0.8,
-                "type": "trace",
-                "active": True,
-                "condition": {
-                    "op": "and",
-                    "inner": [],
-                },
-                "id": -1,
-            },
-        )
-    if multiple_uniform_rules:
-        new_rule_1 = {
-            "sampleRate": 0.22,
-            "type": "trace",
-            "condition": {
-                "op": "and",
-                "inner": [],
-            },
-            "id": -1,
-        }
-        rules.insert(0, new_rule_1)
-
-    return {
-        "rules": rules,
-    }
-
-
-def _remove_ids_from_dynamic_rules(dynamic_rules):
-    if dynamic_rules.get("next_id") is not None:
-        del dynamic_rules["next_id"]
-    for rule in dynamic_rules["rules"]:
-        del rule["id"]
-    return dynamic_rules
 
 
 def first_symbol_source_id(sources_json):
@@ -256,6 +192,75 @@ class ProjectDetailsTest(APITestCase):
         assert resp.data["highlightPreset"] == expected_preset
         assert resp.data["highlightContext"] == expected_preset["context"]
         assert resp.data["highlightTags"] == expected_preset["tags"]
+
+    def test_is_dynamically_sampled_pan_rate(self):
+        # test with feature flags disabled
+        with self.feature("organizations:dynamic-sampling"):
+            with mock.patch(
+                "sentry.dynamic_sampling.rules.base.quotas.backend.get_blended_sample_rate",
+                return_value=0.5,
+            ):
+                resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+                assert resp.data["isDynamicallySampled"]
+
+            with mock.patch(
+                "sentry.dynamic_sampling.rules.base.quotas.backend.get_blended_sample_rate",
+                return_value=1.0,
+            ):
+                resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+                assert not resp.data["isDynamicallySampled"]
+
+            with mock.patch(
+                "sentry.dynamic_sampling.rules.base.quotas.backend.get_blended_sample_rate",
+                return_value=None,
+            ):
+                resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+                assert not resp.data["isDynamicallySampled"]
+
+    def test_is_dynamically_sampled(self):
+        # test with feature flags disabled
+        with self.feature(
+            {
+                "organizations:dynamic-sampling": False,
+                "organizations:dynamic-sampling-custom": False,
+            }
+        ):
+            resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+            assert not resp.data["isDynamicallySampled"]
+
+        # test with sampling_mode = organization
+        self.project.organization.update_option(
+            "sentry:sampling_mode", DynamicSamplingMode.ORGANIZATION.value
+        )
+
+        # test not sampled organization
+        self.project.organization.update_option("sentry:target_sample_rate", 1.0)
+        with self.feature("organizations:dynamic-sampling-custom"):
+            resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+            assert not resp.data["isDynamicallySampled"]
+
+        # test dynamically sampled organization
+        self.project.organization.update_option("sentry:target_sample_rate", 0.1)
+        with self.feature("organizations:dynamic-sampling-custom"):
+            resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+            assert resp.data["isDynamicallySampled"]
+
+        # test with sampling_mode = project
+        self.project.organization.update_option(
+            "sentry:sampling_mode", DynamicSamplingMode.PROJECT.value
+        )
+
+        # test with not sampled project
+        self.project.update_option("sentry:target_sample_rate", 1.0)
+        with self.feature("organizations:dynamic-sampling-custom"):
+            resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+            assert not resp.data["isDynamicallySampled"]
+
+        # test with sampled project
+        self.project.update_option("sentry:target_sample_rate", 0.1)
+        with self.feature("organizations:dynamic-sampling-custom"):
+            resp = self.get_success_response(self.project.organization.slug, self.project.slug)
+            assert resp.data["isDynamicallySampled"]
 
 
 class ProjectUpdateTestTokenAuthenticated(APITestCase):
@@ -617,6 +622,8 @@ class ProjectUpdateTest(APITestCase):
             "sentry:token": "*",
             "sentry:token_header": "*",
             "sentry:verify_ssl": False,
+            "sentry:replay_hydration_error_issues": True,
+            "sentry:toolbar_allowed_origins": "*.sentry.io\nexample.net  \nnugettrends.com",
             "sentry:replay_rage_click_issues": True,
             "sentry:feedback_user_report_notifications": True,
             "sentry:feedback_ai_spam_detection": True,
@@ -733,6 +740,12 @@ class ProjectUpdateTest(APITestCase):
                 event=audit_log.get_event_id("PROJECT_EDIT"),
             ).exists()
         assert project.get_option("feedback:branding") == "0"
+        assert project.get_option("sentry:replay_hydration_error_issues") is True
+        assert project.get_option("sentry:toolbar_allowed_origins") == [
+            "*.sentry.io",
+            "example.net",
+            "nugettrends.com",
+        ]
         assert project.get_option("sentry:replay_rage_click_issues") is True
         assert project.get_option("sentry:feedback_user_report_notifications") is True
         assert project.get_option("sentry:feedback_ai_spam_detection") is True
@@ -745,55 +758,6 @@ class ProjectUpdateTest(APITestCase):
         assert project.get_option("filters:react-hydration-errors", "1")
         assert project.get_option("filters:chunk-load-error", "1")
 
-    def test_custom_metrics_cardinality_limit(self):
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=1000,
-        )
-        assert self.project.get_option("relay.cardinality-limiter.limits") == [
-            {
-                "limit": {
-                    "id": "project-override-custom",
-                    "window": {"windowSeconds": 3600, "granularitySeconds": 600},
-                    "limit": 1000,
-                    "namespace": "custom",
-                    "scope": "name",
-                }
-            }
-        ]
-        assert resp.data["relayCustomMetricCardinalityLimit"] == 1000
-
-    def test_custom_metrics_cardinality_limit_invalid_text(self):
-        resp = self.get_error_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit="text",
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] == ["A valid integer is required."]
-
-    def test_custom_metrics_cardinality_limit_invalid_negative_number(self):
-        resp = self.get_error_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=-1000,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] == [
-            "Cardinality limit must be a non-negative integer."
-        ]
-
-    def test_custom_metrics_cardinality_limit_accepts_none(self):
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=None,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] is None
-
-    def test_custom_metrics_cardinality_limit_gets_deleted_when_receiving_none(self):
         self.project.update_option(
             "relay.cardinality-limiter.limits",
             [
@@ -808,13 +772,6 @@ class ProjectUpdateTest(APITestCase):
                 }
             ],
         )
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=None,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limits", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] is None
 
     def test_bookmarks(self):
         self.get_success_response(self.org_slug, self.proj_slug, isBookmarked="false")
@@ -920,39 +877,42 @@ class ProjectUpdateTest(APITestCase):
         ]
 
     def test_highlight_tags(self):
-        # Default with or without flag, ignore update attempt
+        # Unrelated change returns presets
+        resp = self.get_success_response(self.org_slug, self.proj_slug)
+        assert self.project.get_option("sentry:highlight_tags") is None
+        preset = get_highlight_preset_for_project(self.project)
+        assert resp.data["highlightTags"] == preset["tags"]
+        assert resp.data["highlightPreset"] == preset
+
+        # Set to custom
         highlight_tags = ["bears", "beets", "battlestar_galactica"]
         resp = self.get_success_response(
             self.org_slug,
             self.proj_slug,
             highlightTags=highlight_tags,
         )
-        assert self.project.get_option("sentry:highlight_tags") is None
+        assert self.project.get_option("sentry:highlight_tags") == highlight_tags
+        assert resp.data["highlightTags"] == highlight_tags
 
-        preset = get_highlight_preset_for_project(self.project)
-        assert resp.data["highlightTags"] == preset["tags"]
-
-        with self.feature("organizations:event-tags-tree-ui"):
-            # Set to custom
-            resp = self.get_success_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightTags=highlight_tags,
-            )
-            assert self.project.get_option("sentry:highlight_tags") == highlight_tags
-            assert resp.data["highlightTags"] == highlight_tags
-
-            # Set to empty
-            resp = self.get_success_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightTags=[],
-            )
-            assert self.project.get_option("sentry:highlight_tags") == []
-            assert resp.data["highlightTags"] == []
+        # Set to empty
+        resp = self.get_success_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightTags=[],
+        )
+        assert self.project.get_option("sentry:highlight_tags") == []
+        assert resp.data["highlightTags"] == []
+        assert resp.data["highlightPreset"] == preset
 
     def test_highlight_context(self):
-        # Default with or without flag, ignore update attempt
+        # Unrelated change returns presets
+        resp = self.get_success_response(self.org_slug, self.proj_slug)
+        preset = get_highlight_preset_for_project(self.project)
+        assert self.project.get_option("sentry:highlight_context") is None
+        assert resp.data["highlightContext"] == preset["context"]
+        assert resp.data["highlightPreset"] == preset
+
+        # Set to custom
         highlight_context_type = "bird-words"
         highlight_context = {highlight_context_type: ["red", "robin", "blue", "jay", "red", "blue"]}
         resp = self.get_success_response(
@@ -960,58 +920,54 @@ class ProjectUpdateTest(APITestCase):
             self.proj_slug,
             highlightContext=highlight_context,
         )
-        assert self.project.get_option("sentry:highlight_context") is None
+        option_result = self.project.get_option("sentry:highlight_context")
+        resp_result = resp.data["highlightContext"]
+        for highlight_context_key in highlight_context[highlight_context_type]:
+            assert highlight_context_key in option_result[highlight_context_type]
+            assert highlight_context_key in resp_result[highlight_context_type]
 
-        preset = get_highlight_preset_for_project(self.project)
-        assert resp.data["highlightContext"] == preset["context"]
+        # Filters duplicates
+        assert (
+            len(option_result[highlight_context_type])
+            == len(resp_result[highlight_context_type])
+            == 4
+        )
 
-        with self.feature("organizations:event-tags-tree-ui"):
-            # Set to custom
-            resp = self.get_success_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightContext=highlight_context,
-            )
-            option_result = self.project.get_option("sentry:highlight_context")
-            resp_result = resp.data["highlightContext"]
-            for highlight_context_key in highlight_context[highlight_context_type]:
-                assert highlight_context_key in option_result[highlight_context_type]
-                assert highlight_context_key in resp_result[highlight_context_type]
-            # Filters duplicates
-            assert (
-                len(option_result[highlight_context_type])
-                == len(resp_result[highlight_context_type])
-                == 4
-            )
+        # Set to empty
+        resp = self.get_success_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightContext={},
+        )
+        assert self.project.get_option("sentry:highlight_context") == {}
+        assert resp.data["highlightContext"] == {}
+        assert resp.data["highlightPreset"] == preset
 
-            # Set to empty
-            resp = self.get_success_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightContext={},
-            )
-            assert self.project.get_option("sentry:highlight_context") == {}
-            assert resp.data["highlightContext"] == {}
-
-            # Checking validation
-            resp = self.get_error_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightContext=["bird-words", ["red", "blue"]],
-            )
-            assert "Expected a dictionary" in resp.data["highlightContext"][0]
-            resp = self.get_error_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightContext={"": ["empty", "context", "type"]},
-            )
-            assert "Key '' is invalid" in resp.data["highlightContext"][0]
-            resp = self.get_error_response(
-                self.org_slug,
-                self.proj_slug,
-                highlightContext={"bird-words": ["invalid", 123, "integer"]},
-            )
-            assert "must be a list of strings" in resp.data["highlightContext"][0]
+        # Checking validation
+        resp = self.get_error_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightContext=["bird-words", ["red", "blue"]],
+        )
+        assert "Expected a dictionary" in resp.data["highlightContext"][0]
+        resp = self.get_error_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightContext={"": ["empty", "context", "type"]},
+        )
+        assert "Key '' is invalid" in resp.data["highlightContext"][0]
+        resp = self.get_error_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightContext={"! {} #$%$?": ["empty", "context", "type"]},
+        )
+        assert "Key '! {} #$%$?' is invalid" in resp.data["highlightContext"][0]
+        resp = self.get_error_response(
+            self.org_slug,
+            self.proj_slug,
+            highlightContext={"bird-words": ["invalid", 123, "integer"]},
+        )
+        assert "must be a list of strings" in resp.data["highlightContext"][0]
 
     def test_store_crash_reports(self):
         resp = self.get_success_response(self.org_slug, self.proj_slug, storeCrashReports=10)
@@ -1025,6 +981,11 @@ class ProjectUpdateTest(APITestCase):
         resp = self.get_error_response(self.org_slug, self.proj_slug, status_code=400, **data)
         assert self.project.get_option("sentry:store_crash_reports") is None
         assert b"storeCrashReports" in resp.content
+
+    def test_store_crash_reports_inherit_organization_settings(self):
+        resp = self.get_success_response(self.org_slug, self.proj_slug, storeCrashReports=None)
+        assert self.project.get_option("sentry:store_crash_reports") is None
+        assert resp.data["storeCrashReports"] is None
 
     def test_react_hydration_errors(self):
         options = {"filters:react-hydration-errors": False}
@@ -1136,32 +1097,6 @@ class ProjectUpdateTest(APITestCase):
         assert self.project.get_option("digests:mail:minimum_delay") == min_delay
         assert self.project.get_option("digests:mail:maximum_delay") == max_delay
 
-    def test_cap_secondary_grouping_expiry(self):
-        now = time()
-
-        response = self.get_response(self.org_slug, self.proj_slug, secondaryGroupingExpiry=0)
-        assert response.status_code == 400
-
-        expiry = int(now + 3600 * 24 * 1)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        assert response.data["secondaryGroupingExpiry"] == expiry
-
-        expiry = int(now + 3600 * 24 * 89)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        assert response.data["secondaryGroupingExpiry"] == expiry
-
-        # Larger timestamps are capped to 91 days:
-        expiry = int(now + 3600 * 24 * 365)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        expiry = response.data["secondaryGroupingExpiry"]
-        assert (now + 3600 * 24 * 90) < expiry < (now + 3600 * 24 * 92)
-
     @mock.patch("sentry.api.base.create_audit_entry")
     def test_redacted_symbol_source_secrets(self, create_audit_entry):
         with Feature(
@@ -1173,7 +1108,7 @@ class ProjectUpdateTest(APITestCase):
                 "layout": {
                     "type": "native",
                 },
-                "filetypes": ["pe"],
+                "filters": {"filetypes": ["pe"]},
                 "type": "http",
                 "url": "http://honk.beep",
                 "username": "honkhonk",
@@ -1226,7 +1161,7 @@ class ProjectUpdateTest(APITestCase):
                 "layout": {
                     "type": "native",
                 },
-                "filetypes": ["pe"],
+                "filters": {"filetypes": ["pe"]},
                 "type": "http",
                 "url": "http://honk.beep",
                 "username": "honkhonk",
@@ -1261,7 +1196,7 @@ class ProjectUpdateTest(APITestCase):
             "layout": {
                 "type": "native",
             },
-            "filetypes": ["pe"],
+            "filters": {"filetypes": ["pe"]},
             "type": "http",
             "url": "http://honk.beep",
             "username": "honkhonk",
@@ -1274,7 +1209,7 @@ class ProjectUpdateTest(APITestCase):
             "layout": {
                 "type": "native",
             },
-            "filetypes": ["pe"],
+            "filters": {"filetypes": ["pe"]},
             "type": "http",
             "url": "http://honk.beep",
             "username": "honkhonk",
@@ -1309,6 +1244,58 @@ class ProjectUpdateTest(APITestCase):
 
             assert resp.status_code == 200
             assert project.get_option("sentry:symbol_sources", orjson.dumps([source1]).decode())
+
+    @with_feature({"organizations:dynamic-sampling-custom": False})
+    def test_target_sample_rate_without_feature(self):
+        self.project.update_option("sentry:target_sample_rate", 1.0)
+        self.get_error_response(
+            self.org_slug, self.proj_slug, targetSampleRate=0.1, status_code=400
+        )
+        assert self.project.get_option("sentry:target_sample_rate") == 1.0
+
+    @with_feature({"organizations:dynamic-sampling-custom": True})
+    def test_target_sample_rate_automatic_mode(self):
+        self.project.update_option("sentry:target_sample_rate", 1.0)
+        # automatic mode is called "organization" in code
+        self.organization.update_option(
+            "sentry:sampling_mode", DynamicSamplingMode.ORGANIZATION.value
+        )
+        self.get_error_response(
+            self.org_slug, self.proj_slug, targetSampleRate=0.1, status_code=400
+        )
+        assert self.project.get_option("sentry:target_sample_rate") == 1.0
+
+    @with_feature({"organizations:dynamic-sampling-custom": True})
+    def test_target_sample_rate_invalid(self):
+        self.project.update_option("sentry:target_sample_rate", 1.0)
+        self.organization.update_option("sentry:sampling_mode", DynamicSamplingMode.PROJECT.value)
+        self.get_error_response(
+            self.org_slug, self.proj_slug, targetSampleRate=2.0, status_code=400
+        )
+        assert self.project.get_option("sentry:target_sample_rate") == 1.0
+
+    @with_feature({"organizations:dynamic-sampling-custom": True})
+    def test_target_sample_rate(self):
+        self.project.update_option("sentry:target_sample_rate", 1.0)
+        self.organization.update_option("sentry:sampling_mode", DynamicSamplingMode.PROJECT.value)
+        self.get_success_response(self.org_slug, self.proj_slug, targetSampleRate=0.1)
+        assert self.project.get_option("sentry:target_sample_rate") == 0.1
+
+    def test_no_setting_grouping_configs(self):
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, groupingConfig="some config", status_code=400
+        )
+        assert "Grouping config cannot be manually set" in response.text
+
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, secondaryGroupingConfig="another config", status_code=400
+        )
+        assert "Secondary grouping config cannot be manually set" in response.text
+
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, secondaryGroupingExpiry=12311121, status_code=400
+        )
+        assert "Secondary grouping expiry cannot be manually set" in response.text
 
 
 class CopyProjectSettingsTest(APITestCase):
@@ -1387,7 +1374,7 @@ class CopyProjectSettingsTest(APITestCase):
         # default rule
         rules = Rule.objects.filter(project_id=project.id)
         assert len(rules) == 1
-        assert rules[0].label == "Send a notification for new issues"
+        assert rules[0].label == "Send a notification for high priority issues"
 
     def test_simple(self):
         project = self.create_project()
@@ -1517,7 +1504,7 @@ class ProjectDeleteTest(APITestCase):
         super().setUp()
         self.login_as(user=self.user)
 
-    @mock.patch("sentry.db.mixin.uuid4")
+    @mock.patch("sentry.db.pending_deletion.uuid4")
     def _delete_project_and_assert_deleted(self, mock_uuid4_mixin):
         mock_uuid4_mixin.return_value = self.get_mock_uuid()
 
@@ -1530,12 +1517,12 @@ class ProjectDeleteTest(APITestCase):
             model_name="Project", object_id=self.project.id
         ).exists()
 
-        deleted_project = Project.objects.get(id=self.project.id)
-        assert deleted_project.status == ObjectStatus.PENDING_DELETION
-        assert deleted_project.slug == "abc123"
+        project = Project.objects.get(id=self.project.id)
+        assert project.status == ObjectStatus.PENDING_DELETION
+        assert project.slug == "abc123"
         assert OrganizationOption.objects.filter(
-            organization_id=deleted_project.organization_id,
-            key=deleted_project.build_pending_deletion_key(),
+            organization_id=project.organization_id,
+            key=build_pending_deletion_key(project),
         ).exists()
         deleted_project = DeletedProject.objects.get(slug=self.project.slug)
         self.assert_valid_deleted_log(deleted_project, self.project)
@@ -1564,6 +1551,16 @@ class ProjectDeleteTest(APITestCase):
         assert not RegionScheduledDeletion.objects.filter(
             model_name="Project", object_id=self.project.id
         ).exists()
+
+    @mock.patch(
+        "sentry.tasks.delete_seer_grouping_records.call_seer_delete_project_grouping_records.apply_async"
+    )
+    def test_delete_project_and_delete_grouping_records(
+        self, mock_call_seer_delete_project_grouping_records
+    ):
+        self.project.update_option("sentry:similarity_backfill_completed", int(time()))
+        self._delete_project_and_assert_deleted()
+        mock_call_seer_delete_project_grouping_records.assert_called_with(args=[self.project.id])
 
 
 class TestProjectDetailsDynamicSamplingBase(APITestCase, ABC):
@@ -1876,3 +1873,253 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
             assert response.json()["dynamicSamplingBiases"][0]["non_field_errors"] == [
                 "Error: Only 'id' and 'active' fields are allowed for bias."
             ]
+
+    @with_feature(
+        {
+            "organizations:dynamic-sampling-minimum-sample-rate": True,
+            "organizations:dynamic-sampling-custom": True,
+        }
+    )
+    def test_dynamic_sampling_minimum_sample_rate_with_feature(self):
+        """Test setting and getting dynamicSamplingMinimumSampleRate with feature flag enabled"""
+        # Test setting to True
+        response = self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=True,
+        )
+        assert response.data["dynamicSamplingMinimumSampleRate"] is True
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+        # Test getting the field after setting it
+        get_response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "dynamicSamplingMinimumSampleRate" in get_response.data
+        assert get_response.data["dynamicSamplingMinimumSampleRate"] is True
+
+        # Test setting to False
+        response = self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=False,
+        )
+        assert response.data["dynamicSamplingMinimumSampleRate"] is False
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is False
+
+        # Test getting the field after setting it to False
+        get_response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "dynamicSamplingMinimumSampleRate" in get_response.data
+        assert get_response.data["dynamicSamplingMinimumSampleRate"] is False
+
+    def test_dynamic_sampling_minimum_sample_rate_without_feature(self):
+        """Test setting and getting dynamicSamplingMinimumSampleRate without feature flag"""
+        # Test setting the field without feature flag - should fail
+        self.get_error_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=True,
+            status_code=400,
+        )
+
+        # Test that the field is not present in GET response without feature flag
+        get_response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert not get_response.data["dynamicSamplingMinimumSampleRate"]
+
+    @with_feature(
+        {
+            "organizations:dynamic-sampling-minimum-sample-rate": True,
+            "organizations:dynamic-sampling-custom": True,
+        }
+    )
+    def test_dynamic_sampling_minimum_sample_rate_validation(self):
+        """Test validation of dynamicSamplingMinimumSampleRate parameter types"""
+        # Ensure initial state is False
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is False
+
+        # Test with valid boolean value
+        response = self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=True,
+        )
+        assert response.data["dynamicSamplingMinimumSampleRate"] is True
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+        # Test with valid string value
+        response = self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate="true",
+        )
+        assert response.data["dynamicSamplingMinimumSampleRate"] is True
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+        # Test with valid number value
+        response = self.get_success_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=1,
+        )
+        assert response.data["dynamicSamplingMinimumSampleRate"] is True
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+        # Test with invalid float value
+        response = self.get_error_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=0.5,
+            status_code=400,
+        )
+        assert "Must be a valid boolean." in response.data["dynamicSamplingMinimumSampleRate"][0]
+        # Ensure the project option wasn't changed by invalid request
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+        # Test with null/None value
+        response = self.get_error_response(
+            self.organization.slug,
+            self.project.slug,
+            method="put",
+            dynamicSamplingMinimumSampleRate=None,
+            status_code=400,
+        )
+        assert "This field may not be null." in response.data["dynamicSamplingMinimumSampleRate"][0]
+        # Ensure the project option wasn't changed by invalid request
+        assert self.project.get_option("sentry:dynamic_sampling_minimum_sample_rate") is True
+
+    @with_feature("organizations:tempest-access")
+    def test_put_tempest_fetch_screenshots(self):
+        # assert default value is False, and that put request updates the value
+        assert self.project.get_option("sentry:tempest_fetch_screenshots") is False
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchScreenshots=True
+        )
+        assert response.data["tempestFetchScreenshots"] is True
+        assert self.project.get_option("sentry:tempest_fetch_screenshots") is True
+
+    def test_put_tempest_fetch_screenshots_without_feature_flag(self):
+        self.get_error_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchScreenshots=True
+        )
+
+    @with_feature("organizations:tempest-access")
+    def test_get_tempest_fetch_screenshots_options(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchScreenshots" in response.data
+        assert response.data["tempestFetchScreenshots"] is False
+
+    def test_get_tempest_fetch_screenshots_options_without_feature_flag(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchScreenshots" not in response.data
+
+    @with_feature("organizations:tempest-access")
+    def test_put_tempest_fetch_dumps(self):
+        # assert default value is False, and that put request updates the value
+        assert self.project.get_option("sentry:tempest_fetch_dumps") is False
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchDumps=True
+        )
+        assert response.data["tempestFetchDumps"] is True
+        assert self.project.get_option("sentry:tempest_fetch_dumps") is True
+
+    def test_put_tempest_fetch_dumps_without_feature_flag(self):
+        self.get_error_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchDumps=True
+        )
+
+    @with_feature("organizations:tempest-access")
+    def test_get_tempest_fetch_dumps_options(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchDumps" in response.data
+        assert response.data["tempestFetchDumps"] is False
+
+    def test_get_tempest_fetch_dumps_options_without_feature_flag(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchDumps" not in response.data
+
+    def test_autofix_automation_tuning(self):
+        # Test without feature flag - should fail
+        resp = self.get_error_response(
+            self.org_slug, self.proj_slug, autofixAutomationTuning="low", status_code=400
+        )
+        assert (
+            "trigger-autofix-on-issue-summary feature enabled"
+            in resp.data["autofixAutomationTuning"][0]
+        )
+        assert self.project.get_option("sentry:autofix_automation_tuning") == "off"  # default
+
+        # Test with feature flag but invalid value - should fail
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_error_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="invalid", status_code=400
+            )
+            assert '"invalid" is not a valid choice.' in resp.data["autofixAutomationTuning"][0]
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "off"  # default
+
+            # Test with feature flag and valid value - should succeed
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="medium"
+            )
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "medium"
+            assert resp.data["autofixAutomationTuning"] == "medium"
+
+            # Test setting back to off
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="off"
+            )
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "off"
+            assert resp.data["autofixAutomationTuning"] == "off"
+
+    def test_seer_scanner_automation(self):
+        # Test without feature flag - should fail
+        resp = self.get_error_response(
+            self.org_slug, self.proj_slug, seerScannerAutomation=False, status_code=400
+        )
+        assert (
+            "trigger-autofix-on-issue-summary feature enabled"
+            in resp.data["seerScannerAutomation"][0]
+        )
+        assert self.project.get_option("sentry:seer_scanner_automation") is False  # default
+
+        # Test with feature flag but invalid value - should fail
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_error_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation="invalid", status_code=400
+            )
+            assert "Must be a valid boolean." in resp.data["seerScannerAutomation"][0]
+            assert self.project.get_option("sentry:seer_scanner_automation") is False  # default
+
+        # Test with feature flag and valid value - should succeed
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation=True
+            )
+            assert self.project.get_option("sentry:seer_scanner_automation") is True
+            assert resp.data["seerScannerAutomation"] is True
+
+        # Test setting back to off
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation=False
+            )
+            assert self.project.get_option("sentry:seer_scanner_automation") is False
+            assert resp.data["seerScannerAutomation"] is False

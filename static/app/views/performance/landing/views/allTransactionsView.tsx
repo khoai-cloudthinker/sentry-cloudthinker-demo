@@ -1,16 +1,21 @@
+import {useTheme} from '@emotion/react';
+
 import {canUseMetricsData} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {usePageAlert} from 'sentry/utils/performance/contexts/pageAlert';
 import {PerformanceDisplayProvider} from 'sentry/utils/performance/contexts/performanceDisplayContext';
 import useOrganization from 'sentry/utils/useOrganization';
-
-import Table from '../../table';
-import {ProjectPerformanceType} from '../../utils';
-import {DoubleChartRow, TripleChartRow} from '../widgets/components/widgetChartRow';
-import {PerformanceWidgetSetting} from '../widgets/widgetDefinitions';
+import {
+  DoubleChartRow,
+  TripleChartRow,
+} from 'sentry/views/performance/landing/widgets/components/widgetChartRow';
+import {PerformanceWidgetSetting} from 'sentry/views/performance/landing/widgets/widgetDefinitions';
+import Table from 'sentry/views/performance/table';
+import {ProjectPerformanceType} from 'sentry/views/performance/utils';
 
 import type {BasePerformanceViewProps} from './types';
 
 export function AllTransactionsView(props: BasePerformanceViewProps) {
+  const theme = useTheme();
   const {setPageError} = usePageAlert();
   const doubleChartRowCharts: PerformanceWidgetSetting[] = [];
   const organization = useOrganization();
@@ -45,17 +50,15 @@ export function AllTransactionsView(props: BasePerformanceViewProps) {
     props.organization.features.includes('performance-new-trends') &&
     canUseMetricsData(props.organization)
   ) {
-    if (props.organization.features.includes('spans-first-ui')) {
+    if (props.organization.features.includes('insights-initial-modules')) {
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_RELATED_ISSUES);
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_CHANGED);
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_TIME_CONSUMING_DOMAINS);
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_TIME_SPENT_DB_QUERIES);
+      doubleChartRowCharts.unshift(PerformanceWidgetSetting.OVERALL_PERFORMANCE_SCORE);
     } else {
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_CHANGED);
       doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_RELATED_ISSUES);
-    }
-    if (props.organization.features.includes('starfish-browser-webvitals')) {
-      doubleChartRowCharts.unshift(PerformanceWidgetSetting.OVERALL_PERFORMANCE_SCORE);
     }
   } else {
     doubleChartRowCharts.unshift(PerformanceWidgetSetting.MOST_REGRESSED);
@@ -67,7 +70,7 @@ export function AllTransactionsView(props: BasePerformanceViewProps) {
       <div data-test-id="all-transactions-view">
         <DoubleChartRow {...props} allowedCharts={doubleChartRowCharts} />
         <TripleChartRow {...props} allowedCharts={allowedCharts} />
-        <Table {...props} setError={setPageError} />
+        <Table {...props} setError={setPageError} theme={theme} />
       </div>
     </PerformanceDisplayProvider>
   );

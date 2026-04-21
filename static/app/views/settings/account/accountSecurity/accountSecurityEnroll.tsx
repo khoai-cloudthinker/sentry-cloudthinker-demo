@@ -1,5 +1,3 @@
-import {Fragment} from 'react';
-import type {WithRouterProps} from 'react-router';
 import styled from '@emotion/styled';
 import {QRCodeCanvas} from 'qrcode.react';
 
@@ -13,10 +11,10 @@ import {
   fetchOrganizationByMember,
   fetchOrganizations,
 } from 'sentry/actionCreators/organizations';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
-import CircleIndicator from 'sentry/components/circleIndicator';
+import {Alert} from 'sentry/components/core/alert';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import DeprecatedAsyncComponent from 'sentry/components/deprecatedAsyncComponent';
 import FieldGroup from 'sentry/components/forms/fieldGroup';
 import type {FormProps} from 'sentry/components/forms/form';
 import Form from 'sentry/components/forms/form';
@@ -24,20 +22,23 @@ import JsonForm from 'sentry/components/forms/jsonForm';
 import FormModel from 'sentry/components/forms/model';
 import type {FieldObject} from 'sentry/components/forms/types';
 import PanelItem from 'sentry/components/panels/panelItem';
+import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import TextCopyInput from 'sentry/components/textCopyInput';
-import U2fsign from 'sentry/components/u2f/u2fsign';
+import {WebAuthnEnroll} from 'sentry/components/webAuthn/webAuthnEnroll';
 import {t} from 'sentry/locale';
 import OrganizationsStore from 'sentry/stores/organizationsStore';
 import {space} from 'sentry/styles/space';
-import type {Authenticator} from 'sentry/types';
+import type {Authenticator} from 'sentry/types/auth';
+import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
 import {generateOrgSlugUrl} from 'sentry/utils';
 import getPendingInvite from 'sentry/utils/getPendingInvite';
 // eslint-disable-next-line no-restricted-imports
 import withSentryRouter from 'sentry/utils/withSentryRouter';
-import DeprecatedAsyncView from 'sentry/views/deprecatedAsyncView';
 import RemoveConfirm from 'sentry/views/settings/account/accountSecurity/components/removeConfirm';
 import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
 import TextBlock from 'sentry/views/settings/components/text/textBlock';
+
+import {AuthenticatorHeader} from './components/authenticatorHeader';
 
 type GetFieldsOpts = {
   authenticator: Authenticator;
@@ -49,10 +50,6 @@ type GetFieldsOpts = {
    * Callback to reset SMS 2fa enrollment
    */
   onSmsReset: () => void;
-  /**
-   * Callback when u2f device is activated
-   */
-  onU2fTap: React.ComponentProps<typeof U2fsign>['onTap'];
   /**
    * Flag to track if we are currently sending the otp code
    */
@@ -67,7 +64,6 @@ const getFields = ({
   hasSentCode,
   sendingCode,
   onSmsReset,
-  onU2fTap,
 }: GetFieldsOpts): null | FieldObject[] => {
   const {form} = authenticator;
 
@@ -87,7 +83,11 @@ const getFields = ({
         </CodeContainer>
       ),
       () => (
-        <FieldGroup key="secret" label={t('Authenticator secret')}>
+        <FieldGroup
+          flexibleControlStateSize
+          key="secret"
+          label={t('Authenticator secret')}
+        >
           <TextCopyInput>{authenticator.secret ?? ''}</TextCopyInput>
         </FieldGroup>
       ),
@@ -107,8 +107,8 @@ const getFields = ({
   if (authenticator.id === 'sms') {
     // Ideally we would have greater flexibility when rendering footer
     return [
-      {...form[0], disabled: sendingCode || hasSentCode},
-      ...(hasSentCode ? [{...form[1], required: true}] : []),
+      {...form[0]!, disabled: sendingCode || hasSentCode},
+      ...(hasSentCode ? [{...form[1]!, required: true}] : []),
       () => (
         <Actions key="sms-footer">
           <ButtonBar gap={1}>
@@ -126,15 +126,14 @@ const getFields = ({
   if (authenticator.id === 'u2f') {
     const deviceNameField = form.find(({name}) => name === 'deviceName')!;
     return [
+      () => <WebAuthnEnroll challengeData={authenticator.challenge} />,
       deviceNameField,
       () => (
-        <U2fsign
-          key="u2f-enroll"
-          style={{marginBottom: 0}}
-          challengeData={authenticator.challenge}
-          displayMode="enroll"
-          onTap={onU2fTap}
-        />
+        <Actions key="confirm">
+          <Button priority="primary" type="submit">
+            {t('Confirm')}
+          </Button>
+        </Actions>
       ),
     ];
   }
@@ -142,9 +141,9 @@ const getFields = ({
   return null;
 };
 
-type Props = DeprecatedAsyncView['props'] & WithRouterProps<{authId: string}, {}> & {};
+type Props = DeprecatedAsyncComponent['props'] & WithRouterProps<{authId: string}>;
 
-type State = DeprecatedAsyncView['state'] & {
+type State = DeprecatedAsyncComponent['state'] & {
   authenticator: Authenticator | null;
   hasSentCode: boolean;
   sendingCode: boolean;
@@ -155,12 +154,8 @@ type PendingInvite = ReturnType<typeof getPendingInvite>;
 /**
  * Renders necessary forms in order to enroll user in 2fa
  */
-class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
+class AccountSecurityEnroll extends DeprecatedAsyncComponent<Props, State> {
   formModel = new FormModel();
-
-  getTitle() {
-    return t('Security');
-  }
 
   getDefaultState() {
     return {...super.getDefaultState(), hasSentCode: false};
@@ -174,7 +169,7 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
     return `${this.authenticatorEndpoint}enroll/`;
   }
 
-  getEndpoints(): ReturnType<DeprecatedAsyncView['getEndpoints']> {
+  getEndpoints(): ReturnType<DeprecatedAsyncComponent['getEndpoints']> {
     const errorHandler = (err: any) => {
       const alreadyEnrolled =
         err &&
@@ -229,10 +224,10 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
     // Only show loading when submitting OTP
     this.setState({sendingCode: !hasSentCode});
 
-    if (!hasSentCode) {
-      addLoadingMessage(t('Sending code to %s...', data.phone));
-    } else {
+    if (hasSentCode) {
       addLoadingMessage(t('Verifying OTP...'));
+    } else {
+      addLoadingMessage(t('Sending code to %s...', data.phone));
     }
 
     try {
@@ -255,30 +250,14 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
       return;
     }
 
-    if (!hasSentCode) {
+    if (hasSentCode) {
+      // OTP was accepted and SMS was added as a 2fa method
+      this.handleEnrollSuccess();
+    } else {
       // Just successfully finished sending OTP to user
       this.setState({hasSentCode: true, sendingCode: false});
       addSuccessMessage(t('Sent code to %s', data.phone));
-    } else {
-      // OTP was accepted and SMS was added as a 2fa method
-      this.handleEnrollSuccess();
     }
-  };
-
-  // Handle u2f device tap
-  handleU2fTap = async (tapData: any) => {
-    const data = {deviceName: this.formModel.getValue('deviceName'), ...tapData};
-
-    this.setState({loading: true});
-
-    try {
-      await this.api.requestPromise(this.enrollEndpoint, {data});
-    } catch (err) {
-      this.handleEnrollError();
-      return;
-    }
-
-    this.handleEnrollSuccess();
   };
 
   // Currently only TOTP uses this
@@ -288,7 +267,7 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
     }
 
     const data = {
-      ...(dataModel ?? {}),
+      ...dataModel,
       secret: this.state.authenticator.secret,
     };
 
@@ -296,6 +275,20 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
 
     try {
       await this.api.requestPromise(this.enrollEndpoint, {method: 'POST', data});
+    } catch (err) {
+      this.handleEnrollError();
+      return;
+    }
+
+    this.handleEnrollSuccess();
+  };
+
+  // Handle webAuthn
+  handleWebAuthn = async (dataModel: any) => {
+    this.setState({loading: true});
+
+    try {
+      await this.api.requestPromise(this.enrollEndpoint, {data: dataModel});
     } catch (err) {
       this.handleEnrollError();
       return;
@@ -313,6 +306,10 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
     }
     if (id === 'sms') {
       this.handleSmsSubmit(data);
+      return;
+    }
+    if (id === 'u2f') {
+      this.handleWebAuthn(data);
       return;
     }
   };
@@ -361,7 +358,7 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
       return org.links.organizationUrl === new URL(window.location.href).origin;
     });
     if (!isAlreadyInOrgSubDomain) {
-      window.location.assign(generateOrgSlugUrl(orgs[0].slug));
+      window.location.assign(generateOrgSlugUrl(orgs[0]!.slug));
     }
   }
 
@@ -375,7 +372,7 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
   handleRemove = async () => {
     const {authenticator} = this.state;
 
-    if (!authenticator || !authenticator.authId) {
+    if (!authenticator?.authId) {
       return;
     }
 
@@ -404,7 +401,6 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
       hasSentCode,
       sendingCode,
       onSmsReset: this.handleSmsReset,
-      onU2fTap: this.handleU2fTap,
     });
 
     // Attempt to extract `defaultValue` from server generated form fields
@@ -416,9 +412,10 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
           )
           .map(field => [
             field.name,
-            typeof field !== 'function' ? field.defaultValue : '',
+            typeof field === 'function' ? '' : field.defaultValue,
           ])
           .reduce((acc, [name, value]) => {
+            // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
             acc[name] = value;
             return acc;
           }, {})
@@ -427,23 +424,9 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
     const isActive = authenticator.isEnrolled || authenticator.status === 'rotation';
 
     return (
-      <Fragment>
+      <SentryDocumentTitle title={t('Security')}>
         <SettingsPageHeader
-          title={
-            <Fragment>
-              <span>{authenticator.name}</span>
-              <CircleIndicator
-                role="status"
-                aria-label={
-                  isActive
-                    ? t('Authentication Method Active')
-                    : t('Authentication Method Inactive')
-                }
-                enabled={isActive}
-                css={{marginLeft: 6}}
-              />
-            </Fragment>
-          }
+          title={<AuthenticatorHeader name={authenticator.name} isActive={isActive} />}
           action={
             authenticator.isEnrolled &&
             authenticator.removeButton && (
@@ -457,9 +440,11 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
         <TextBlock>{authenticator.description}</TextBlock>
 
         {authenticator.rotationWarning && authenticator.status === 'rotation' && (
-          <Alert type="warning" showIcon>
-            {authenticator.rotationWarning}
-          </Alert>
+          <Alert.Container>
+            <Alert type="warning" showIcon>
+              {authenticator.rotationWarning}
+            </Alert>
+          </Alert.Container>
         )}
 
         {!!authenticator.form?.length && (
@@ -474,7 +459,7 @@ class AccountSecurityEnroll extends DeprecatedAsyncView<Props, State> {
             <JsonForm forms={[{title: 'Configuration', fields: fields ?? []}]} />
           </Form>
         )}
-      </Fragment>
+      </SentryDocumentTitle>
     );
   }
 }

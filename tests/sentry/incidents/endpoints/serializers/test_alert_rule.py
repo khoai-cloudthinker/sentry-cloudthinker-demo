@@ -5,19 +5,23 @@ from sentry.incidents.endpoints.serializers.alert_rule import (
     CombinedRuleSerializer,
     DetailedAlertRuleSerializer,
 )
-from sentry.incidents.logic import create_alert_rule_trigger, create_alert_rule_trigger_action
+from sentry.incidents.logic import (
+    AlertTarget,
+    create_alert_rule_trigger,
+    create_alert_rule_trigger_action,
+)
 from sentry.incidents.models.alert_rule import (
     AlertRule,
-    AlertRuleMonitorType,
+    AlertRuleDetectionType,
     AlertRuleProjects,
     AlertRuleThresholdType,
     AlertRuleTriggerAction,
 )
 from sentry.models.rule import Rule
-from sentry.services.hybrid_cloud.user.service import user_service
 from sentry.snuba.models import SnubaQueryEventType
 from sentry.testutils.cases import APITestCase, TestCase
 from sentry.types.actor import Actor
+from sentry.users.services.user.service import user_service
 
 NOT_SET = object()
 
@@ -27,7 +31,11 @@ class BaseAlertRuleSerializerTest:
         self, alert_rule, result, skip_dates=False, resolve_threshold=NOT_SET
     ):
         alert_rule_projects = sorted(
-            AlertRule.objects.filter(id=alert_rule.id).values_list("projects__slug", flat=True)
+            slug
+            for slug in AlertRule.objects.filter(id=alert_rule.id).values_list(
+                "projects__slug", flat=True
+            )
+            if slug is not None
         )
         assert result["id"] == str(alert_rule.id)
         assert result["organizationId"] == str(alert_rule.organization_id)
@@ -44,7 +52,6 @@ class BaseAlertRuleSerializerTest:
         assert result["resolution"] == alert_rule.snuba_query.resolution / 60
         assert result["thresholdPeriod"] == alert_rule.threshold_period
         assert result["projects"] == alert_rule_projects
-        assert result["includeAllProjects"] == alert_rule.include_all_projects
         if alert_rule.created_by_id:
             created_by = user_service.get_user(user_id=alert_rule.created_by_id)
             assert created_by is not None
@@ -136,51 +143,21 @@ class AlertRuleSerializerTest(BaseAlertRuleSerializerTest, TestCase):
         assert result[0]["triggers"] == [serialize(trigger)]
         assert result[1]["triggers"] == []
 
-    def test_activations(self):
-        alert_rule = self.create_alert_rule(monitor_type=AlertRuleMonitorType.CONTINUOUS)
-        other_alert_rule = self.create_alert_rule()
-        activations = self.create_alert_rule_activation(
-            alert_rule=alert_rule, monitor_type=AlertRuleMonitorType.CONTINUOUS
-        )
-        result = serialize([alert_rule, other_alert_rule])
-        assert result[0]["activations"] == serialize(activations)
-        assert result[1]["activations"] == []
-
-    def test_truncated_activations(self):
-        alert_rule = self.create_alert_rule(monitor_type=AlertRuleMonitorType.CONTINUOUS)
-        alert_rule2 = self.create_alert_rule(monitor_type=AlertRuleMonitorType.CONTINUOUS)
-        for i in range(11):
-            self.create_alert_rule_activation(
-                alert_rule=alert_rule, monitor_type=AlertRuleMonitorType.CONTINUOUS
-            )
-            if i % 2 == 0:
-                self.create_alert_rule_activation(
-                    alert_rule=alert_rule2, monitor_type=AlertRuleMonitorType.CONTINUOUS
-                )
-        result = serialize([alert_rule, alert_rule2])
-        assert len(result[0]["activations"]) == 10
-        assert len(result[1]["activations"]) == 6
-
     def test_projects(self):
         regular_alert_rule = self.create_alert_rule()
-        activated_alert_rule = self.create_alert_rule(monitor_type=AlertRuleMonitorType.ACTIVATED)
         alert_rule_no_projects = self.create_alert_rule()
 
         AlertRuleProjects.objects.filter(alert_rule_id=alert_rule_no_projects.id).delete()
 
-        assert activated_alert_rule.projects
         assert regular_alert_rule.projects
         assert not alert_rule_no_projects.projects.exists()
-        result = serialize([regular_alert_rule, activated_alert_rule, alert_rule_no_projects])
+        result = serialize([regular_alert_rule, alert_rule_no_projects])
 
         assert result[0]["projects"] == [
             project.slug for project in regular_alert_rule.projects.all()
         ]
-        assert result[1]["projects"] == [
-            project.slug for project in activated_alert_rule.projects.all()
-        ]
         # NOTE: we are now _only_ referencing alert_rule.projects fk (AlertRuleProjects)
-        assert result[2]["projects"] == [
+        assert result[1]["projects"] == [
             project.slug for project in alert_rule_no_projects.projects.all()
         ]
 
@@ -209,13 +186,20 @@ class AlertRuleSerializerTest(BaseAlertRuleSerializerTest, TestCase):
         assert alert_rule.user_id is None
 
     def test_comparison_delta_above(self):
-        alert_rule = self.create_alert_rule(comparison_delta=60, resolve_threshold=110)
+        alert_rule = self.create_alert_rule(
+            comparison_delta=60,
+            resolve_threshold=110,
+            detection_type=AlertRuleDetectionType.PERCENT,
+        )
         result = serialize(alert_rule)
         self.assert_alert_rule_serialized(alert_rule, result, resolve_threshold=10)
 
     def test_comparison_delta_below(self):
         alert_rule = self.create_alert_rule(
-            comparison_delta=60, resolve_threshold=90, threshold_type=AlertRuleThresholdType.BELOW
+            comparison_delta=60,
+            resolve_threshold=90,
+            threshold_type=AlertRuleThresholdType.BELOW,
+            detection_type=AlertRuleDetectionType.PERCENT,
         )
         result = serialize(alert_rule)
         self.assert_alert_rule_serialized(alert_rule, result, resolve_threshold=10)
@@ -228,26 +212,6 @@ class DetailedAlertRuleSerializerTest(BaseAlertRuleSerializerTest, TestCase):
         result = serialize(alert_rule, serializer=DetailedAlertRuleSerializer())
         self.assert_alert_rule_serialized(alert_rule, result)
         assert sorted(result["projects"]) == sorted(p.slug for p in projects)
-        assert result["excludedProjects"] == []
-        assert result["eventTypes"] == [SnubaQueryEventType.EventType.ERROR.name.lower()]
-
-    def test_excluded_projects(self):
-        projects = [self.project]
-        excluded = [self.create_project()]
-        alert_rule = self.create_alert_rule(
-            projects=[], include_all_projects=True, excluded_projects=excluded
-        )
-        result = serialize(alert_rule, serializer=DetailedAlertRuleSerializer())
-        self.assert_alert_rule_serialized(alert_rule, result)
-        assert result["projects"] == [p.slug for p in projects]
-        assert result["excludedProjects"] == [p.slug for p in excluded]
-        assert result["eventTypes"] == [SnubaQueryEventType.EventType.ERROR.name.lower()]
-
-        alert_rule = self.create_alert_rule(projects=projects, include_all_projects=False)
-        result = serialize(alert_rule, serializer=DetailedAlertRuleSerializer())
-        self.assert_alert_rule_serialized(alert_rule, result)
-        assert result["projects"] == [p.slug for p in projects]
-        assert result["excludedProjects"] == []
         assert result["eventTypes"] == [SnubaQueryEventType.EventType.ERROR.name.lower()]
 
     def test_triggers(self):
@@ -260,7 +224,7 @@ class DetailedAlertRuleSerializerTest(BaseAlertRuleSerializerTest, TestCase):
 
     @patch(
         "sentry.incidents.logic.get_target_identifier_display_for_integration",
-        return_value=(123, "test"),
+        return_value=AlertTarget(123, "test"),
     )
     def test_trigger_actions(self, mock_get):
         alert_rule = self.create_alert_rule()
@@ -294,9 +258,11 @@ class CombinedRuleSerializerTest(BaseAlertRuleSerializerTest, APITestCase, TestC
             }
         )
         other_alert_rule = self.create_alert_rule()
+        uptime_monitor = self.create_project_uptime_subscription()
 
         result = serialize(
-            [alert_rule, issue_rule, other_alert_rule], serializer=CombinedRuleSerializer()
+            [alert_rule, issue_rule, other_alert_rule, uptime_monitor],
+            serializer=CombinedRuleSerializer(),
         )
 
         self.assert_alert_rule_serialized(alert_rule, result[0])
@@ -304,6 +270,9 @@ class CombinedRuleSerializerTest(BaseAlertRuleSerializerTest, APITestCase, TestC
         assert result[1]["status"] == "active"
         assert not result[1]["snooze"]
         self.assert_alert_rule_serialized(other_alert_rule, result[2])
+        serialized_uptime_monitor = serialize(uptime_monitor)
+        serialized_uptime_monitor["type"] = "uptime"
+        assert result[3] == serialized_uptime_monitor
 
     def test_alert_snoozed(self):
         projects = [self.project, self.create_project()]

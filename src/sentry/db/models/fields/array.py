@@ -1,3 +1,10 @@
+"""DO NOT USE ME. USE django.contrib.postgres.fields.array.ArrayField
+
+I am only here for migration compatibility
+"""
+
+from __future__ import annotations
+
 import ast
 
 from django.db import models
@@ -23,12 +30,12 @@ class ArrayField(models.Field):
 
         super().__init__(**kwargs)
 
-    def contribute_to_class(self, cls, name):
+    def contribute_to_class(self, cls: type[models.Model], name: str, private_only: bool = False):
         """
         Add a descriptor for backwards compatibility
         with previous Django behavior.
         """
-        super().contribute_to_class(cls, name)
+        super().contribute_to_class(cls, name, private_only=private_only)
         setattr(cls, name, Creator(self))
 
     def db_type(self, connection):

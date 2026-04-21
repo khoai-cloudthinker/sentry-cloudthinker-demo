@@ -6,81 +6,25 @@ from typing import Any
 import sentry_sdk
 from django.conf import settings
 
-from sentry import options
 from sentry.eventstore import processing
 from sentry.eventstore.processing.base import Event
-from sentry.features.rollout import in_random_rollout
 from sentry.killswitches import killswitch_matches_context
 from sentry.lang.javascript.processing import process_js_stacktraces
 from sentry.lang.native.processing import get_native_symbolication_function
 from sentry.lang.native.symbolicator import Symbolicator, SymbolicatorPlatform, SymbolicatorTaskKind
 from sentry.models.organization import Organization
 from sentry.models.project import Project
-from sentry.processing import realtime_metrics
 from sentry.silo.base import SiloMode
 from sentry.stacktraces.processing import StacktraceInfo, find_stacktraces_in_data
 from sentry.tasks import store
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.config import TaskworkerConfig
+from sentry.taskworker.namespaces import symbolication_tasks
 from sentry.utils import metrics
-from sentry.utils.canonical import CANONICAL_TYPES, CanonicalKeyDict
 from sentry.utils.sdk import set_current_event_project
 
 error_logger = logging.getLogger("sentry.errors.events")
 info_logger = logging.getLogger("sentry.symbolication")
-
-# The maximum number of times an event will be moved between the normal
-# and low priority queues
-SYMBOLICATOR_MAX_QUEUE_SWITCHES = 3
-
-
-def should_demote_symbolication(
-    project_id: int, lpq_projects: set[int] | None = None, emit_metrics=True
-) -> bool:
-    """
-    Determines whether a project's symbolication events should be pushed to the low priority queue.
-
-    The decision is made based on three factors, in order:
-        1. is the store.symbolicate-event-lpq-never killswitch set for the project? -> normal queue
-        2. is the store.symbolicate-event-lpq-always killswitch set for the project? -> low priority queue
-        3. has the project been selected for the lpq according to realtime_metrics? -> low priority queue
-
-    Note that 3 is gated behind the config setting SENTRY_ENABLE_AUTO_LOW_PRIORITY_QUEUE.
-
-    If lpq projects is defined and the auto low priority queue is enabled, this function
-    will avoid making additional Redis calls for performance reasons.
-    """
-    never_lowpri = killswitch_matches_context(
-        "store.symbolicate-event-lpq-never",
-        {
-            "project_id": project_id,
-        },
-        emit_metrics=emit_metrics,
-    )
-
-    if never_lowpri:
-        return False
-
-    always_lowpri = killswitch_matches_context(
-        "store.symbolicate-event-lpq-always",
-        {
-            "project_id": project_id,
-        },
-        emit_metrics=emit_metrics,
-    )
-
-    if always_lowpri:
-        return True
-    elif settings.SENTRY_ENABLE_AUTO_LOW_PRIORITY_QUEUE:
-        try:
-            if lpq_projects:
-                return project_id in lpq_projects
-            else:
-                return realtime_metrics.is_lpq_project(project_id)
-        # realtime_metrics is empty in getsentry
-        except AttributeError:
-            return False
-    else:
-        return False
 
 
 def get_symbolication_function_for_platform(
@@ -111,14 +55,12 @@ def get_symbolication_platforms(
     """Returns a list of Symbolicator platforms
     that apply to this event."""
 
-    from sentry.lang.java.utils import is_jvm_event, should_use_symbolicator_for_proguard
+    from sentry.lang.java.utils import is_jvm_event
     from sentry.lang.javascript.utils import is_js_event
 
     platforms = []
 
-    if should_use_symbolicator_for_proguard(int(data["project"])) and is_jvm_event(
-        data, stacktraces
-    ):
+    if is_jvm_event(data, stacktraces):
         platforms.append(SymbolicatorPlatform.jvm)
     if is_js_event(data, stacktraces):
         platforms.append(SymbolicatorPlatform.js)
@@ -152,44 +94,11 @@ def _do_symbolicate_event(
         error_logger.error("symbolicate.failed.empty", extra={"cache_key": cache_key})
         return
 
-    data = CanonicalKeyDict(data)
     event_id = str(data["event_id"])
     project_id = data["project"]
     has_changed = False
 
-    stacktraces = find_stacktraces_in_data(data)
-
-    # Backwards compatibility: If the current platform is JS, we may need to do
-    # native afterwards. Otherwise we don't do anything.
-    if symbolicate_platforms is None:
-        if (
-            task_kind.platform == SymbolicatorPlatform.js
-            and get_native_symbolication_function(data, stacktraces) is not None
-        ):
-            symbolicate_platforms = [SymbolicatorPlatform.native]
-        else:
-            symbolicate_platforms = []
-
     set_current_event_project(project_id)
-
-    # check whether the event is in the wrong queue and if so, move it to the other one.
-    # we do this at most SYMBOLICATOR_MAX_QUEUE_SWITCHES times.
-    if queue_switches >= SYMBOLICATOR_MAX_QUEUE_SWITCHES:
-        metrics.incr("tasks.store.symbolicate_event.low_priority.max_queue_switches", sample_rate=1)
-    else:
-        should_be_low_priority = should_demote_symbolication(project_id)
-
-        if task_kind.is_low_priority != should_be_low_priority:
-            metrics.incr("tasks.store.symbolicate_event.low_priority.wrong_queue", sample_rate=1)
-            submit_symbolicate(
-                task_kind.with_low_priority(should_be_low_priority),
-                cache_key,
-                event_id,
-                start_time,
-                queue_switches + 1,
-                has_attachments=has_attachments,
-            )
-            return
 
     def _continue_to_process_event(was_killswitched: bool = False) -> None:
         # Go through the remaining symbolication platforms
@@ -218,6 +127,7 @@ def _do_symbolicate_event(
         )
 
     try:
+        stacktraces = find_stacktraces_in_data(data)
         symbolication_function = get_symbolication_function_for_platform(
             task_kind.platform, data, stacktraces
         )
@@ -239,31 +149,6 @@ def _do_symbolicate_event(
 
     symbolication_start_time = time()
 
-    def record_symbolication_duration() -> float:
-        """
-        Returns the symbolication duration so far, and optionally record the duration to the LPQ metrics if configured.
-        """
-        symbolication_duration = time() - symbolication_start_time
-
-        # we throw the dice on each record operation, otherwise an unlucky extremely slow event would never count
-        # towards the budget.
-        submit_realtime_metrics = in_random_rollout(
-            "symbolicate-event.low-priority.metrics.submission-rate"
-        )
-        if submit_realtime_metrics:
-            with sentry_sdk.start_span(op="tasks.store.symbolicate_event.low_priority.metrics"):
-                submission_ratio = options.get(
-                    "symbolicate-event.low-priority.metrics.submission-rate"
-                )
-                try:
-                    # we adjust the duration according to the `submission_ratio` so that the budgeting works
-                    # the same even considering sampling of metrics.
-                    recorded_duration = symbolication_duration / submission_ratio
-                    realtime_metrics.record_project_duration(project_id, recorded_duration)
-                except Exception as e:
-                    sentry_sdk.capture_exception(e)
-        return symbolication_duration
-
     project = Project.objects.get_from_cache(id=project_id)
     # needed for efficient featureflag checks in getsentry
     # NOTE: The `organization` is used for constructing the symbol sources.
@@ -273,7 +158,7 @@ def _do_symbolicate_event(
         )
 
     def on_symbolicator_request():
-        duration = record_symbolication_duration()
+        duration = time() - symbolication_start_time
         if duration > settings.SYMBOLICATOR_PROCESS_EVENT_HARD_TIMEOUT:
             raise SymbolicationTimeout
         elif duration > settings.SYMBOLICATOR_PROCESS_EVENT_WARN_TIMEOUT:
@@ -335,7 +220,7 @@ def _do_symbolicate_event(
 
     # We cannot persist canonical types in the cache, so we need to
     # downgrade this.
-    if isinstance(data, CANONICAL_TYPES):
+    if not isinstance(data, dict):
         data = dict(data.items())
 
     if has_changed:
@@ -347,7 +232,6 @@ def _do_symbolicate_event(
 # ============ Parameterized tasks below ============
 # We have different *tasks* and associated *queues* for the following permutations:
 # - Event Type (JS vs Native)
-# - Queue Type (LPQ vs normal)
 # - Reprocessing (currently not available for JS events)
 
 
@@ -400,6 +284,10 @@ def make_task_fn(name: str, queue: str, task_kind: SymbolicatorTaskKind) -> Symb
         soft_time_limit=settings.SYMBOLICATOR_PROCESS_EVENT_HARD_TIMEOUT + 20,
         acks_late=True,
         silo_mode=SiloMode.REGION,
+        taskworker_config=TaskworkerConfig(
+            namespace=symbolication_tasks,
+            processing_deadline_duration=settings.SYMBOLICATOR_PROCESS_EVENT_HARD_TIMEOUT + 30,
+        ),
     )
     def symbolication_fn(
         cache_key: str,
@@ -454,62 +342,23 @@ def make_task_fn(name: str, queue: str, task_kind: SymbolicatorTaskKind) -> Symb
 symbolicate_event = make_task_fn(
     name="sentry.tasks.store.symbolicate_event",
     queue="events.symbolicate_event",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.native, is_low_priority=False, is_reprocessing=False
-    ),
+    task_kind=SymbolicatorTaskKind(platform=SymbolicatorPlatform.native, is_reprocessing=False),
 )
 symbolicate_js_event = make_task_fn(
     name="sentry.tasks.symbolicate_js_event",
     queue="events.symbolicate_js_event",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.js, is_low_priority=False, is_reprocessing=False
-    ),
+    task_kind=SymbolicatorTaskKind(platform=SymbolicatorPlatform.js, is_reprocessing=False),
 )
 symbolicate_jvm_event = make_task_fn(
     name="sentry.tasks.symbolicate_jvm_event",
-    # NOTE: Intentionally uses the same queue as `symbolicate_event`.
-    queue="events.symbolicate_event",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.jvm, is_low_priority=False, is_reprocessing=False
-    ),
+    queue="events.symbolicate_jvm_event",
+    task_kind=SymbolicatorTaskKind(platform=SymbolicatorPlatform.jvm, is_reprocessing=False),
 )
 
-# LPQ variants:
-symbolicate_event_low_priority = make_task_fn(
-    name="sentry.tasks.store.symbolicate_event_low_priority",
-    queue="events.symbolicate_event_low_priority",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.native, is_low_priority=True, is_reprocessing=False
-    ),
-)
-symbolicate_js_event_low_priority = make_task_fn(
-    name="sentry.tasks.symbolicate_js_event_low_priority",
-    queue="events.symbolicate_js_event_low_priority",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.js, is_low_priority=True, is_reprocessing=False
-    ),
-)
-symbolicate_jvm_event_low_priority = make_task_fn(
-    name="sentry.tasks.symbolicate_jvm_event_low_priority",
-    # NOTE: Intentionally uses the same queue as `symbolicate_event_low_priority`.
-    queue="events.symbolicate_event_low_priority",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.jvm, is_low_priority=True, is_reprocessing=False
-    ),
-)
 
 # Reprocessing variants, only for "native" events:
 symbolicate_event_from_reprocessing = make_task_fn(
     name="sentry.tasks.store.symbolicate_event_from_reprocessing",
     queue="events.reprocessing.symbolicate_event",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.native, is_low_priority=False, is_reprocessing=True
-    ),
-)
-symbolicate_event_from_reprocessing_low_priority = make_task_fn(
-    name="sentry.tasks.store.symbolicate_event_from_reprocessing_low_priority",
-    queue="events.reprocessing.symbolicate_event_low_priority",
-    task_kind=SymbolicatorTaskKind(
-        platform=SymbolicatorPlatform.native, is_low_priority=True, is_reprocessing=True
-    ),
+    task_kind=SymbolicatorTaskKind(platform=SymbolicatorPlatform.native, is_reprocessing=True),
 )

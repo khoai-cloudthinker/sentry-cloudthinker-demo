@@ -1,24 +1,26 @@
 import type {ReactNode} from 'react';
 import {createContext, useCallback, useContext, useRef, useState} from 'react';
-import invariant from 'invariant';
 
 import getFeedbackItemQueryKey from 'sentry/components/feedback/getFeedbackItemQueryKey';
 import useFeedbackListQueryKey from 'sentry/components/feedback/useFeedbackListQueryKey';
 import type {Organization} from 'sentry/types/organization';
+import type {ApiQueryKey, InfiniteApiQueryKey} from 'sentry/utils/queryClient';
 
 interface Props {
   children: ReactNode;
   organization: Organization;
 }
 
-type ListQueryKey = ReturnType<typeof useFeedbackListQueryKey>;
-type ItemQueryKeys = ReturnType<typeof getFeedbackItemQueryKey>;
+type ItemQueryKeys = {
+  eventQueryKey: ApiQueryKey | undefined;
+  issueQueryKey: ApiQueryKey | undefined;
+};
 
 interface TContext {
   getItemQueryKeys: (id: string) => ItemQueryKeys;
   listHeadTime: number;
-  listPrefetchQueryKey: ListQueryKey;
-  listQueryKey: NonNullable<ListQueryKey>;
+  listPrefetchQueryKey: ApiQueryKey | undefined;
+  listQueryKey: InfiniteApiQueryKey | undefined;
   resetListHeadTime: () => void;
 }
 
@@ -27,8 +29,8 @@ const EMPTY_ITEM_QUERY_KEYS = {issueQueryKey: undefined, eventQueryKey: undefine
 const DEFAULT_CONTEXT: TContext = {
   getItemQueryKeys: () => EMPTY_ITEM_QUERY_KEYS,
   listHeadTime: 0,
-  listPrefetchQueryKey: [''],
-  listQueryKey: [''],
+  listPrefetchQueryKey: undefined,
+  listQueryKey: undefined,
   resetListHeadTime: () => undefined,
 };
 
@@ -39,9 +41,9 @@ export function FeedbackQueryKeys({children, organization}: Props) {
   // the list (the head element in the array); the same time as when we loaded
   // the page. It can be updated without loading the page, when we want to see
   // fresh list items.
-  const [listHeadTime, setHeadTime] = useState(() => Date.now());
+  const [listHeadTime, setHeadTimeMs] = useState(() => Date.now());
   const resetListHeadTime = useCallback(() => {
-    setHeadTime(Date.now());
+    setHeadTimeMs(Date.now());
   }, []);
 
   const itemQueryKeyRef = useRef<Map<string, ItemQueryKeys>>(new Map());
@@ -63,7 +65,6 @@ export function FeedbackQueryKeys({children, organization}: Props) {
     organization,
     prefetch: false,
   });
-  invariant(listQueryKey, 'listQueryKey cannot be nullable when prefetch=false');
 
   const listPrefetchQueryKey = useFeedbackListQueryKey({
     listHeadTime,
@@ -77,7 +78,7 @@ export function FeedbackQueryKeys({children, organization}: Props) {
         getItemQueryKeys,
         listHeadTime,
         listPrefetchQueryKey,
-        listQueryKey,
+        listQueryKey: listQueryKey ? ['infinite', ...listQueryKey] : undefined,
         resetListHeadTime,
       }}
     >

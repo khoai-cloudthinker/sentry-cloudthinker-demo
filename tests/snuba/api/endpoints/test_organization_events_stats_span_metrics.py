@@ -6,7 +6,7 @@ from django.urls import reverse
 
 from sentry.search.events import constants
 from sentry.testutils.cases import MetricsEnhancedPerformanceTestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 
 pytestmark = pytest.mark.sentry_metrics
 
@@ -16,6 +16,7 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
     METRIC_STRINGS = [
         "foo_transaction",
     ]
+    features = {"organizations:discover-basic": True}
 
     def setUp(self):
         super().setUp()
@@ -31,14 +32,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
             "organizations:performance-use-metrics": True,
         }
 
-    def do_request(self, data, url=None, features=None):
-        if features is None:
-            features = {"organizations:discover-basic": True}
-        features.update(self.features)
-        with self.feature(features):
-            return self.client.get(self.url if url is None else url, data=data, format="json")
-
     # These throughput tests should roughly match the ones in OrganizationEventsStatsEndpointTest
+    @pytest.mark.querybuilder
     def test_throughput_epm_hour_rollup(self):
         # Each of these denotes how many events to create in each hour
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -53,8 +48,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
         for axis in ["epm()", "spm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=6)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=6),
                     "interval": "1h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -84,8 +79,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
         for axis in ["epm()", "spm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=24)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=24),
                     "interval": "24h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -113,8 +108,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
         for axis in ["epm()", "spm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago + timedelta(minutes=30)),
-                    "end": iso_format(self.day_ago + timedelta(hours=6, minutes=30)),
+                    "start": self.day_ago + timedelta(minutes=30),
+                    "end": self.day_ago + timedelta(hours=6, minutes=30),
                     "interval": "1h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -144,8 +139,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
         for axis in ["eps()", "sps()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(minutes=6)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(minutes=6),
                     "interval": "1m",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -173,8 +168,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=6)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=6),
                 "interval": "1m",
                 "yAxis": "count()",
                 "field": ["transaction", "sum(span.self_time)"],
@@ -191,6 +186,41 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
         assert "bar" in response.data
         assert response.data["Other"]["meta"]["dataset"] == "spansMetrics"
 
+    def test_llm_tokens(self):
+        self.store_span_metric(
+            4,
+            metric="ai.total_tokens.used",
+            timestamp=self.day_ago + timedelta(minutes=1),
+            tags={"transaction": "foo"},
+        )
+        self.store_span_metric(
+            4,
+            metric="ai.total_tokens.used",
+            timestamp=self.day_ago + timedelta(minutes=1),
+            tags={"transaction": "foo"},
+        )
+
+        response = self.do_request(
+            data={
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
+                "interval": "1m",
+                "yAxis": "sum(ai.total_tokens.used)",
+                "project": self.project.id,
+                "dataset": "spansMetrics",
+                "excludeOther": 0,
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.data["data"]
+        meta = response.data["meta"]
+        assert len(data) == 2
+        assert not data[0][1][0]["count"]
+        assert data[1][1][0]["count"] == 8.0
+        assert meta["units"]["sum_ai_total_tokens_used"] is None
+
     def test_resource_encoded_length(self):
         self.store_span_metric(
             4,
@@ -201,8 +231,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "yAxis": "avg(http.response_content_length)",
                 "project": self.project.id,
@@ -228,8 +258,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "yAxis": "avg(http.decoded_response_content_length)",
                 "project": self.project.id,
@@ -254,8 +284,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "yAxis": "avg(http.response_transfer_size)",
                 "project": self.project.id,
@@ -280,8 +310,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "yAxis": "avg(cache.item_size)",
                 "field": ["cache.hit"],
@@ -315,8 +345,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTest(MetricsEnhancedPerformance
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "query": "messaging.destination.name:foo",
                 "yAxis": "avg(messaging.message.receive.latency)",
@@ -351,8 +381,8 @@ class OrganizationEventsStatsSpansMetricsEndpointTestWithMetricLayer(
 
         self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(minutes=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(minutes=2),
                 "interval": "1m",
                 "yAxis": "avg(http.response_content_length)",
                 "project": self.project.id,

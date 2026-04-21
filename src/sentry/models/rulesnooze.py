@@ -5,8 +5,11 @@ from django.db.models import CheckConstraint, Q, UniqueConstraint
 from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import BaseManager, FlexibleForeignKey, Model, region_silo_model, sane_repr
+from sentry.db.models import FlexibleForeignKey, Model, region_silo_model, sane_repr
 from sentry.db.models.fields.hybrid_cloud_foreign_key import HybridCloudForeignKey
+from sentry.db.models.manager.base import BaseManager
+
+__all__ = ("RuleSnooze",)
 
 
 class RuleSnoozeManager(BaseManager["RuleSnooze"]):
@@ -49,7 +52,7 @@ class RuleSnooze(Model):
         )
         constraints = [
             CheckConstraint(
-                check=Q(rule__isnull=False, alert_rule__isnull=True)
+                condition=Q(rule__isnull=False, alert_rule__isnull=True)
                 | Q(rule__isnull=True, alert_rule__isnull=False),
                 name="rule_or_alert_rule",
             ),

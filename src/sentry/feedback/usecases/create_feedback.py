@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import logging
+import random
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, TypedDict
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 import jsonschema
 
-from sentry import features
+from sentry import features, options
 from sentry.constants import DataCategory
 from sentry.eventstore.models import Event, GroupEvent
-from sentry.feedback.usecases.spam_detection import is_spam
+from sentry.feedback.lib.types import UserReportDict
+from sentry.feedback.usecases.spam_detection import is_spam, spam_detection_enabled
 from sentry.issues.grouptype import FeedbackGroup
 from sentry.issues.issue_occurrence import IssueEvidence, IssueOccurrence
 from sentry.issues.json_schemas import EVENT_PAYLOAD_SCHEMA, LEGACY_EVENT_PAYLOAD_SCHEMA
@@ -23,6 +25,7 @@ from sentry.signals import first_feedback_received, first_new_feedback_received
 from sentry.types.group import GroupSubStatus
 from sentry.utils import metrics
 from sentry.utils.outcomes import Outcome, track_outcome
+from sentry.utils.projectflags import set_project_flag_and_signal
 from sentry.utils.safe import get_path
 
 logger = logging.getLogger(__name__)
@@ -32,7 +35,6 @@ UNREAL_FEEDBACK_UNATTENDED_MESSAGE = "Sent in the unattended mode"
 
 class FeedbackCreationSource(Enum):
     NEW_FEEDBACK_ENVELOPE = "new_feedback_envelope"
-    NEW_FEEDBACK_DJANGO_ENDPOINT = "new_feedback_sentry_django_endpoint"  # TODO: delete this once feedback_ingest API deprecated
     USER_REPORT_DJANGO_ENDPOINT = "user_report_sentry_django_endpoint"
     USER_REPORT_ENVELOPE = "user_report_envelope"
     CRASH_REPORT_EMBED_FORM = "crash_report_embed_form"
@@ -44,7 +46,6 @@ class FeedbackCreationSource(Enum):
             c.value
             for c in [
                 cls.NEW_FEEDBACK_ENVELOPE,
-                cls.NEW_FEEDBACK_DJANGO_ENDPOINT,
             ]
         }
 
@@ -85,11 +86,11 @@ def make_evidence(feedback, source: FeedbackCreationSource, is_message_spam: boo
         evidence_data["name"] = feedback["name"]
         evidence_display.append(IssueEvidence(name="name", value=feedback["name"], important=False))
 
-    evidence_data["source"] = source.value
-    evidence_display.append(IssueEvidence(name="source", value=source.value, important=False))
+    evidence_data["source"] = source.value  # Used by alerts post process.
+    # Exluding this from the display, since it's not useful to users.
 
     if is_message_spam is True:
-        evidence_data["is_spam"] = is_message_spam
+        evidence_data["is_spam"] = is_message_spam  # Used by alerts post process.
         evidence_display.append(
             IssueEvidence(name="is_spam", value=str(is_message_spam), important=False)
         )
@@ -97,9 +98,18 @@ def make_evidence(feedback, source: FeedbackCreationSource, is_message_spam: boo
     return evidence_data, evidence_display
 
 
-def fix_for_issue_platform(event_data):
-    # the issue platform has slightly different requirements than ingest
-    # for event schema, so we need to massage the data a bit
+def fix_for_issue_platform(event_data: dict[str, Any]) -> dict[str, Any]:
+    """
+    The issue platform has slightly different requirements than ingest for event schema,
+    so we need to massage the data a bit.
+    * event["timestamp"] is converted to a UTC ISO string.
+    * event["tags"] is coerced to a dict.
+    * If user or replay context is missing we try to set it using the feedback context.
+    * level defaults to "info" and environment defaults to "production".
+
+    Returns:
+        A dict[str, Any] conforming to sentry.issues.json_schemas.EVENT_PAYLOAD_SCHEMA.
+    """
     ret_event: dict[str, Any] = {}
 
     ret_event["timestamp"] = datetime.fromtimestamp(event_data["timestamp"], UTC).isoformat()
@@ -119,33 +129,46 @@ def fix_for_issue_platform(event_data):
             "replay_id": event_data["contexts"].get("feedback", {}).get("replay_id")
         }
     ret_event["event_id"] = event_data["event_id"]
-    ret_event["tags"] = event_data.get("tags", [])
 
     ret_event["platform"] = event_data.get("platform", "other")
     ret_event["level"] = event_data.get("level", "info")
 
-    ret_event["environment"] = event_data.get("environment", "production")
+    environment = event_data.get("environment")
+    ret_event["environment"] = environment or "production"
+
+    release_value = event_data.get("release")
+    if release_value:
+        ret_event["release"] = release_value
+
     if event_data.get("sdk"):
         ret_event["sdk"] = event_data["sdk"]
     ret_event["request"] = event_data.get("request", {})
 
     ret_event["user"] = event_data.get("user", {})
+    if "name" in ret_event["user"]:
+        del ret_event["user"]["name"]
 
-    if event_data.get("dist") is not None:
-        del event_data["dist"]
-    if event_data.get("user", {}).get("name") is not None:
-        del event_data["user"]["name"]
-    if event_data.get("user", {}).get("isStaff") is not None:
-        del event_data["user"]["isStaff"]
+    if "isStaff" in ret_event["user"]:
+        del ret_event["user"]["isStaff"]
 
-    if event_data.get("user", {}).get("id") is not None:
-        event_data["user"]["id"] = str(event_data["user"]["id"])
+    if "id" in ret_event["user"]:
+        ret_event["user"]["id"] = str(ret_event["user"]["id"])
 
     # If no user email was provided specify the contact-email as the user-email.
     feedback_obj = event_data.get("contexts", {}).get("feedback", {})
-    contact_email = feedback_obj.get("contact_email")
-    if not ret_event["user"].get("email", ""):
-        ret_event["user"]["email"] = contact_email
+    if "email" not in ret_event["user"]:
+        ret_event["user"]["email"] = feedback_obj.get("contact_email", "")
+
+    # Force `tags` to be a dict if it's initially a list,
+    # since we can't guarantee its type here.
+    tags = event_data.get("tags", {})
+    tags_dict = {}
+    if isinstance(tags, list):
+        for [k, v] in tags:
+            tags_dict[k] = v
+    else:
+        tags_dict = tags
+    ret_event["tags"] = tags_dict
 
     # Set the event message to the feedback message.
     ret_event["logentry"] = {"message": feedback_obj.get("message")}
@@ -153,7 +176,24 @@ def fix_for_issue_platform(event_data):
     return ret_event
 
 
-def should_filter_feedback(event, project_id, source: FeedbackCreationSource):
+def validate_issue_platform_event_schema(event_data):
+    """
+    The issue platform schema validation does not run in dev atm so we have to do the validation
+    ourselves, or else our tests are not representative of what happens in prod.
+    """
+    try:
+        jsonschema.validate(event_data, EVENT_PAYLOAD_SCHEMA)
+    except jsonschema.exceptions.ValidationError:
+        try:
+            jsonschema.validate(event_data, LEGACY_EVENT_PAYLOAD_SCHEMA)
+        except jsonschema.exceptions.ValidationError:
+            metrics.incr("feedback.create_feedback_issue.invalid_schema")
+            raise
+
+
+def should_filter_feedback(
+    event, project_id, source: FeedbackCreationSource
+) -> tuple[bool, str | None]:
     # Right now all unreal error events without a feedback
     # actually get a sent a feedback with this message
     # signifying there is no feedback. Let's go ahead and filter these.
@@ -163,43 +203,128 @@ def should_filter_feedback(event, project_id, source: FeedbackCreationSource):
         or event["contexts"].get("feedback") is None
         or event["contexts"]["feedback"].get("message") is None
     ):
+        project = Project.objects.get_from_cache(id=project_id)
         metrics.incr(
             "feedback.create_feedback_issue.filtered",
-            tags={"reason": "missing_context"},
+            tags={
+                "platform": project.platform,
+                "reason": "missing_context",
+                "referrer": source.value,
+            },
         )
-        return True
+        return True, "Missing Feedback Context"
 
-    if event["contexts"]["feedback"]["message"] == UNREAL_FEEDBACK_UNATTENDED_MESSAGE:
+    message = event["contexts"]["feedback"]["message"]
+
+    if message == UNREAL_FEEDBACK_UNATTENDED_MESSAGE:
         metrics.incr(
             "feedback.create_feedback_issue.filtered",
-            tags={"reason": "unreal.unattended"},
+            tags={
+                "reason": "unreal.unattended",
+                "referrer": source.value,
+            },
         )
-        return True
+        return True, "Sent in Unreal Unattended Mode"
 
-    if event["contexts"]["feedback"]["message"].strip() == "":
-        metrics.incr("feedback.create_feedback_issue.filtered", tags={"reason": "empty"})
-        return True
+    if message.strip() == "":
+        project = Project.objects.get_from_cache(id=project_id)
+        metrics.incr(
+            "feedback.create_feedback_issue.filtered",
+            tags={
+                "platform": project.platform,
+                "reason": "empty",
+                "referrer": source.value,
+            },
+        )
+        return True, "Empty Feedback Message"
 
-    return False
+    if len(message) > options.get("feedback.message.max-size"):
+        # Note options are cached.
+        metrics.distribution(
+            "feedback.large_message",
+            len(message),
+            tags={
+                "entrypoint": "create_feedback_issue",
+                "referrer": source.value,
+            },
+        )
+        if random.random() < 0.1:
+            logger.info(
+                "Feedback message exceeds max size.",
+                extra={
+                    "project_id": project_id,
+                    "entrypoint": "create_feedback_issue",
+                    "referrer": source.value,
+                    "length": len(message),
+                    "feedback_message": message[:100],
+                },
+            )
+        return True, "Too Large"
+
+    return False, None
 
 
-def create_feedback_issue(event, project_id: int, source: FeedbackCreationSource):
-    metrics.incr("feedback.create_feedback_issue.entered")
+def create_feedback_issue(
+    event: dict[str, Any], project_id: int, source: FeedbackCreationSource
+) -> dict[str, Any] | None:
+    """
+    Produces a feedback issue occurrence to kafka for issues processing. Applies filters, spam filters, and event validation.
 
-    if should_filter_feedback(event, project_id, source):
-        return
+    Returns the formatted event data that was sent to issue platform.
+    """
+
+    metrics.incr(
+        "feedback.create_feedback_issue.entered",
+        tags={
+            "referrer": source.value,
+        },
+    )
 
     project = Project.objects.get_from_cache(id=project_id)
 
+    should_filter, filter_reason = should_filter_feedback(event, project_id, source)
+    if should_filter:
+        track_outcome(
+            org_id=project.organization_id,
+            project_id=project_id,
+            key_id=None,
+            outcome=Outcome.INVALID,
+            reason=filter_reason,
+            timestamp=datetime.fromtimestamp(event["timestamp"], UTC),
+            event_id=event["event_id"],
+            category=DataCategory.USER_REPORT_V2,
+            quantity=1,
+        )
+        return None
+
+    feedback_message = event["contexts"]["feedback"]["message"]
+
+    # Spam detection.
     is_message_spam = None
-    if features.has(
-        "organizations:user-feedback-spam-filter-ingest", project.organization
-    ) and project.get_option("sentry:feedback_ai_spam_detection"):
+    if spam_detection_enabled(project):
         try:
-            is_message_spam = is_spam(event["contexts"]["feedback"]["message"])
+            is_message_spam = is_spam(feedback_message)
         except Exception:
             # until we have LLM error types ironed out, just catch all exceptions
-            logger.exception("Error checking if message is spam")
+            logger.exception("Error checking if message is spam", extra={"project_id": project_id})
+        metrics.incr(
+            "feedback.create_feedback_issue.spam_detection",
+            tags={
+                "is_spam": is_message_spam,
+                "referrer": source.value,
+            },
+            sample_rate=1.0,
+        )
+
+    # Removes associated_event_id from event if it is invalid
+    associated_event_id = get_path(event, "contexts", "feedback", "associated_event_id")
+
+    if associated_event_id:
+        try:
+            UUID(str(associated_event_id))
+        except ValueError:
+            associated_event_id = None
+            event["contexts"]["feedback"].pop("associated_event_id", "")
 
     # Note that some of the fields below like title and subtitle
     # are not used by the feedback UI, but are required.
@@ -215,7 +340,7 @@ def create_feedback_issue(event, project_id: int, source: FeedbackCreationSource
         project_id=project_id,
         fingerprint=issue_fingerprint,  # random UUID for fingerprint so feedbacks are grouped individually
         issue_title="User Feedback",
-        subtitle=event["contexts"]["feedback"]["message"],
+        subtitle=feedback_message,
         resource_id=None,
         evidence_data=evidence_data,
         evidence_display=evidence_display,
@@ -234,32 +359,46 @@ def create_feedback_issue(event, project_id: int, source: FeedbackCreationSource
     }
     event_fixed = fix_for_issue_platform(event_data)
 
+    # Set the user.email tag since we want to be able to display user.email on the feedback UI as a tag
+    # as well as be able to write alert conditions on it
+    user_email = get_path(event_fixed, "user", "email")
+    if user_email and "user.email" not in event_fixed["tags"]:
+        event_fixed["tags"]["user.email"] = user_email
+
+    # add the associated_event_id and has_linked_error to tags
+    if associated_event_id:
+        event_fixed["tags"]["associated_event_id"] = associated_event_id
+        event_fixed["tags"]["has_linked_error"] = "true"
+    else:
+        event_fixed["tags"]["has_linked_error"] = "false"
+
+    if event_fixed.get("release"):
+        event_fixed["tags"]["release"] = event_fixed["release"]
+
     # make sure event data is valid for issue platform
     validate_issue_platform_event_schema(event_fixed)
 
-    if not project.flags.has_feedbacks:
-        first_feedback_received.send_robust(project=project, sender=Project)
+    # Analytics
+    set_project_flag_and_signal(project, "has_feedbacks", first_feedback_received)
 
-    if (
-        source
-        in [
-            FeedbackCreationSource.NEW_FEEDBACK_ENVELOPE,
-            FeedbackCreationSource.NEW_FEEDBACK_DJANGO_ENDPOINT,
-        ]
-        and not project.flags.has_new_feedbacks
-    ):
-        first_new_feedback_received.send_robust(project=project, sender=Project)
+    if source == FeedbackCreationSource.NEW_FEEDBACK_ENVELOPE:
+        set_project_flag_and_signal(project, "has_new_feedbacks", first_new_feedback_received)
 
+    # Send to issue platform for processing.
     produce_occurrence_to_kafka(
         payload_type=PayloadType.OCCURRENCE, occurrence=occurrence, event_data=event_fixed
     )
+    # Mark as spam. We need this since IP doesn't currently support an initial status of IGNORED.
     if is_message_spam:
         auto_ignore_spam_feedbacks(project, issue_fingerprint)
     metrics.incr(
         "feedback.create_feedback_issue.produced_occurrence",
-        tags={"referrer": source.value},
+        tags={
+            "referrer": source.value,
+        },
         sample_rate=1.0,
     )
+
     track_outcome(
         org_id=project.organization_id,
         project_id=project_id,
@@ -272,87 +411,14 @@ def create_feedback_issue(event, project_id: int, source: FeedbackCreationSource
         quantity=1,
     )
 
-
-def validate_issue_platform_event_schema(event_data):
-    """
-    The issue platform schema validation does not run in dev atm so we have to do the validation
-    ourselves, or else our tests are not representative of what happens in prod.
-    """
-    try:
-        jsonschema.validate(event_data, EVENT_PAYLOAD_SCHEMA)
-    except jsonschema.exceptions.ValidationError:
-        try:
-            jsonschema.validate(event_data, LEGACY_EVENT_PAYLOAD_SCHEMA)
-        except jsonschema.exceptions.ValidationError:
-            metrics.incr("feedback.create_feedback_issue.invalid_schema")
-            raise
-
-
-class UserReportShimDict(TypedDict):
-    name: str
-    email: str
-    comments: str
-    event_id: str
-    level: str
-
-
-def shim_to_feedback(
-    report: UserReportShimDict,
-    event: Event | GroupEvent,
-    project: Project,
-    source: FeedbackCreationSource,
-):
-    """
-    takes user reports from the legacy user report form/endpoint and
-    user reports that come from relay envelope ingestion and
-    creates a new User Feedback from it.
-    User feedbacks are an event type, so we try and grab as much from the
-    legacy user report and event to create the new feedback.
-    """
-    try:
-        feedback_event: dict[str, Any] = {
-            "contexts": {
-                "feedback": {
-                    "name": report.get("name", ""),
-                    "contact_email": report["email"],
-                    "message": report["comments"],
-                },
-            },
-        }
-
-        if event:
-            feedback_event["contexts"]["feedback"]["associated_event_id"] = event.event_id
-
-            if get_path(event.data, "contexts", "replay", "replay_id"):
-                feedback_event["contexts"]["replay"] = event.data["contexts"]["replay"]
-                feedback_event["contexts"]["feedback"]["replay_id"] = event.data["contexts"][
-                    "replay"
-                ]["replay_id"]
-            feedback_event["timestamp"] = event.datetime.timestamp()
-            feedback_event["level"] = event.data["level"]
-            feedback_event["platform"] = event.platform
-            feedback_event["level"] = event.data["level"]
-            feedback_event["environment"] = event.get_environment().name
-            feedback_event["tags"] = [list(item) for item in event.tags]
-
-        else:
-            metrics.incr("feedback.user_report.missing_event", sample_rate=1.0)
-
-            feedback_event["timestamp"] = datetime.utcnow().timestamp()
-            feedback_event["platform"] = "other"
-            feedback_event["level"] = report.get("level", "info")
-
-            if report.get("event_id"):
-                feedback_event["contexts"]["feedback"]["associated_event_id"] = report["event_id"]
-
-        create_feedback_issue(feedback_event, project.id, source)
-    except Exception:
-        logger.exception(
-            "Error attempting to create new User Feedback from Shiming old User Report"
-        )
+    return event_fixed
 
 
 def auto_ignore_spam_feedbacks(project, issue_fingerprint):
+    """
+    Marks an issue as spam with a STATUS_CHANGE kafka message. The IGNORED status allows the occurrence to skip alerts
+    and be picked up by frontend spam queries.
+    """
     if features.has("organizations:user-feedback-spam-filter-actions", project.organization):
         metrics.incr("feedback.spam-detection-actions.set-ignored")
         produce_occurrence_to_kafka(
@@ -364,3 +430,81 @@ def auto_ignore_spam_feedbacks(project, issue_fingerprint):
                 new_substatus=GroupSubStatus.FOREVER,
             ),
         )
+
+
+###########
+# Shim code
+###########
+
+
+def shim_to_feedback(
+    report: UserReportDict,
+    event: Event | GroupEvent,
+    project: Project,
+    source: FeedbackCreationSource,
+):
+    """
+    takes user reports from the legacy user report form/endpoint and
+    user reports that come from relay envelope ingestion and
+    creates a new User Feedback from it.
+    User feedbacks are an event type, so we try and grab as much from the
+    legacy user report and event to create the new feedback.
+    """
+    if is_in_feedback_denylist(project.organization):
+        track_outcome(
+            org_id=project.organization_id,
+            project_id=project.id,
+            key_id=None,
+            outcome=Outcome.RATE_LIMITED,
+            reason="feedback_denylist",
+            timestamp=datetime.fromisoformat(event.timestamp),
+            event_id=event.event_id,
+            category=DataCategory.USER_REPORT_V2,
+            quantity=1,
+        )
+        return
+
+    try:
+        name = (
+            report.get("name")
+            or get_path(event.data, "user", "name")
+            or get_path(event.data, "user", "username")
+            or ""
+        )
+        contact_email = report.get("email") or get_path(event.data, "user", "email") or ""
+
+        feedback_event: dict[str, Any] = {
+            "contexts": {
+                "feedback": {
+                    "name": name,
+                    "contact_email": contact_email,
+                    "message": report["comments"],
+                    "associated_event_id": event.event_id,
+                },
+            },
+        }
+
+        if get_path(event.data, "contexts", "replay", "replay_id"):
+            feedback_event["contexts"]["replay"] = event.data["contexts"]["replay"]
+            feedback_event["contexts"]["feedback"]["replay_id"] = event.data["contexts"]["replay"][
+                "replay_id"
+            ]
+
+        if get_path(event.data, "contexts", "trace", "trace_id"):
+            feedback_event["contexts"]["trace"] = event.data["contexts"]["trace"]
+
+        feedback_event["timestamp"] = event.datetime.timestamp()
+        feedback_event["platform"] = event.platform
+        feedback_event["level"] = event.data["level"]
+        feedback_event["environment"] = event.get_environment().name
+        feedback_event["tags"] = [list(item) for item in event.tags]
+
+        # Entrypoint for "new" (issue platform based) feedback. This emits outcomes.
+        create_feedback_issue(feedback_event, project.id, source)
+    except Exception:
+        logger.exception("Error attempting to create new user feedback by shimming a user report")
+        metrics.incr("feedback.shim_to_feedback.failed", tags={"referrer": source.value})
+
+
+def is_in_feedback_denylist(organization):
+    return organization.slug in options.get("feedback.organizations.slug-denylist")

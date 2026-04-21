@@ -22,15 +22,19 @@ describe('SentryAppExternalIssueForm', () => {
   });
   const component = SentryAppComponentFixture();
   const sentryApp = SentryAppFixture();
-  const sentryAppInstallation = SentryAppInstallationFixture({});
+  const sentryAppInstallation = SentryAppInstallationFixture();
   const submitUrl = `/sentry-app-installations/${sentryAppInstallation.uuid}/external-issue-actions/`;
-  let externalIssueRequest;
+  let externalIssueRequest!: jest.Mock<any, any>;
 
   beforeEach(() => {
     externalIssueRequest = MockApiClient.addMockResponse({
       url: submitUrl,
       method: 'POST',
       body: {},
+    });
+    MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/issues/1/external-issues/`,
+      body: [],
     });
   });
 
@@ -161,10 +165,14 @@ describe('SentryAppExternalIssueForm Async Field', () => {
     permalink: 'https://sentry.io/organizations/sentry/issues/123/?project=1',
   });
   const sentryApp = SentryAppFixture();
-  const sentryAppInstallation = SentryAppInstallationFixture({});
+  const sentryAppInstallation = SentryAppInstallationFixture();
 
-  afterEach(() => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/issues/1/external-issues/`,
+      body: [],
+    });
   });
 
   it('renders each required_fields field', async function () {
@@ -207,11 +215,15 @@ describe('SentryAppExternalIssueForm Dependent fields', () => {
     permalink: 'https://sentry.io/organizations/sentry/issues/123/?project=1',
   });
   const sentryApp = SentryAppFixture();
-  const sentryAppInstallation = SentryAppInstallationFixture({});
+  const sentryAppInstallation = SentryAppInstallationFixture();
   const component = SentryAppComponentDependentFixture();
 
-  afterEach(() => {
+  beforeEach(() => {
     MockApiClient.clearMockResponses();
+    MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/issues/1/external-issues/`,
+      body: [],
+    });
   });
 
   it('load options for field that has dependencies when the dependent option is selected', async () => {

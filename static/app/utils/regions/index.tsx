@@ -13,19 +13,20 @@ enum RegionFlagIndicator {
   DE = '🇪🇺',
 }
 
-export interface RegionData {
+interface RegionData {
   displayName: string;
   name: string;
   url: string;
   flag?: RegionFlagIndicator;
 }
 
-export function getRegionDisplayName(region: Region): string {
+function getRegionDisplayName(region: Region): string {
   return RegionDisplayName[region.name.toUpperCase()] ?? region.name;
 }
 
-export function getRegionFlagIndicator(region: Region): RegionFlagIndicator | undefined {
+function getRegionFlagIndicator(region: Region): RegionFlagIndicator | undefined {
   const regionName = region.name.toUpperCase();
+  // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
   return RegionFlagIndicator[regionName];
 }
 
@@ -56,16 +57,21 @@ export function getRegions(): Region[] {
   return ConfigStore.get('regions') ?? [];
 }
 
-export function getRegionChoices(): [string, string][] {
+export function getRegionChoices(exclude: RegionData[] = []): Array<[string, string]> {
   const regions = getRegions();
+  const excludedRegionNames = exclude.map(region => region.name);
 
-  return regions.map(region => {
-    const {url} = region;
-    return [
-      url,
-      `${getRegionFlagIndicator(region) || ''} ${getRegionDisplayName(region)}`,
-    ];
-  });
+  return regions
+    .filter(region => {
+      return !excludedRegionNames.includes(region.name);
+    })
+    .map(region => {
+      const {url} = region;
+      return [
+        url,
+        `${getRegionFlagIndicator(region) || ''} ${getRegionDisplayName(region)}`,
+      ];
+    });
 }
 
 export function shouldDisplayRegions(): boolean {

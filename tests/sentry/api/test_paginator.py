@@ -34,10 +34,9 @@ from sentry.api.paginator import (
 from sentry.incidents.models.alert_rule import AlertRule
 from sentry.incidents.models.incident import Incident
 from sentry.models.rule import Rule
-from sentry.models.user import User
 from sentry.testutils.cases import APITestCase, SnubaTestCase, TestCase
-from sentry.testutils.helpers.datetime import iso_format
 from sentry.testutils.silo import control_silo_test
+from sentry.users.models.user import User
 from sentry.utils.cursors import Cursor
 from sentry.utils.snuba import raw_snql_query
 
@@ -429,7 +428,7 @@ def test_reverse_bisect_left():
 
 class SequencePaginatorTestCase(SimpleTestCase):
     def test_empty_results(self):
-        paginator = SequencePaginator([])
+        paginator: SequencePaginator[None] = SequencePaginator([])
         result = paginator.get_result(5)
         assert list(result) == []
         assert result.prev == Cursor(0, 0, True, False)
@@ -925,7 +924,7 @@ class CallbackPaginatorTest(APITestCase, SnubaTestCase):
                 project_id=self.project.id,
                 data={
                     "event_id": str(i) * 32,
-                    "timestamp": iso_format(self.now - timedelta(minutes=2)),
+                    "timestamp": (self.now - timedelta(minutes=2)).isoformat(),
                 },
             )
 

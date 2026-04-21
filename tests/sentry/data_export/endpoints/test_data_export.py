@@ -177,7 +177,9 @@ class DataExportTest(APITestCase):
         payload = self.make_payload("discover", {"field": ["min()"]})
         with self.feature("organizations:discover-query"):
             response = self.get_error_response(self.org.slug, status_code=400, **payload)
-        assert response.data == {"non_field_errors": ["min: expected 1 argument(s)"]}
+        assert response.data == {
+            "non_field_errors": ["min: expected 1 argument(s) but got 0 argument(s)"]
+        }
 
     @freeze_time("2020-02-27 12:07:37")
     def test_export_invalid_date_params(self):
@@ -327,6 +329,34 @@ class DataExportTest(APITestCase):
         assert query_info["field"] == ["title", "count()"]
         assert query_info["dataset"] == "issuePlatform"
 
+    def test_valid_dataset_transactions(self):
+        """
+        Tests that the transactions dataset is valid
+        """
+        payload = self.make_payload(
+            "discover", {"field": ["title", "count()"], "dataset": "transactions"}
+        )
+        with self.feature(["organizations:discover-query"]):
+            response = self.get_success_response(self.org.slug, status_code=201, **payload)
+        data_export = ExportedData.objects.get(id=response.data["id"])
+        query_info = data_export.query_info
+        assert query_info["field"] == ["title", "count()"]
+        assert query_info["dataset"] == "transactions"
+
+    def test_valid_dataset_errors(self):
+        """
+        Tests that the errors dataset is valid
+        """
+        payload = self.make_payload(
+            "discover", {"field": ["title", "count()"], "dataset": "errors"}
+        )
+        with self.feature(["organizations:discover-query"]):
+            response = self.get_success_response(self.org.slug, status_code=201, **payload)
+        data_export = ExportedData.objects.get(id=response.data["id"])
+        query_info = data_export.query_info
+        assert query_info["field"] == ["title", "count()"]
+        assert query_info["dataset"] == "errors"
+
     def test_invalid_dataset(self):
         """
         Ensures that equations are handled
@@ -337,3 +367,25 @@ class DataExportTest(APITestCase):
         with self.feature(["organizations:discover-query"]):
             response = self.get_response(self.org.slug, **payload)
         assert response.status_code == 400
+
+    def test_is_query(self):
+        """
+        is queries should work with the errors dataset
+        """
+        payload = self.make_payload(
+            "discover",
+            {
+                "field": ["title", "project", "user.display", "timestamp"],
+                "dataset": "errors",
+                "query": "is:unresolved",
+                "per_page": 50,
+                "sort": "-timestamp",
+            },
+        )
+        with self.feature(["organizations:discover-query"]):
+            response = self.get_success_response(self.org.slug, status_code=201, **payload)
+        data_export = ExportedData.objects.get(id=response.data["id"])
+        query_info = data_export.query_info
+        assert query_info["field"] == ["title", "project", "user.display", "timestamp"]
+        assert query_info["dataset"] == "errors"
+        assert query_info["query"] == "is:unresolved"

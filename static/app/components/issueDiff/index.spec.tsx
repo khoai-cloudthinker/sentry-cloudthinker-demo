@@ -15,7 +15,7 @@ describe('IssueDiff', function () {
   const entries123Base = Entries123Base();
   const api = new MockApiClient();
   const organization = OrganizationFixture();
-  const project = ProjectFixture({features: ['similarity-embeddings']});
+  const project = ProjectFixture();
 
   beforeEach(function () {
     MockApiClient.addMockResponse({
@@ -58,6 +58,15 @@ describe('IssueDiff', function () {
         targetIssueId="target"
         orgId="org-slug"
         project={project}
+        location={{
+          pathname: '',
+          query: {cursor: '0:1:1', statsPeriod: '14d'},
+          search: '',
+          hash: '',
+          state: null,
+          action: 'PUSH',
+          key: 'default',
+        }}
       />
     );
     expect(screen.queryByTestId('split-diff')).not.toBeInTheDocument();
@@ -74,6 +83,16 @@ describe('IssueDiff', function () {
         project={project}
         organization={organization}
         shouldBeGrouped="Yes"
+        location={{
+          pathname: '',
+          query: {cursor: '0:1:1', statsPeriod: '14d'},
+          search: '',
+          hash: '',
+          state: null,
+          action: 'PUSH',
+          key: 'default',
+        }}
+        hasSimilarityEmbeddingsProjectFeature
       />
     );
 
@@ -103,6 +122,15 @@ describe('IssueDiff', function () {
         targetIssueId="target"
         orgId="org-slug"
         project={project}
+        location={{
+          pathname: '',
+          query: {cursor: '0:1:1', statsPeriod: '14d'},
+          search: '',
+          hash: '',
+          state: null,
+          action: 'PUSH',
+          key: 'default',
+        }}
       />
     );
 

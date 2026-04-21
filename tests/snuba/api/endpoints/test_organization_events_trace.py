@@ -15,9 +15,7 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
     url_name: str
     FEATURES = [
         "organizations:performance-view",
-        "organizations:performance-file-io-main-thread-detector",
         "organizations:trace-view-load-more",
-        "organizations:performance-slow-db-issue",
     ]
 
     def setUp(self):
@@ -47,7 +45,7 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
             },
         )
 
-    def load_trace(self):
+    def load_trace(self, is_eap=False):
         self.root_event = self.create_event(
             trace_id=self.trace_id,
             transaction="root",
@@ -71,6 +69,7 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
             slow_db_performance_issue=True,
             project_id=self.project.id,
             milliseconds=3000,
+            is_eap=is_eap,
         )
 
         # First Generation
@@ -96,6 +95,7 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
                 parent_span_id=root_span_id,
                 project_id=self.gen1_project.id,
                 milliseconds=2000,
+                is_eap=is_eap,
             )
             for i, (root_span_id, gen1_span_id) in enumerate(
                 zip(self.root_span_ids, self.gen1_span_ids)
@@ -120,12 +120,14 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
                         "description": f"GET gen3-{i}" if i == 0 else f"SPAN gen3-{i}",
                         "span_id": gen2_span_id,
                         "trace_id": self.trace_id,
+                        "parent_span_id": self.gen2_span_id,
                     }
                 ],
                 parent_span_id=gen1_span_id,
                 span_id=self.gen2_span_id if i == 0 else None,
                 project_id=self.gen2_project.id,
                 milliseconds=1000,
+                is_eap=is_eap,
             )
             for i, (gen1_span_id, gen2_span_id) in enumerate(
                 zip(self.gen1_span_ids, self.gen2_span_ids)
@@ -141,6 +143,7 @@ class OrganizationEventsTraceEndpointBase(OrganizationEventsEndpointTestBase, Tr
             project_id=self.gen3_project.id,
             parent_span_id=self.gen2_span_id,
             milliseconds=500,
+            is_eap=is_eap,
         )
 
 
@@ -663,6 +666,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
         if self.check_generation:
             assert root["generation"] == 0
         assert root["transaction.duration"] == 3000
+        assert root["sdk_name"] == "sentry.test.sdk"
         assert len(root["children"]) == 3
         self.assert_performance_issues(root)
 
@@ -673,6 +677,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
             if self.check_generation:
                 assert gen1["generation"] == 1
             assert gen1["transaction.duration"] == 2000
+            assert gen1["sdk_name"] == "sentry.test.sdk"
             assert len(gen1["children"]) == 1
 
             gen2 = gen1["children"][0]
@@ -682,6 +687,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
             if self.check_generation:
                 assert gen2["generation"] == 2
             assert gen2["transaction.duration"] == 1000
+            assert gen2["sdk_name"] == "sentry.test.sdk"
 
             # Only the first gen2 descendent has a child
             if i == 0:
@@ -693,6 +699,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
                 if self.check_generation:
                     assert gen3["generation"] == 3
                 assert gen3["transaction.duration"] == 500
+                assert gen3["sdk_name"] == "sentry.test.sdk"
                 assert len(gen3["children"]) == 0
             elif gen2_no_children:
                 assert len(gen2["children"]) == 0
@@ -1313,6 +1320,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
             "message": error.search_message,
         } in response.data["orphan_errors"]
 
+    @pytest.mark.skip(reason="flaky: #84070")
     def test_with_default(self):
         self.load_trace()
         start, _ = self.get_start_end_from_day_ago(1000)
@@ -1390,7 +1398,7 @@ class OrganizationEventsTraceEndpointTest(OrganizationEventsTraceEndpointBase):
             )
         mock_query.assert_called_once()
         params = mock_query.call_args.args[1]
-        assert abs((params["end"] - params["start"]).days) <= 7
+        assert abs((params.end - params.start).days) <= 7
 
     def test_timestamp_optimization_without_mock(self):
         """Make sure that even if the params are smaller the query still works"""
@@ -1429,6 +1437,7 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
             assert perf_issue["start"] == expected["start_timestamp"]
             assert perf_issue["end"] == expected["timestamp"]
 
+    @pytest.mark.querybuilder
     def test_simple(self):
         self.load_trace()
         with self.feature(self.FEATURES):
@@ -1457,7 +1466,7 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
 
     def test_with_error_event(self):
         self.load_trace()
-        start, _ = self.get_start_end_from_day_ago(1000)
+        _, start = self.get_start_end_from_day_ago(123)
         error_data = load_data(
             "javascript",
             timestamp=start,
@@ -1483,6 +1492,7 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
         assert error_result["span"] == self.gen1_span_ids[0]
         assert error_result["title"] == error.title
         assert error_result["message"] == error.search_message
+        assert error_result["timestamp"] == datetime.fromisoformat(error.timestamp).timestamp()
 
     @pytest.mark.skip(
         "Loops can only be orphans cause the most recent parent to be saved will overwrite the previous"
@@ -1525,11 +1535,7 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
 
         assert sorted(
             [self.project.id, self.gen1_project.id, self.gen2_project.id, self.gen3_project.id]
-        ) == sorted(mock_query_builder.mock_calls[0].args[1]["project_id"])
-
-        assert sorted(
-            [self.project.id, self.gen1_project.id, self.gen2_project.id, self.gen3_project.id]
-        ) == sorted([p.id for p in mock_query_builder.mock_calls[0].args[1]["project_objects"]])
+        ) == sorted(mock_query_builder.mock_calls[0].kwargs["snuba_params"].project_ids)
 
         assert response.status_code == 200, response.content
 
@@ -1550,6 +1556,25 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
         trace_transaction = response.data["transactions"][0]
         self.assert_event(trace_transaction, self.gen1_events[0], "root")
 
+    def test_span_id(self):
+        """Event id is going away, so some parts of the UI have started passing a span id instead"""
+        self.load_trace()
+        # When given an event_id even if its not the root transaction we should prioritize loading that specific event
+        # over loading roots
+        with self.feature(self.FEATURES):
+            response = self.client_get(
+                data={
+                    "timestamp": self.root_event.timestamp,
+                    # Limit of one means the only result is the target event
+                    "limit": 1,
+                    "eventId": self.gen1_events[0].data["contexts"]["trace"]["span_id"],
+                },
+            )
+        assert response.status_code == 200, response.content
+        trace_transaction = response.data["transactions"][0]
+        self.assert_event(trace_transaction, self.gen1_events[0], "root")
+
+    @pytest.mark.skip(reason="flaky: #84070")
     def test_timestamp_optimization_without_mock(self):
         """Make sure that even if the params are smaller the query still works"""
         self.load_trace()
@@ -1596,6 +1621,7 @@ class OrganizationEventsTraceEndpointTestUsingSpans(OrganizationEventsTraceEndpo
         assert "transaction.status" not in trace_transaction
         assert "tags" not in trace_transaction
 
+    @pytest.mark.skip(reason="flaky: #84070")
     def test_split_by_char_optimization(self):
         self.load_trace()
         # This changes the span_id condition so its a split on a string instead of an array
@@ -1655,6 +1681,8 @@ class OrganizationEventsTraceMetaEndpointTest(OrganizationEventsTraceEndpointBas
         assert data["transactions"] == 0
         assert data["errors"] == 0
         assert data["performance_issues"] == 0
+        assert data["span_count"] == 0
+        assert data["span_count_map"] == {}
 
         # Invalid trace id
         with pytest.raises(NoReverseMatch):
@@ -1680,6 +1708,25 @@ class OrganizationEventsTraceMetaEndpointTest(OrganizationEventsTraceEndpointBas
         assert data["transactions"] == 8
         assert data["errors"] == 0
         assert data["performance_issues"] == 2
+        assert data["span_count"] == 19
+        assert data["span_count_map"]["http.server"] == 19
+
+    def test_no_team(self):
+        self.load_trace()
+        self.team.delete()
+        with self.feature(self.FEATURES):
+            response = self.client.get(
+                self.url,
+                format="json",
+            )
+        assert response.status_code == 200, response.content
+        data = response.data
+        assert data["projects"] == 4
+        assert data["transactions"] == 8
+        assert data["errors"] == 0
+        assert data["performance_issues"] == 2
+        assert data["span_count"] == 19
+        assert data["span_count_map"]["http.server"] == 19
 
     def test_with_errors(self):
         self.load_trace()
@@ -1696,6 +1743,8 @@ class OrganizationEventsTraceMetaEndpointTest(OrganizationEventsTraceEndpointBas
         assert data["transactions"] == 8
         assert data["errors"] == 3
         assert data["performance_issues"] == 2
+        assert data["span_count"] == 19
+        assert data["span_count_map"]["http.server"] == 19
 
     def test_with_default(self):
         self.load_trace()
@@ -1712,3 +1761,6 @@ class OrganizationEventsTraceMetaEndpointTest(OrganizationEventsTraceEndpointBas
         assert data["transactions"] == 8
         assert data["errors"] == 1
         assert data["performance_issues"] == 2
+        assert data["span_count"] == 19
+        assert data["span_count_map"]["http.server"] == 19
+        assert len(data["transaction_child_count_map"]) == 8

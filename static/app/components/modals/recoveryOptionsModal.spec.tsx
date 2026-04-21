@@ -1,9 +1,9 @@
+import type {PropsWithChildren} from 'react';
 import styled from '@emotion/styled';
 import {
   AllAuthenticatorsFixture,
   AuthenticatorsFixture,
 } from 'sentry-fixture/authenticators';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
@@ -13,7 +13,6 @@ import RecoveryOptionsModal from 'sentry/components/modals/recoveryOptionsModal'
 describe('RecoveryOptionsModal', function () {
   const closeModal = jest.fn();
   const mockId = AuthenticatorsFixture().Recovery().authId;
-  const routerContext = RouterContextFixture();
 
   beforeEach(function () {
     MockApiClient.clearMockResponses();
@@ -25,7 +24,7 @@ describe('RecoveryOptionsModal', function () {
   });
 
   function renderComponent() {
-    const styledWrapper = styled(c => c.children);
+    const styledWrapper = styled((c: PropsWithChildren) => c.children);
 
     render(
       <RecoveryOptionsModal
@@ -35,8 +34,7 @@ describe('RecoveryOptionsModal', function () {
         authenticatorName="Authenticator App"
         closeModal={closeModal}
         CloseButton={makeCloseButton(() => {})}
-      />,
-      {context: routerContext}
+      />
     );
   }
 

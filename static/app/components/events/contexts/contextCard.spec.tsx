@@ -1,17 +1,17 @@
-import startCase from 'lodash/startCase';
 import {EventFixture} from 'sentry-fixture/event';
 import {GroupFixture} from 'sentry-fixture/group';
+import {ProjectFixture} from 'sentry-fixture/project';
 
-import {initializeOrg} from 'sentry-test/initializeOrg';
 import {render, screen} from 'sentry-test/reactTestingLibrary';
 
 import ContextCard from 'sentry/components/events/contexts/contextCard';
+import * as iconTools from 'sentry/components/events/contexts/contextIcon';
 
 describe('ContextCard', function () {
+  const group = GroupFixture();
+  const project = ProjectFixture();
   it('renders the card with formatted context data', function () {
     const event = EventFixture();
-    const group = GroupFixture();
-    const {project} = initializeOrg();
     const alias = 'Things in my Vicinity';
     const simpleContext = {
       snack: 'peanut',
@@ -42,7 +42,7 @@ describe('ContextCard', function () {
       />
     );
 
-    expect(screen.getByText(startCase(alias))).toBeInTheDocument();
+    expect(screen.getByText(alias)).toBeInTheDocument();
     Object.entries(simpleContext).forEach(([key, value]) => {
       expect(screen.getByText(key)).toBeInTheDocument();
       expect(screen.getByText(value)).toBeInTheDocument();
@@ -55,12 +55,58 @@ describe('ContextCard', function () {
     });
   });
 
+  it('renders with icons if able', function () {
+    const event = EventFixture();
+    const iconSpy = jest
+      .spyOn(iconTools, 'getLogoImage')
+      .mockReturnValue('data:image/firefox');
+
+    const browserContext = {
+      type: 'browser',
+      name: 'firefox',
+      version: 'Infinity',
+    };
+    const browserCard = render(
+      <ContextCard
+        type="browser"
+        alias="browser"
+        value={browserContext}
+        event={event}
+        group={group}
+        project={project}
+      />
+    );
+    expect(iconSpy.mock.calls[0]![0]).toBe(browserContext.name);
+    expect(screen.getByRole('img')).toBeInTheDocument();
+
+    iconSpy.mockReset();
+    browserCard.unmount();
+
+    const unknownContext = {
+      type: 'default',
+      organization: 'acme',
+      tier: 'gold',
+    };
+    render(
+      <ContextCard
+        type="default"
+        alias="organization"
+        value={unknownContext}
+        event={event}
+        group={group}
+        project={project}
+      />
+    );
+    expect(iconSpy.mock.results).toHaveLength(0);
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  });
+
   it('renders the annotated text and errors', function () {
     const alias = 'broken';
     const event = EventFixture({
       _meta: {
         contexts: {
-          default: {
+          [alias]: {
             error: {
               '': {
                 err: [
@@ -92,8 +138,6 @@ describe('ContextCard', function () {
         },
       },
     });
-    const group = GroupFixture();
-    const {project} = initializeOrg();
     const errorContext = {
       error: '',
       redacted: '',

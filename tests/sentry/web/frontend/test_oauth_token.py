@@ -2,6 +2,7 @@ from functools import cached_property
 
 from django.utils import timezone
 
+from sentry.locks import locks
 from sentry.models.apiapplication import ApiApplication
 from sentry.models.apigrant import ApiGrant
 from sentry.models.apitoken import ApiToken
@@ -202,6 +203,28 @@ class OAuthTokenCodeTest(TestCase):
             },
         )
         assert resp.status_code == 400
+
+    def test_grant_lock(self):
+        self.login_as(self.user)
+
+        # Simulate a concurrent request by using an existing grant
+        # that has its grant lock taken out.
+        lock = locks.get(ApiGrant.get_lock_key(self.grant.id), duration=10, name="api_grant")
+        lock.acquire()
+
+        # Attempt to create a token with the same grant
+        # This should fail because the lock is held by the previous request
+        resp = self.client.post(
+            self.path,
+            {
+                "grant_type": "authorization_code",
+                "code": self.grant.code,
+                "client_id": self.application.client_id,
+                "client_secret": self.client_secret,
+            },
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {"error": "invalid_grant"}
 
     def test_invalid_redirect_uri(self):
         self.login_as(self.user)
@@ -466,7 +489,55 @@ class OAuthTokenRefreshTokenTest(TestCase):
         assert token2.application == self.token.application
         assert token2.user == self.token.user
         assert token2.get_scopes() == self.token.get_scopes()
+        assert self.token.expires_at is not None
+        assert token2.expires_at is not None
         assert token2.expires_at > self.token.expires_at
         assert token2.token != self.token.token
         assert token2.refresh_token != self.token.refresh_token
         assert token2.refresh_token
+
+
+@control_silo_test
+class OAuthTokenOrganizationScopedTest(TestCase):
+    @cached_property
+    def path(self):
+        return "/oauth/token/"
+
+    def setUp(self):
+        super().setUp()
+        self.application = ApiApplication.objects.create(
+            owner=self.user,
+            redirect_uris="https://example.com",
+            scopes=["org:read"],
+            requires_org_level_access=True,
+        )
+        self.client_secret = self.application.client_secret
+        self.grant = ApiGrant.objects.create(
+            user=self.user,
+            application=self.application,
+            redirect_uri="https://example.com",
+            organization_id=self.organization.id,
+        )
+
+    def test_valid_params(self):
+        self.login_as(self.user)
+
+        resp = self.client.post(
+            self.path,
+            {
+                "grant_type": "authorization_code",
+                "redirect_uri": self.application.get_default_redirect_uri(),
+                "code": self.grant.code,
+                "client_id": self.application.client_id,
+                "client_secret": self.client_secret,
+            },
+        )
+
+        assert resp.status_code == 200
+        data = json.loads(resp.content)
+
+        token = ApiToken.objects.get(token=data["access_token"])
+        assert token.application == self.application
+        assert token.user == self.grant.user
+        assert token.get_scopes() == self.grant.get_scopes()
+        assert token.organization_id == self.organization.id

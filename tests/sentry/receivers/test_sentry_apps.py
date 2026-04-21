@@ -3,7 +3,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from sentry.constants import SentryAppInstallationStatus
-from sentry.issues.escalating import manage_issue_states
+from sentry.issues.escalating.escalating import manage_issue_states
 from sentry.issues.ongoing import bulk_transition_group_to_ongoing
 from sentry.models.activity import Activity
 from sentry.models.commit import Commit
@@ -15,7 +15,6 @@ from sentry.models.release import Release
 from sentry.models.repository import Repository
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import APITestCase
-from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.silo import assume_test_silo_mode
 
 # This testcase needs to be an APITestCase because all of the logic to resolve
@@ -24,7 +23,7 @@ from sentry.types.activity import ActivityType
 from sentry.types.group import GroupSubStatus
 
 
-@patch("sentry.tasks.sentry_apps.workflow_notification.delay")
+@patch("sentry.sentry_apps.tasks.sentry_apps.workflow_notification.delay")
 class TestIssueWorkflowNotifications(APITestCase):
     def setUp(self):
         self.issue = self.create_group(project=self.project)
@@ -46,7 +45,6 @@ class TestIssueWorkflowNotifications(APITestCase):
         data.update(_data or {})
         self.client.put(self.url, data=data, format="json")
 
-    @with_feature("organizations:webhooks-unresolved")
     def test_notify_after_regress(self, delay):
         # First we need to resolve the issue
         self.update_issue({})
@@ -69,10 +67,9 @@ class TestIssueWorkflowNotifications(APITestCase):
         )
         assert delay.call_count == 2
 
-    @with_feature("organizations:webhooks-unresolved")
     def test_notify_after_bulk_ongoing(self, delay):
         # First we need to have an ignored issue
-        self.update_issue({"status": "ignored", "substatus": "until_escalating"})
+        self.update_issue({"status": "ignored", "substatus": "archived_until_escalating"})
         bulk_transition_group_to_ongoing(
             from_status=GroupStatus.IGNORED,
             from_substatus=GroupSubStatus.UNTIL_ESCALATING,
@@ -87,10 +84,9 @@ class TestIssueWorkflowNotifications(APITestCase):
         )
         assert delay.call_count == 2
 
-    @with_feature("organizations:webhooks-unresolved")
     def test_notify_after_escalating(self, delay):
         # First we need to have an ignored issue
-        self.update_issue({"status": "ignored", "substatus": "until_escalating"})
+        self.update_issue({"status": "ignored", "substatus": "archived_until_escalating"})
         event = self.issue.get_latest_event()
         manage_issue_states(
             group=self.issue,
@@ -230,7 +226,7 @@ class TestIssueWorkflowNotifications(APITestCase):
         assert not delay.called
 
 
-@patch("sentry.tasks.sentry_apps.workflow_notification.delay")
+@patch("sentry.sentry_apps.tasks.sentry_apps.workflow_notification.delay")
 class TestIssueAssigned(APITestCase):
     def setUp(self):
         self.issue = self.create_group(project=self.project)
@@ -301,7 +297,7 @@ class TestIssueAssigned(APITestCase):
         )
 
 
-@patch("sentry.tasks.sentry_apps.build_comment_webhook.delay")
+@patch("sentry.sentry_apps.tasks.sentry_apps.build_comment_webhook.delay")
 class TestComments(APITestCase):
     def setUp(self):
         self.issue = self.create_group(project=self.project)
@@ -323,7 +319,7 @@ class TestComments(APITestCase):
         )
         comment_data = {
             "comment_id": note.id,
-            "timestamp": note.datetime,
+            "timestamp": note.datetime.isoformat(),
             "comment": "hello world",
             "project_slug": self.project.slug,
         }
@@ -342,7 +338,7 @@ class TestComments(APITestCase):
         self.client.put(url, data=data, format="json")
         data = {
             "comment_id": note.id,
-            "timestamp": note.datetime,
+            "timestamp": note.datetime.isoformat(),
             "comment": "goodbye cruel world",
             "project_slug": self.project.slug,
         }
@@ -360,7 +356,7 @@ class TestComments(APITestCase):
         self.client.delete(url, format="json")
         data = {
             "comment_id": note.id,
-            "timestamp": note.datetime,
+            "timestamp": note.datetime.isoformat(),
             "comment": "hello world",
             "project_slug": self.project.slug,
         }
@@ -373,7 +369,7 @@ class TestComments(APITestCase):
         )
 
 
-@patch("sentry.tasks.sentry_apps.workflow_notification.delay")
+@patch("sentry.sentry_apps.tasks.sentry_apps.workflow_notification.delay")
 class TestIssueWorkflowNotificationsForSubscriptionFamily(APITestCase):
     def setUp(self):
         self.issue = self.create_group(project=self.project)

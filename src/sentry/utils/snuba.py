@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
+import math
 import os
 import re
 import time
@@ -12,16 +14,16 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha1
-from typing import Any, Union
+from typing import Any
 from urllib.parse import urlparse
 
 import sentry_sdk
+import sentry_sdk.scope
 import urllib3
 from dateutil.parser import parse as parse_datetime
 from django.conf import settings
 from django.core.cache import cache
-from sentry_sdk import Hub
-from snuba_sdk import MetricsQuery, Request
+from snuba_sdk import DeleteQuery, MetricsQuery, Request
 from snuba_sdk.legacy import json_to_snql
 
 from sentry.models.environment import Environment
@@ -35,6 +37,7 @@ from sentry.models.releases.release_project import ReleaseProject
 from sentry.net.http import connection_from_url
 from sentry.snuba.dataset import Dataset
 from sentry.snuba.events import Columns
+from sentry.snuba.query_sources import QuerySource
 from sentry.snuba.referrer import validate_referrer
 from sentry.utils import json, metrics
 from sentry.utils.dates import outside_retention_with_modified_start
@@ -119,6 +122,9 @@ SPAN_COLUMN_MAP = {
     "project.id": "project_id",
     "span.action": "action",
     "span.description": "description",
+    # message also maps to span description but gets special handling
+    # to support wild card searching by default
+    "message": "description",
     "span.domain": "domain",
     # DO NOT directly expose span.duration, we should always use the alias
     # "span.duration": "duration",
@@ -131,12 +137,13 @@ SPAN_COLUMN_MAP = {
     "transaction": "segment_name",
     "transaction.id": "transaction_id",
     "segment.id": "segment_id",
+    "transaction.span_id": "segment_id",
     "transaction.op": "transaction_op",
     "user": "user",
     "user.id": "sentry_tags[user.id]",
     "user.email": "sentry_tags[user.email]",
     "user.username": "sentry_tags[user.username]",
-    "profile_id": "profile_id",  # deprecated in favour of `profile.id`
+    "user.ip": "sentry_tags[user.ip]",
     "profile.id": "profile_id",
     "cache.hit": "sentry_tags[cache.hit]",
     "transaction.method": "sentry_tags[transaction.method]",
@@ -159,25 +166,85 @@ SPAN_COLUMN_MAP = {
     "origin.transaction": "sentry_tags[transaction]",
     "is_transaction": "is_segment",
     "sdk.name": "sentry_tags[sdk.name]",
+    "sdk.version": "sentry_tags[sdk.version]",
     "trace.status": "sentry_tags[trace.status]",
     "messaging.destination.name": "sentry_tags[messaging.destination.name]",
     "messaging.message.id": "sentry_tags[messaging.message.id]",
+    "messaging.operation.name": "sentry_tags[messaging.operation.name]",
+    "messaging.operation.type": "sentry_tags[messaging.operation.type]",
     "tags.key": "tags.key",
+    "tags.value": "tags.value",
+    "user.geo.subregion": "sentry_tags[user.geo.subregion]",
+    "user.geo.country_code": "sentry_tags[user.geo.country_code]",
 }
 
-METRICS_SUMMARIES_COLUMN_MAP = {
-    "project": "project_id",
+SPAN_EAP_COLUMN_MAP = {
     "id": "span_id",
+    "span_id": "span_id",  # ideally this would be temporary, but unfortunately its heavily hardcoded in the FE
+    "parent_span": "parent_span_id",
+    "organization.id": "organization_id",
+    "project": "project_id",
+    "project.id": "project_id",
+    "project_id": "project_id",
+    "span.action": "attr_str[sentry.action]",
+    # For some reason the decision was made to store description as name? its called description everywhere else though
+    "span.description": "name",
+    "description": "name",
+    # message also maps to span description but gets special handling
+    # to support wild card searching by default
+    "message": "name",
+    # These sample columns are for debugging only and shouldn't be used
+    "sampling_weight": "sampling_weight",
+    "sampling_factor": "sampling_factor",
+    "span.domain": "attr_str[sentry.domain]",
+    "span.group": "attr_str[sentry.group]",
+    "span.op": "attr_str[sentry.op]",
+    "span.category": "attr_str[sentry.category]",
+    "span.self_time": "exclusive_time_ms",
+    "span.status": "attr_str[sentry.status]",
+    "timestamp": "timestamp",
     "trace": "trace_id",
-    "metric": "metric_mri",
-    "timestamp": "end_timestamp",
+    "transaction": "segment_name",
+    "transaction.op": "attr_str[sentry.transaction.op]",
+    # `transaction.id` and `segment.id` is going to be replaced by `transaction.span_id` please do not use
+    # transaction.id is "wrong", its pointing to segment_id to return something for the transistion, but represents the
+    # txn event id(32 char uuid). EAP will no longer be storing this.
+    "transaction.id": "segment_id",
+    "transaction.span_id": "segment_id",
+    "transaction.method": "attr_str[sentry.transaction.method]",
+    "is_transaction": "is_segment",
     "segment.id": "segment_id",
-    "span.duration": "duration_ms",
-    "span.group": "group",
-    "min_metric": "min",
-    "max_metric": "max",
-    "sum_metric": "sum",
-    "count_metric": "count",
+    # We should be able to delete origin.transaction and just use transaction
+    "origin.transaction": "segment_name",
+    # Copy paste, unsure if this is truth in production
+    "cache.item_size": "attr_num[cache.item_size]",
+    "messaging.message.body.size": "attr_num[messaging.message.body.size]",
+    "messaging.message.receive.latency": "attr_num[messaging.message.receive.latency]",
+    "messaging.message.retry.count": "attr_num[messaging.message.retry.count]",
+    "messaging.destination.name": "attr_str[sentry.messaging.destination.name]",
+    "messaging.message.id": "attr_str[sentry.messaging.message.id]",
+    "span.status_code": "attr_str[sentry.status_code]",
+    "profile.id": "attr_str[sentry.profile_id]",
+    "replay.id": "attr_str[sentry.replay_id]",
+    "span.ai.pipeline.group": "attr_str[sentry.ai_pipeline_group]",
+    "trace.status": "attr_str[sentry.trace.status]",
+    "browser.name": "attr_str[sentry.browser.name]",
+    "ai.total_tokens.used": "attr_num[ai_total_tokens_used]",
+    "ai.total_cost": "attr_num[ai_total_cost]",
+    "sdk.name": "attr_str[sentry.sdk.name]",
+    "sdk.version": "attr_str[sentry.sdk.version]",
+    "release": "attr_str[sentry.release]",
+    "environment": "attr_str[sentry.environment]",
+    "user": "attr_str[sentry.user]",
+    "user.id": "attr_str[sentry.user.id]",
+    "user.email": "attr_str[sentry.user.email]",
+    "user.username": "attr_str[sentry.user.username]",
+    "user.ip": "attr_str[sentry.user.ip]",
+    "user.geo.subregion": "attr_str[sentry.user.geo.subregion]",
+    "user.geo.country_code": "attr_str[sentry.user.geo.country_code]",
+    "http.decoded_response_content_length": "attr_num[http.decoded_response_content_length]",
+    "http.response_content_length": "attr_num[http.response_content_length]",
+    "http.response_transfer_size": "attr_num[http.response_transfer_size]",
 }
 
 SPAN_COLUMN_MAP.update(
@@ -230,9 +297,9 @@ DATASETS: dict[Dataset, dict[str, str]] = {
     Dataset.Discover: DISCOVER_COLUMN_MAP,
     Dataset.Sessions: SESSIONS_SNUBA_MAP,
     Dataset.Metrics: METRICS_COLUMN_MAP,
-    Dataset.MetricsSummaries: METRICS_SUMMARIES_COLUMN_MAP,
     Dataset.PerformanceMetrics: METRICS_COLUMN_MAP,
     Dataset.SpansIndexed: SPAN_COLUMN_MAP,
+    Dataset.EventsAnalyticsPlatform: SPAN_EAP_COLUMN_MAP,
     Dataset.IssuePlatform: ISSUE_PLATFORM_MAP,
     Dataset.Replays: {},
 }
@@ -247,11 +314,9 @@ DATASET_FIELDS = {
     Dataset.Sessions: SESSIONS_FIELD_LIST,
     Dataset.IssuePlatform: list(ISSUE_PLATFORM_MAP.values()),
     Dataset.SpansIndexed: list(SPAN_COLUMN_MAP.values()),
-    Dataset.MetricsSummaries: list(METRICS_SUMMARIES_COLUMN_MAP.values()),
+    Dataset.EventsAnalyticsPlatform: list(SPAN_EAP_COLUMN_MAP.values()),
 }
 
-SNUBA_OR = "or"
-SNUBA_AND = "and"
 OPERATOR_TO_FUNCTION = {
     "LIKE": "like",
     "NOT LIKE": "notLike",
@@ -427,27 +492,52 @@ class RetrySkipTimeout(urllib3.Retry):
     """
 
     def increment(
-        self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None
+        self,
+        method=None,
+        url=None,
+        response=None,
+        error=None,
+        _pool=None,
+        _stacktrace=None,
     ):
         """
         Just rely on the parent class unless we have a read timeout. In that case
         immediately give up
         """
-        if error and isinstance(error, urllib3.exceptions.ReadTimeoutError):
-            raise error.with_traceback(_stacktrace)
+        with sentry_sdk.start_span(op="snuba_pool.retry.increment") as span:
+            # This next block is all debugging to try to track down a bug where we're seeing duplicate snuba requests
+            # Wrapping the entire thing in a try/except to be safe cause none of it actually needs to run
+            try:
+                if error:
+                    error_class = error.__class__
+                    module = error_class.__module__
+                    name = error_class.__name__
+                    span.set_tag("snuba_pool.retry.error", f"{module}.{name}")
+                else:
+                    span.set_tag("snuba_pool.retry.error", "None")
+                span.set_tag("snuba_pool.retry.total", self.total)
+                span.set_tag("snuba_pool.response.status", "unknown")
+                if response:
+                    if response.status:
+                        span.set_tag("snuba_pool.response.status", response.status)
+            except Exception:
+                pass
 
-        metrics.incr(
-            "snuba.client.retry",
-            tags={"method": method, "path": urlparse(url).path if url else None},
-        )
-        return super().increment(
-            method=method,
-            url=url,
-            response=response,
-            error=error,
-            _pool=_pool,
-            _stacktrace=_stacktrace,
-        )
+            if error and isinstance(error, urllib3.exceptions.ReadTimeoutError):
+                raise error.with_traceback(_stacktrace)
+
+            metrics.incr(
+                "snuba.client.retry",
+                tags={"method": method, "path": urlparse(url).path if url else None},
+            )
+            return super().increment(
+                method=method,
+                url=url,
+                response=response,
+                error=error,
+                _pool=_pool,
+                _stacktrace=_stacktrace,
+            )
 
 
 _snuba_pool = connection_from_url(
@@ -495,6 +585,15 @@ def get_snuba_column_name(name, dataset=Dataset.Events):
 
     if not name or name.startswith("tags[") or QUOTED_LITERAL_RE.match(name):
         return name
+
+    if name.startswith("flags["):
+        # Flags queries are valid for the events dataset only. For other datasets we
+        # query the tags expecting to find nothing. We can't return `None` or otherwise
+        # short-circuit a query or filter that wouldn't be valid in its context.
+        if dataset == Dataset.Events:
+            return name
+        else:
+            return f"tags[{name.replace("[", "").replace("]", "").replace('"', "")}]"
 
     measurement_name = get_measurement_name(name)
     span_op_breakdown_name = get_span_op_breakdown_name(name)
@@ -566,7 +665,9 @@ def get_organization_id_from_project_ids(project_ids: Sequence[int]) -> int:
     return organization_id
 
 
-def infer_project_ids_from_related_models(filter_keys: Mapping[str, Sequence[int]]) -> list[int]:
+def infer_project_ids_from_related_models(
+    filter_keys: Mapping[str, Sequence[int]],
+) -> list[int]:
     ids = [set(get_related_project_ids(k, filter_keys[k])) for k in filter_keys]
     return list(set.union(*ids))
 
@@ -728,7 +829,7 @@ def _prepare_query_params(query_params: SnubaQueryParams, referrer: str | None =
             "groupby": query_params.groupby,
             "conditions": query_params_conditions,
             "aggregations": query_params.aggregations,
-            "granularity": query_params.rollup,  # TODO name these things the same
+            "granularity": query_params.rollup,  # TODO: name these things the same
         }
     )
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
@@ -841,10 +942,31 @@ def raw_query(
     return bulk_raw_query([snuba_params], referrer=referrer, use_cache=use_cache)[0]
 
 
-SnubaQuery = Union[Request, MutableMapping[str, Any]]
 Translator = Callable[[Any], Any]
-RequestQueryBody = tuple[Request, Translator, Translator]
-LegacyQueryBody = tuple[MutableMapping[str, Any], Translator, Translator]
+
+
+@dataclasses.dataclass(frozen=True)
+class SnubaRequest:
+    request: Request
+    referrer: str | None  # TODO: this should use the referrer Enum
+    forward: Translator
+    reverse: Translator
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self):
+        if self.referrer:
+            validate_referrer(self.referrer)
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        headers: MutableMapping[str, str] = {}
+        if self.referrer:
+            headers["referer"] = self.referrer
+        return headers
+
+
 # TODO: Would be nice to make this a concrete structure
 ResultSet = list[Mapping[str, Any]]
 
@@ -853,6 +975,9 @@ def raw_snql_query(
     request: Request,
     referrer: str | None = None,
     use_cache: bool = False,
+    query_source: (
+        QuerySource | None
+    ) = None,  # TODO: @athena Make this field required after updated all the callsites
 ) -> Mapping[str, Any]:
     """
     Alias for `bulk_snuba_queries`, kept for backwards compatibility.
@@ -860,31 +985,71 @@ def raw_snql_query(
     # XXX (evanh): This function does none of the extra processing that the
     # other functions do here. It does not add any automatic conditions, format
     # results, nothing. Use at your own risk.
-    return bulk_snuba_queries([request], referrer, use_cache)[0]
+    return bulk_snuba_queries(
+        requests=[request],
+        referrer=referrer,
+        use_cache=use_cache,
+        query_source=query_source,
+    )[0]
 
 
 def bulk_snuba_queries(
     requests: list[Request],
     referrer: str | None = None,
     use_cache: bool = False,
+    query_source: (
+        QuerySource | None
+    ) = None,  # TODO: @athena Make this field required after updated all the callsites
+) -> ResultSet:
+    """
+    Alias for `bulk_snuba_queries_with_referrers` that uses the same referrer for every request.
+    """
+
+    metrics.incr("snql.sdk.api", tags={"referrer": referrer or "unknown"})
+
+    return bulk_snuba_queries_with_referrers(
+        [(request, referrer) for request in requests],
+        use_cache=use_cache,
+        query_source=query_source,
+    )
+
+
+def bulk_snuba_queries_with_referrers(
+    requests_with_referrers: list[tuple[Request, str | None]],
+    use_cache: bool = False,
+    query_source: (
+        QuerySource | None
+    ) = None,  # TODO: @athena Make this field required after updated all the callsites
 ) -> ResultSet:
     """
     The main entrypoint to running queries in Snuba. This function accepts
     Requests for either MQL or SnQL queries and runs them on the appropriate endpoint.
+
+    Every request is paired with a referrer to be used for that request.
     """
 
-    metrics.incr("snql.sdk.api", tags={"referrer": referrer or "unknown"})
     if "consistent" in OVERRIDE_OPTIONS:
-        for request in requests:
+        for request, _ in requests_with_referrers:
             request.flags.consistent = OVERRIDE_OPTIONS["consistent"]
 
-    for request in requests:
-        if referrer:
+    for request, referrer in requests_with_referrers:
+        if referrer or query_source:
             request.tenant_ids = request.tenant_ids or dict()
-            request.tenant_ids["referrer"] = referrer
+            if referrer:
+                request.tenant_ids["referrer"] = referrer
+            if query_source:
+                request.tenant_ids["query_source"] = query_source.value
 
-    params = [(request, lambda x: x, lambda x: x) for request in requests]
-    return _apply_cache_and_build_results(params, referrer=referrer, use_cache=use_cache)
+    snuba_requests = [
+        SnubaRequest(
+            request=request,
+            referrer=referrer,
+            forward=lambda x: x,
+            reverse=lambda x: x,
+        )
+        for request, referrer in requests_with_referrers
+    ]
+    return _apply_cache_and_build_results(snuba_requests, use_cache=use_cache)
 
 
 # TODO: This is the endpoint that accepts legacy (non-SnQL/MQL queries)
@@ -899,14 +1064,19 @@ def bulk_raw_query(
     will be converted to SnQL queries before being sent to Snuba.
     """
     params = [_prepare_query_params(param, referrer) for param in snuba_param_list]
-    request_bodies = [
-        (json_to_snql(query, query["dataset"]), forward, reverse)
+    snuba_requests = [
+        SnubaRequest(
+            request=json_to_snql(query, query["dataset"]),
+            referrer=referrer,
+            forward=forward,
+            reverse=reverse,
+        )
         for query, forward, reverse in params
     ]
-    return _apply_cache_and_build_results(request_bodies, referrer=referrer, use_cache=use_cache)
+    return _apply_cache_and_build_results(snuba_requests, use_cache=use_cache)
 
 
-def get_cache_key(query: SnubaQuery) -> str:
+def get_cache_key(query: Request) -> str:
     if isinstance(query, Request):
         hashable = str(query)
     else:
@@ -917,41 +1087,50 @@ def get_cache_key(query: SnubaQuery) -> str:
 
 
 def _apply_cache_and_build_results(
-    snuba_param_list: Sequence[RequestQueryBody],
-    referrer: str | None = None,
+    snuba_requests: Sequence[SnubaRequest],
     use_cache: bool | None = False,
 ) -> ResultSet:
-    headers = {}
-    validate_referrer(referrer)
-    if referrer:
-        headers["referer"] = referrer
+    parent_api: str = "<missing>"
+    scope = sentry_sdk.get_current_scope()
+    if scope.transaction:
+        parent_api = scope.transaction.name
+
     # Store the original position of the query so that we can maintain the order
-    query_param_list = list(enumerate(snuba_param_list))
+    snuba_requests_list: list[tuple[int, SnubaRequest]] = []
+    for i, snuba_request in enumerate(snuba_requests):
+        snuba_request.request.parent_api = parent_api
+        snuba_requests_list.append((i, snuba_request))
 
     results = []
 
+    to_query: list[tuple[int, SnubaRequest, str | None]] = []
+
     if use_cache:
-        cache_keys = [get_cache_key(query_params[0]) for _, query_params in query_param_list]
+        cache_keys = [
+            get_cache_key(snuba_request.request) for _, snuba_request in snuba_requests_list
+        ]
         cache_data = cache.get_many(cache_keys)
-        to_query: list[tuple[int, RequestQueryBody, str | None]] = []
-        for (query_pos, query_params), cache_key in zip(query_param_list, cache_keys):
+        for (query_pos, snuba_request), cache_key in zip(snuba_requests_list, cache_keys):
             cached_result = cache_data.get(cache_key)
-            metric_tags = {"referrer": referrer} if referrer else None
+            metric_tags = {"referrer": snuba_request.referrer} if snuba_request.referrer else None
             if cached_result is None:
                 metrics.incr("snuba.query_cache.miss", tags=metric_tags)
-                to_query.append((query_pos, query_params, cache_key))
+                to_query.append((query_pos, snuba_request, cache_key))
             else:
                 metrics.incr("snuba.query_cache.hit", tags=metric_tags)
                 results.append((query_pos, json.loads(cached_result)))
     else:
-        to_query = [(query_pos, query_params, None) for query_pos, query_params in query_param_list]
+        for query_pos, snuba_request in snuba_requests_list:
+            to_query.append((query_pos, snuba_request, None))
 
     if to_query:
-        query_results = _bulk_snuba_query([item[1] for item in to_query], headers)
+        query_results = _bulk_snuba_query([item[1] for item in to_query])
         for result, (query_pos, _, opt_cache_key) in zip(query_results, to_query):
             if opt_cache_key:
                 cache.set(
-                    opt_cache_key, json.dumps(result), settings.SENTRY_SNUBA_CACHE_TTL_SECONDS
+                    opt_cache_key,
+                    json.dumps(result),
+                    settings.SENTRY_SNUBA_CACHE_TTL_SECONDS,
                 )
             results.append((query_pos, result))
 
@@ -961,94 +1140,124 @@ def _apply_cache_and_build_results(
     return [result[1] for result in results]
 
 
-def _bulk_snuba_query(
-    snuba_param_list: Sequence[RequestQueryBody],
-    headers: Mapping[str, str],
-) -> ResultSet:
-    query_referrer = headers.get("referer", "<unknown>")
+def _is_rejected_query(body: Any) -> bool:
+    return (
+        "quota_allowance" in body
+        and "summary" in body["quota_allowance"]
+        and "rejected_by" in body["quota_allowance"]["summary"]
+        and body["quota_allowance"]["summary"]["rejected_by"] is not None
+    )
 
-    with sentry_sdk.start_span(
-        op="snuba_query",
-        description=query_referrer,
-    ) as span:
-        span.set_tag("snuba.num_queries", len(snuba_param_list))
-        # We set both span + sdk level, this is cause 1 txn/error might query snuba more than once
-        # but we still want to know a general sense of how referrers impact performance
-        span.set_tag("query.referrer", query_referrer)
-        sentry_sdk.set_tag("query.referrer", query_referrer)
 
-        parent_api: str = "<missing>"
-        scope = sentry_sdk.Scope.get_current_scope()
-        if scope.transaction:
-            parent_api = scope.transaction.name
+def _bulk_snuba_query(snuba_requests: Sequence[SnubaRequest]) -> ResultSet:
+    snuba_requests_list = list(snuba_requests)
 
-        if len(snuba_param_list) > 1:
+    with sentry_sdk.start_span(op="snuba_query") as span:
+        span.set_tag("snuba.num_queries", len(snuba_requests_list))
+
+        if len(snuba_requests_list) > 1:
             query_results = list(
                 _query_thread_pool.map(
                     _snuba_query,
                     [
-                        (params, Hub(Hub.current), headers, parent_api)
-                        for params in snuba_param_list
+                        (
+                            sentry_sdk.get_isolation_scope(),
+                            sentry_sdk.get_current_scope(),
+                            snuba_request,
+                        )
+                        for snuba_request in snuba_requests_list
                     ],
                 )
             )
         else:
             # No need to submit to the thread pool if we're just performing a single query
             query_results = [
-                _snuba_query((snuba_param_list[0], Hub(Hub.current), headers, parent_api))
+                _snuba_query(
+                    (
+                        sentry_sdk.get_isolation_scope(),
+                        sentry_sdk.get_current_scope(),
+                        snuba_requests_list[0],
+                    )
+                )
             ]
 
-    results = []
-    for index, item in enumerate(query_results):
-        response, _, reverse = item
-        try:
-            body = json.loads(response.data)
-            if SNUBA_INFO:
-                if "sql" in body:
-                    log_snuba_info(
-                        "{}.sql:\n {}".format(
-                            headers.get("referer", "<unknown>"),
-                            sqlparse.format(body["sql"], reindent_aligned=True),
+        results = []
+        for index, item in enumerate(query_results):
+            referrer, response, _, reverse = item
+            try:
+                body = json.loads(response.data)
+                if SNUBA_INFO:
+                    if "sql" in body:
+                        log_snuba_info(
+                            "{}.sql:\n {}".format(
+                                referrer,
+                                sqlparse.format(body["sql"], reindent_aligned=True),
+                            )
                         )
+                    if "error" in body:
+                        log_snuba_info("{}.err: {}".format(referrer, body["error"]))
+            except ValueError:
+                if response.status != 200:
+                    logger.exception(
+                        "snuba.query.invalid-json",
+                        extra={"response.data": response.data},
                     )
-                if "error" in body:
-                    log_snuba_info(
-                        "{}.err: {}".format(headers.get("referer", "<unknown>"), body["error"])
-                    )
-        except ValueError:
+                    raise SnubaError("Failed to parse snuba error response")
+                raise UnexpectedResponseError(f"Could not decode JSON response: {response.data!r}")
+
+            allocation_policy_prefix = "allocation_policy."
+            bytes_scanned = body.get("profile", {}).get("progress_bytes", None)
+            if bytes_scanned is not None:
+                span.set_data(f"{allocation_policy_prefix}.bytes_scanned", bytes_scanned)
+            if _is_rejected_query(body):
+                quota_allowance_summary = body["quota_allowance"]["summary"]
+                for k, v in quota_allowance_summary.items():
+                    if isinstance(v, dict):
+                        for nested_k, nested_v in v.items():
+                            span.set_tag(allocation_policy_prefix + k + "." + nested_k, nested_v)
+                            sentry_sdk.set_tag(
+                                allocation_policy_prefix + k + "." + nested_k, nested_v
+                            )
+                    else:
+                        span.set_tag(allocation_policy_prefix + k, v)
+                        sentry_sdk.set_tag(allocation_policy_prefix + k, v)
+
             if response.status != 200:
-                logger.exception("snuba.query.invalid-json", extra={"response.data": response.data})
-                raise SnubaError("Failed to parse snuba error response")
-            raise UnexpectedResponseError(f"Could not decode JSON response: {response.data!r}")
-
-        if response.status != 200:
-            _log_request_query(snuba_param_list[index][0])
-            metrics.incr(
-                "snuba.client.api.error",
-                tags={"status_code": response.status, "referrer": query_referrer},
-            )
-            if body.get("error"):
-                error = body["error"]
-                if response.status == 429:
-                    raise RateLimitExceeded(error["message"])
-                elif error["type"] == "schema":
-                    raise SchemaValidationError(error["message"])
-                elif error["type"] == "invalid_query":
-                    raise UnqualifiedQueryError(error["message"])
-                elif error["type"] == "clickhouse":
-                    raise clickhouse_error_codes_map.get(error["code"], QueryExecutionError)(
-                        error["message"]
-                    )
+                _log_request_query(snuba_requests_list[index].request)
+                metrics.incr(
+                    "snuba.client.api.error",
+                    tags={"status_code": response.status, "referrer": referrer},
+                )
+                if body.get("error"):
+                    error = body["error"]
+                    if response.status == 429:
+                        raise RateLimitExceeded(error["message"])
+                    elif error["type"] == "schema":
+                        raise SchemaValidationError(error["message"])
+                    elif error["type"] == "invalid_query":
+                        logger.warning(
+                            "UnqualifiedQueryError",
+                            extra={
+                                "error": error["message"],
+                                "has_data": "data" in body and body["data"] is not None,
+                                "query": snuba_requests_list[index].request.serialize(),
+                            },
+                        )
+                        raise UnqualifiedQueryError(error["message"])
+                    elif error["type"] == "clickhouse":
+                        raise clickhouse_error_codes_map.get(error["code"], QueryExecutionError)(
+                            error["message"]
+                        )
+                    else:
+                        raise SnubaError(error["message"])
                 else:
-                    raise SnubaError(error["message"])
-            else:
-                raise SnubaError(f"HTTP {response.status}")
+                    raise SnubaError(f"HTTP {response.status}")
 
-        # Forward and reverse translation maps from model ids to snuba keys, per column
-        body["data"] = [reverse(d) for d in body["data"]]
-        results.append(body)
+            # Forward and reverse translation maps from model ids to snuba keys, per column
+            body["data"] = [reverse(d) for d in body["data"]]
+            results.append(body)
 
-    return results
+        return results
 
 
 def _log_request_query(req: Request) -> None:
@@ -1063,74 +1272,113 @@ def _log_request_query(req: Request) -> None:
     )
 
 
-RawResult = tuple[urllib3.response.HTTPResponse, Callable[[Any], Any], Callable[[Any], Any]]
-
-
-def _snql_query(params: tuple[RequestQueryBody, Hub, Mapping[str, str], str]) -> RawResult:
-    # TODO: For backwards compatibility. Some modules in Sentry use this function directly (despite it being marked private).
-    return _snuba_query(params)
+RawResult = tuple[str, urllib3.response.HTTPResponse, Translator, Translator]
 
 
 def _snuba_query(
     params: tuple[
-        RequestQueryBody,
-        Hub,
-        Mapping[str, str],
-        str,
+        sentry_sdk.Scope,
+        sentry_sdk.Scope,
+        SnubaRequest,
     ],
 ) -> RawResult:
     # Eventually we can get rid of this wrapper, but for now it's cleaner to unwrap
     # the params here than in the calling function. (bc of thread .map)
-    query_body, thread_hub, headers, parent_api = params
-    request, forward, reverse = query_body
-    request.parent_api = parent_api
-    try:
-        referrer = headers.get("referer", "unknown")
-        if SNUBA_INFO:
-            import pprint
+    thread_isolation_scope, thread_current_scope, snuba_request = params
+    with sentry_sdk.scope.use_isolation_scope(thread_isolation_scope):
+        with sentry_sdk.scope.use_scope(thread_current_scope):
+            headers = snuba_request.headers
+            request = snuba_request.request
+            try:
+                referrer = headers.get("referer", "unknown")
 
-            log_snuba_info(f"{referrer}.body:\n {pprint.pformat(request.to_dict())}")
-            request.flags.debug = True
+                if SNUBA_INFO:
+                    import pprint
 
-        if isinstance(request.query, MetricsQuery):
-            return _raw_mql_query(request, thread_hub, headers), forward, reverse
+                    log_snuba_info(f"{referrer}.body:\n {pprint.pformat(request.to_dict())}")
+                    request.flags.debug = True
 
-        return _raw_snql_query(request, thread_hub, headers), forward, reverse
-    except urllib3.exceptions.HTTPError as err:
-        raise SnubaError(err)
+                # We set both span + sdk level, this is cause 1 txn/error might query snuba more than once
+                # but we still want to know a general sense of how referrers impact performance
+                sentry_sdk.set_tag("query.referrer", referrer)
+
+                if isinstance(request.query, MetricsQuery):
+                    return (
+                        referrer,
+                        _raw_mql_query(request, headers),
+                        snuba_request.forward,
+                        snuba_request.reverse,
+                    )
+                elif isinstance(request.query, DeleteQuery):
+                    return (
+                        referrer,
+                        _raw_delete_query(request, headers),
+                        snuba_request.forward,
+                        snuba_request.reverse,
+                    )
+
+                return (
+                    referrer,
+                    _raw_snql_query(request, headers),
+                    snuba_request.forward,
+                    snuba_request.reverse,
+                )
+            except urllib3.exceptions.HTTPError as err:
+                raise SnubaError(err)
 
 
-def _raw_mql_query(
-    request: Request, thread_hub: Hub, headers: Mapping[str, str]
+def _raw_delete_query(
+    request: Request, headers: Mapping[str, str]
 ) -> urllib3.response.HTTPResponse:
+    query = request.query
+    if not isinstance(query, DeleteQuery):
+        raise ValueError(
+            f"Expected request to contain a DeleteQuery but it was of type {type(request.query)}"
+        )
+
     # Enter hub such that http spans are properly nested
-    with thread_hub, timer("mql_query"):
+    with timer("delete_query"):
         referrer = headers.get("referer", "unknown")
+        with sentry_sdk.start_span(op="snuba_delete.validation", name=referrer) as span:
+            span.set_tag("snuba.referrer", referrer)
+            body = request.serialize()
+
+        with sentry_sdk.start_span(op="snuba_delete.run", name=body) as span:
+            span.set_tag("snuba.referrer", referrer)
+            return _snuba_pool.urlopen(
+                "DELETE", f"/{query.storage_name}", body=body, headers=headers
+            )
+
+
+def _raw_mql_query(request: Request, headers: Mapping[str, str]) -> urllib3.response.HTTPResponse:
+    # Enter hub such that http spans are properly nested
+    with timer("mql_query"):
+        referrer = headers.get("referer", "unknown")
+
         # TODO: This can be changed back to just `serialize` after we remove SnQL support for MetricsQuery
         serialized_req = request.serialize()
-        with thread_hub.start_span(op="snuba_mql.validation", description=referrer) as span:
+        with sentry_sdk.start_span(op="snuba_mql.validation", name=referrer) as span:
             span.set_tag("snuba.referrer", referrer)
             body = serialized_req
 
-        with thread_hub.start_span(op="snuba_mql.run", description=serialized_req) as span:
+        with sentry_sdk.start_span(op="snuba_mql.run", name=serialized_req) as span:
             span.set_tag("snuba.referrer", referrer)
             return _snuba_pool.urlopen(
                 "POST", f"/{request.dataset}/mql", body=body, headers=headers
             )
 
 
-def _raw_snql_query(
-    request: Request, thread_hub: Hub, headers: Mapping[str, str]
-) -> urllib3.response.HTTPResponse:
+def _raw_snql_query(request: Request, headers: Mapping[str, str]) -> urllib3.response.HTTPResponse:
     # Enter hub such that http spans are properly nested
-    with thread_hub, timer("snql_query"):
+    with timer("snql_query"):
         referrer = headers.get("referer", "<unknown>")
+
         serialized_req = request.serialize()
-        with thread_hub.start_span(op="snuba_snql.validation", description=referrer) as span:
+        with sentry_sdk.start_span(op="snuba_snql.validation", name=referrer) as span:
             span.set_tag("snuba.referrer", referrer)
             body = serialized_req
 
-        with thread_hub.start_span(op="snuba_snql.run", description=serialized_req) as span:
+        with sentry_sdk.start_span(op="snuba_snql.run", name=serialized_req) as span:
             span.set_tag("snuba.referrer", referrer)
             return _snuba_pool.urlopen(
                 "POST", f"/{request.dataset}/snql", body=body, headers=headers
@@ -1223,14 +1471,28 @@ def resolve_column(dataset) -> Callable:
             return col
         if isinstance(col, int) or isinstance(col, float):
             return col
-        if isinstance(col, str) and (col.startswith("tags[") or QUOTED_LITERAL_RE.match(col)):
+        if (
+            dataset != Dataset.EventsAnalyticsPlatform
+            and isinstance(col, str)
+            and (col.startswith("tags[") or QUOTED_LITERAL_RE.match(col))
+        ):
             return col
 
         # Some dataset specific logic:
         if dataset == Dataset.Discover:
-
             if isinstance(col, (list, tuple)) or col in ("project_id", "group_id"):
                 return col
+        elif dataset == Dataset.EventsAnalyticsPlatform:
+            if isinstance(col, str) and col.startswith("sentry_tags["):
+                # Replace the first instance of sentry tags with attr str instead
+                # And sentry tags are always prefixed with `sentry.`
+                return col.replace("sentry_tags[", "attr_str[sentry.", 1)
+            if isinstance(col, str) and col.startswith("tags["):
+                # Replace the first instance of sentry tags with attr str instead
+                return col.replace("tags", "attr_str", 1)
+            measurement_name = get_measurement_name(col)
+            if measurement_name:
+                return f"attr_num[{measurement_name}]"
         elif (
             dataset == Dataset.SpansIndexed
             and isinstance(col, str)
@@ -1253,6 +1515,18 @@ def resolve_column(dataset) -> Callable:
         span_op_breakdown_name = get_span_op_breakdown_name(col)
         if "span_op_breakdowns_key" in DATASETS[dataset] and span_op_breakdown_name:
             return f"span_op_breakdowns[{span_op_breakdown_name}]"
+        if dataset == Dataset.EventsAnalyticsPlatform:
+            return f"attr_str[{col}]"
+
+        if col.startswith("flags["):
+            # Flags queries are valid for the events dataset only. For other datasets we
+            # query the tags expecting to find nothing. We can't return `None` or otherwise
+            # short-circuit a query or filter that wouldn't be valid in its context.
+            if dataset == Dataset.Events:
+                return col
+            else:
+                return f"tags[{col.replace("[", "").replace("]", "").replace('"', "")}]"
+
         return f"tags[{col}]"
 
     return _resolve_column
@@ -1430,7 +1704,7 @@ def aliased_query_params(
     )
 
 
-# TODO (evanh) Since we are assuming that all string values are columns,
+# TODO: (evanh) Since we are assuming that all string values are columns,
 # this will get tricky if we ever have complex columns where there are
 # string arguments to the functions that aren't columns
 def resolve_complex_column(col, resolve_func, ignored):
@@ -1448,9 +1722,13 @@ JSON_TYPE_MAP = {
     "UInt16": "integer",
     "UInt32": "integer",
     "UInt64": "integer",
+    "Int16": "integer",
+    "Int32": "integer",
+    "Int64": "integer",
     "Float32": "number",
     "Float64": "number",
     "DateTime": "date",
+    "Nullable": "null",
 }
 
 
@@ -1594,7 +1872,11 @@ def get_snuba_translators(filter_keys, is_grouprelease=False):
     reverse = compose(
         reverse,
         lambda row: (
-            replace(row, "bucketed_end", int(parse_datetime(row["bucketed_end"]).timestamp()))
+            replace(
+                row,
+                "bucketed_end",
+                int(parse_datetime(row["bucketed_end"]).timestamp()),
+            )
             if "bucketed_end" in row
             else row
         ),
@@ -1695,12 +1977,14 @@ def is_duration_measurement(key):
         "measurements.fid",
         "measurements.ttfb",
         "measurements.ttfb.requesttime",
-        "measurements.time_to_initial_display",
-        "measurements.time_to_full_display",
         "measurements.app_start_cold",
         "measurements.app_start_warm",
         "measurements.time_to_full_display",
         "measurements.time_to_initial_display",
+        "measurements.inp",
+        "measurements.messaging.message.receive.latency",
+        "measurements.stall_longest_time",
+        "measurements.stall_total_time",
     ]
 
 
@@ -1757,3 +2041,21 @@ def get_array_column_field(array_column, internal_key):
     if array_column == "span_op_breakdowns":
         return get_span_op_breakdown_key_name(internal_key)
     return internal_key
+
+
+def process_value(value: None | str | int | float | list[str] | list[int] | list[float]):
+    if isinstance(value, float):
+        # 0 for nan, and none for inf were chosen arbitrarily, nan and inf are
+        # invalid json so needed to pick something valid to use instead
+        if math.isnan(value):
+            value = 0
+        elif math.isinf(value):
+            value = None
+
+    if isinstance(value, list):
+        for i, v in enumerate(value):
+            if isinstance(v, float):
+                value[i] = process_value(v)
+        return value
+
+    return value

@@ -2,10 +2,11 @@ import type {Location, LocationDescriptor} from 'history';
 
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
 import {ALL_ACCESS_PROJECTS} from 'sentry/constants/pageFilters';
-import type {OrganizationSummary} from 'sentry/types';
 import type {Event} from 'sentry/types/event';
+import type {Organization} from 'sentry/types/organization';
 import {defined} from 'sentry/utils';
 import EventView from 'sentry/utils/discover/eventView';
+import {SavedQueryDatasets} from 'sentry/utils/discover/types';
 import {
   eventDetailsRouteWithEventView,
   generateEventSlug,
@@ -17,7 +18,9 @@ import type {
   TracePerformanceIssue,
 } from 'sentry/utils/performance/quickTrace/types';
 import {getTraceTimeRangeFromEvent} from 'sentry/utils/performance/quickTrace/utils';
-import {MutableSearch} from 'sentry/utils/tokenizeSearch';
+import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
+import type {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
+import type {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
 import {getTraceDetailsUrl} from 'sentry/views/performance/traceDetails/utils';
 
 export function isQuickTraceEvent(
@@ -31,8 +34,8 @@ export type ErrorDestination = 'discover' | 'issue';
 export type TransactionDestination = 'discover' | 'performance';
 
 export function generateIssueEventTarget(
-  event: TraceError | TracePerformanceIssue,
-  organization: OrganizationSummary,
+  event: TraceError | TracePerformanceIssue | TraceTree.EAPError,
+  organization: Organization,
   referrer?: string
 ): LocationDescriptor {
   const queryParams = referrer ? '?referrer=' + referrer : '';
@@ -41,7 +44,7 @@ export function generateIssueEventTarget(
 
 function generateDiscoverEventTarget(
   event: EventLite | TraceError | TracePerformanceIssue,
-  organization: OrganizationSummary,
+  organization: Organization,
   location: Location,
   referrer?: string
 ): LocationDescriptor {
@@ -58,7 +61,7 @@ function generateDiscoverEventTarget(
     },
   };
   return eventDetailsRouteWithEventView({
-    orgSlug: organization.slug,
+    organization,
     eventSlug,
     eventView: EventView.fromLocation(newLocation),
     isHomepage: location.query.homepage === 'true' || undefined,
@@ -67,7 +70,7 @@ function generateDiscoverEventTarget(
 
 export function generateSingleErrorTarget(
   event: TraceError | TracePerformanceIssue,
-  organization: OrganizationSummary,
+  organization: Organization,
   location: Location,
   destination: ErrorDestination,
   referrer?: string
@@ -81,37 +84,6 @@ export function generateSingleErrorTarget(
   }
 }
 
-export function generateMultiTransactionsTarget(
-  currentEvent: Event,
-  events: EventLite[],
-  organization: OrganizationSummary,
-  groupType: 'Ancestor' | 'Children' | 'Descendant'
-): LocationDescriptor {
-  const queryResults = new MutableSearch([]);
-  const eventIds = events.map(child => child.event_id);
-  for (let i = 0; i < eventIds.length; i++) {
-    queryResults.addOp(i === 0 ? '(' : 'OR');
-    queryResults.addFreeText(`id:${eventIds[i]}`);
-    if (i === eventIds.length - 1) {
-      queryResults.addOp(')');
-    }
-  }
-
-  const {start, end} = getTraceTimeRangeFromEvent(currentEvent);
-  const traceEventView = EventView.fromSavedQuery({
-    id: undefined,
-    name: `${groupType} Transactions of Event ID ${currentEvent.id}`,
-    fields: ['transaction', 'project', 'trace.span', 'transaction.duration', 'timestamp'],
-    orderby: '-timestamp',
-    query: queryResults.formatString(),
-    projects: [...new Set(events.map(child => child.project_id))],
-    version: 2,
-    start,
-    end,
-  });
-  return traceEventView.getResultsViewUrlTarget(organization.slug);
-}
-
 const timestampsFieldCandidates = [
   'dateCreated',
   'startTimestamp',
@@ -123,8 +95,10 @@ export function getEventTimestamp(event: Event): string | number | undefined {
   for (const key of timestampsFieldCandidates) {
     if (
       key in event &&
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       (typeof event[key] === 'string' || typeof event[key] === 'number')
     ) {
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       return event[key];
     }
   }
@@ -134,7 +108,9 @@ export function getEventTimestamp(event: Event): string | number | undefined {
 
 export function generateTraceTarget(
   event: Event,
-  organization: OrganizationSummary
+  organization: Organization,
+  location: Location,
+  source?: TraceViewSources
 ): LocationDescriptor {
   const traceId = event.contexts?.trace?.trace_id ?? '';
 
@@ -142,13 +118,15 @@ export function generateTraceTarget(
 
   if (organization.features.includes('performance-view')) {
     // TODO(txiao): Should this persist the current query when going to trace view?
-    return getTraceDetailsUrl(
+    return getTraceDetailsUrl({
       organization,
-      traceId,
+      traceSlug: traceId,
       dateSelection,
-      getEventTimestamp(event),
-      event.eventID
-    );
+      timestamp: getEventTimestamp(event),
+      eventId: event.eventID,
+      location,
+      source,
+    });
   }
 
   const eventView = EventView.fromSavedQuery({
@@ -163,5 +141,9 @@ export function generateTraceTarget(
     version: 2,
     ...dateSelection,
   });
-  return eventView.getResultsViewUrlTarget(organization.slug);
+  return eventView.getResultsViewUrlTarget(
+    organization,
+    false,
+    hasDatasetSelector(organization) ? SavedQueryDatasets.ERRORS : undefined
+  );
 }

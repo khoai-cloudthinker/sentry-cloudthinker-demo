@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import sentry_sdk
 from django.conf import settings
 from django.db import router
-from django.db.models import Count
+from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 from rediscluster import RedisCluster
 
@@ -109,16 +109,15 @@ def index_artifact_bundles_for_release(
             # debounce this in case there is a persistent error?
 
 
-def backfill_artifact_bundle_db_indexing(organization_id: int, release: str, dist: str):
+def backfill_artifact_bundle_db_indexing(organization_id: int, release: str, dist: str) -> None:
     artifact_bundles = ArtifactBundle.objects.filter(
         releaseartifactbundle__organization_id=organization_id,
         releaseartifactbundle__release_name=release,
         releaseartifactbundle__dist_name=dist,
         indexing_state=ArtifactBundleIndexingState.NOT_INDEXED.value,
     )
-    artifact_bundles = [(ab, None) for ab in artifact_bundles]
 
-    index_artifact_bundles_for_release(organization_id, artifact_bundles)
+    index_artifact_bundles_for_release(organization_id, [(ab, None) for ab in artifact_bundles])
 
 
 @sentry_sdk.tracing.trace
@@ -444,16 +443,30 @@ def get_artifact_bundles_containing_url(
     """
     return set(
         ArtifactBundle.objects.filter(
-            releaseartifactbundle__organization_id=project.organization.id,
-            releaseartifactbundle__release_name=release_name,
-            releaseartifactbundle__dist_name=dist_name,
-            projectartifactbundle__project_id=project.id,
-            artifactbundleindex__organization_id=project.organization.id,
-            artifactbundleindex__url__icontains=url,
+            Exists(
+                ArtifactBundleIndex.objects.filter(
+                    artifact_bundle_id=OuterRef("pk"),
+                    organization_id=project.organization.id,
+                    url__icontains=url,
+                )
+            ),
+            Exists(
+                ProjectArtifactBundle.objects.filter(
+                    artifact_bundle_id=OuterRef("pk"),
+                    project_id=project.id,
+                )
+            ),
+            Exists(
+                ReleaseArtifactBundle.objects.filter(
+                    artifact_bundle_id=OuterRef("pk"),
+                    organization_id=project.organization.id,
+                    release_name=release_name,
+                    dist_name=dist_name,
+                )
+            ),
         )
         .values_list("id", "date_added")
-        .order_by("-date_last_modified", "-id")
-        .distinct("date_last_modified", "id")[:MAX_BUNDLES_QUERY]
+        .order_by("-date_last_modified", "-id")[:MAX_BUNDLES_QUERY]
     )
 
 

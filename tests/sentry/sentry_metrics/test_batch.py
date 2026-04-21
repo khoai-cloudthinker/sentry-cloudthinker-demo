@@ -1,15 +1,17 @@
 import logging
 from collections.abc import MutableMapping
 from datetime import datetime, timezone
-from typing import Any
-from unittest.mock import patch
 
 import pytest
 import sentry_kafka_schemas
 from arroyo.backends.kafka import KafkaPayload
 from arroyo.types import BrokerValue, Message, Partition, Topic, Value
 
-from sentry.sentry_metrics.aggregation_option_registry import AggregationOption, TimeWindow
+from sentry.sentry_metrics.aggregation_option_registry import (
+    AggregationOption,
+    TimeWindow,
+    get_aggregation_options,
+)
 from sentry.sentry_metrics.configuration import (
     GENERIC_METRICS_SCHEMA_VALIDATION_RULES_OPTION_NAME,
     RELEASE_HEALTH_SCHEMA_VALIDATION_RULES_OPTION_NAME,
@@ -32,10 +34,6 @@ MOCK_METRIC_ID_AGG_OPTION = {
     "d:transactions/measurements.fcp@millisecond": {AggregationOption.HIST: TimeWindow.NINETY_DAYS},
     "d:transactions/measurements.lcp@millisecond": {AggregationOption.HIST: TimeWindow.NINETY_DAYS},
     "d:transactions/alert@none": {AggregationOption.TEN_SECOND: TimeWindow.NINETY_DAYS},
-}
-
-MOCK_USE_CASE_AGG_OPTION = {
-    UseCaseID.TRANSACTIONS: {AggregationOption.TEN_SECOND: TimeWindow.NINETY_DAYS}
 }
 
 
@@ -703,164 +701,6 @@ def test_extract_strings_with_multiple_use_case_ids_and_org_ids():
         },
     }
     assert not batch.invalid_msg_meta
-
-
-@pytest.mark.django_db
-@patch(
-    "sentry.sentry_metrics.aggregation_option_registry.METRIC_ID_AGG_OPTION",
-    MOCK_METRIC_ID_AGG_OPTION,
-)
-@patch(
-    "sentry.sentry_metrics.aggregation_option_registry.USE_CASE_AGG_OPTION",
-    MOCK_USE_CASE_AGG_OPTION,
-)
-@override_options({"sentry-metrics.10s-granularity": True})
-def test_resolved_with_aggregation_options(caplog: Any, settings: Any) -> None:
-    settings.SENTRY_METRICS_INDEXER_DEBUG_LOG_SAMPLE_RATE = 1.0
-    counter_metric_id = "c:transactions/alert@none"
-    dist_metric_id = "d:transactions/measurements.fcp@millisecond"
-    set_metric_id = "s:transactions/on_demand@none"
-
-    outer_message = _construct_outer_message(
-        [
-            (
-                {
-                    **counter_payload,
-                    "name": counter_metric_id,
-                },
-                [],
-            ),
-            ({**distribution_payload, "name": dist_metric_id}, []),
-            ({**set_payload, "name": set_metric_id}, []),
-        ]
-    )
-
-    batch = IndexerBatch(
-        outer_message,
-        False,
-        False,
-        tags_validator=GenericMetricsTagsValidator().is_allowed,
-        schema_validator=MetricsSchemaValidator(
-            INGEST_CODEC, GENERIC_METRICS_SCHEMA_VALIDATION_RULES_OPTION_NAME
-        ).validate,
-    )
-    assert batch.extract_strings() == (
-        {
-            UseCaseID.TRANSACTIONS: {
-                1: {
-                    counter_metric_id,
-                    dist_metric_id,
-                    "environment",
-                    set_metric_id,
-                    "session.status",
-                }
-            }
-        }
-    )
-    assert not batch.invalid_msg_meta
-
-    caplog.set_level(logging.ERROR)
-    snuba_payloads = batch.reconstruct_messages(
-        {
-            UseCaseID.TRANSACTIONS: {
-                1: {
-                    counter_metric_id: 1,
-                    dist_metric_id: 2,
-                    "environment": 3,
-                    set_metric_id: 8,
-                    "session.status": 9,
-                }
-            }
-        },
-        {
-            UseCaseID.TRANSACTIONS: {
-                1: {
-                    counter_metric_id: Metadata(id=1, fetch_type=FetchType.CACHE_HIT),
-                    dist_metric_id: Metadata(id=2, fetch_type=FetchType.CACHE_HIT),
-                    "environment": Metadata(id=3, fetch_type=FetchType.CACHE_HIT),
-                    set_metric_id: Metadata(id=8, fetch_type=FetchType.CACHE_HIT),
-                    "session.status": Metadata(id=9, fetch_type=FetchType.CACHE_HIT),
-                }
-            },
-        },
-    ).data
-
-    assert _get_string_indexer_log_records(caplog) == []
-
-    assert _deconstruct_messages(snuba_payloads, kafka_logical_topic="snuba-generic-metrics") == [
-        (
-            {
-                "mapping_meta": {
-                    "c": {
-                        "1": counter_metric_id,
-                        "3": "environment",
-                        "9": "session.status",
-                    },
-                },
-                "metric_id": 1,
-                "org_id": 1,
-                "project_id": 3,
-                "retention_days": 90,
-                "tags": {"3": "production", "9": "init"},
-                "timestamp": ts,
-                "type": "c",
-                "use_case_id": "transactions",
-                "value": 1.0,
-                "aggregation_option": AggregationOption.TEN_SECOND.value,
-                "sentry_received_timestamp": BROKER_TIMESTAMP.timestamp(),
-                "version": 2,
-            },
-            [("mapping_sources", b"c"), ("metric_type", "c")],
-        ),
-        (
-            {
-                "mapping_meta": {
-                    "c": {
-                        "2": dist_metric_id,
-                        "3": "environment",
-                        "9": "session.status",
-                    },
-                },
-                "metric_id": 2,
-                "org_id": 1,
-                "project_id": 3,
-                "retention_days": 90,
-                "tags": {"3": "production", "9": "healthy"},
-                "timestamp": ts,
-                "type": "d",
-                "use_case_id": "transactions",
-                "value": [4, 5, 6],
-                "aggregation_option": AggregationOption.HIST.value,
-                "sentry_received_timestamp": BROKER_TIMESTAMP.timestamp(),
-                "version": 2,
-            },
-            [("mapping_sources", b"c"), ("metric_type", "d")],
-        ),
-        (
-            {
-                "mapping_meta": {
-                    "c": {
-                        "3": "environment",
-                        "8": set_metric_id,
-                        "9": "session.status",
-                    },
-                },
-                "metric_id": 8,
-                "org_id": 1,
-                "project_id": 3,
-                "retention_days": 90,
-                "tags": {"3": "production", "9": "errored"},
-                "timestamp": ts,
-                "type": "s",
-                "use_case_id": "transactions",
-                "value": [3],
-                "aggregation_option": AggregationOption.TEN_SECOND.value,
-                "sentry_received_timestamp": BROKER_TIMESTAMP.timestamp(),
-                "version": 2,
-            },
-            [("mapping_sources", b"c"), ("metric_type", "s")],
-        ),
-    ]
 
 
 @pytest.mark.django_db
@@ -1958,110 +1798,86 @@ def test_one_org_limited(caplog, settings):
     ]
 
 
-@pytest.mark.django_db
-def test_cardinality_limiter(caplog, settings):
-    """
-    Test functionality of the indexer batch related to cardinality-limiting. More concretely, assert that `IndexerBatch.filter_messages`:
+def test_aggregation_options():
 
-    1. removes the messages from the outgoing batch
-    2. prevents strings from filtered messages from being extracted & indexed
-    3. does not crash when strings from filtered messages are not passed into reconstruct_messages
-    4. still extracts strings that exist both in filtered and unfiltered messages (eg "environment")
-    """
-    settings.SENTRY_METRICS_INDEXER_DEBUG_LOG_SAMPLE_RATE = 1.0
-
-    outer_message = _construct_outer_message(
-        [
-            (counter_payload, counter_headers),
-            (distribution_payload, distribution_headers),
-            (set_payload, set_headers),
-        ]
-    )
-
-    batch = IndexerBatch(
-        outer_message,
-        True,
-        False,
-        tags_validator=ReleaseHealthTagsValidator().is_allowed,
-        schema_validator=MetricsSchemaValidator(
-            INGEST_CODEC, RELEASE_HEALTH_SCHEMA_VALIDATION_RULES_OPTION_NAME
-        ).validate,
-    )
-    keys_to_remove = list(batch.parsed_payloads_by_meta)[:2]
-    # the messages come in a certain order, and Python dictionaries preserve
-    # their insertion order. So we can hardcode offsets here.
-    assert keys_to_remove == [
-        BrokerMeta(partition=Partition(Topic("topic"), 0), offset=0),
-        BrokerMeta(partition=Partition(Topic("topic"), 0), offset=1),
-    ]
-    batch.filter_messages(keys_to_remove)
-    assert batch.extract_strings() == {
-        UseCaseID.SESSIONS: {
-            1: {
-                "environment",
-                "errored",
-                "production",
-                # Note, we only extracted one MRI, of the one metric that we didn't
-                # drop
-                "s:sessions/error@none",
-                "session.status",
-            },
+    with override_options(
+        {
+            "sentry-metrics.10s-granularity": False,
+            "sentry-metrics.drop-percentiles.per-use-case": ["transactions"],
         }
-    }
-    assert not batch.invalid_msg_meta
+    ):
 
-    snuba_payloads = batch.reconstruct_messages(
-        {
-            UseCaseID.SESSIONS: {
-                1: {
-                    "environment": 1,
-                    "errored": 2,
-                    "production": 3,
-                    "s:sessions/error@none": 4,
-                    "session.status": 5,
-                },
-            }
-        },
-        {
-            UseCaseID.SESSIONS: {
-                1: {
-                    "environment": Metadata(id=1, fetch_type=FetchType.CACHE_HIT),
-                    "errored": Metadata(id=2, fetch_type=FetchType.CACHE_HIT),
-                    "production": Metadata(id=3, fetch_type=FetchType.CACHE_HIT),
-                    "s:sessions/error@none": Metadata(id=4, fetch_type=FetchType.CACHE_HIT),
-                    "session.status": Metadata(id=5, fetch_type=FetchType.CACHE_HIT),
-                }
-            }
-        },
-    ).data
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
 
-    assert _deconstruct_messages(snuba_payloads) == [
-        (
-            {
-                "mapping_meta": {
-                    "c": {
-                        "1": "environment",
-                        "2": "errored",
-                        "3": "production",
-                        "4": "s:sessions/error@none",
-                        "5": "session.status",
-                    },
-                },
-                "metric_id": 4,
-                "org_id": 1,
-                "project_id": 3,
-                "retention_days": 90,
-                "tags": {"1": 3, "5": 2},
-                "timestamp": ts,
-                "type": "s",
-                "use_case_id": "sessions",
-                "value": [3],
-                "sentry_received_timestamp": BROKER_TIMESTAMP.timestamp(),
-            },
-            [
-                *set_headers,
-                ("mapping_sources", b"c"),
-                ("metric_type", "s"),
-            ],
-        )
-    ]
+    with override_options(
+        {
+            "sentry-metrics.10s-granularity": True,
+            "sentry-metrics.drop-percentiles.per-use-case": ["transactions"],
+        }
+    ):
+
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+
+    with override_options(
+        {
+            "sentry-metrics.10s-granularity": False,
+            "sentry-metrics.drop-percentiles.per-use-case": ["transactions", "spans"],
+        }
+    ):
+
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+        assert get_aggregation_options("c:spans/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+        assert get_aggregation_options("c:spans/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+
+    with override_options(
+        {
+            "sentry-metrics.10s-granularity": False,
+            "sentry-metrics.drop-percentiles.per-use-case": ["transactions"],
+        }
+    ):
+
+        assert get_aggregation_options("d:transactions/measurements.fcp@millisecond") == {
+            AggregationOption.HIST: TimeWindow.NINETY_DAYS
+        }
+
+    with override_options(
+        {
+            "sentry-metrics.10s-granularity": True,
+            "sentry-metrics.drop-percentiles.per-use-case": ["transactions", "spans"],
+        }
+    ):
+
+        assert get_aggregation_options("d:transactions/measurements.fcp@millisecond") == {
+            AggregationOption.HIST: TimeWindow.NINETY_DAYS
+        }
+
+        assert get_aggregation_options("c:transactions/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }
+
+        assert get_aggregation_options("c:spans/count@none") == {
+            AggregationOption.DISABLE_PERCENTILES: TimeWindow.NINETY_DAYS
+        }

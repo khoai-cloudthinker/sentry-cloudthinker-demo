@@ -5,7 +5,6 @@ import tempfile
 from hashlib import sha1
 
 import sentry_sdk
-from celery import current_task
 from celery.exceptions import MaxRetriesExceededError
 from django.core.files.base import ContentFile
 from django.db import IntegrityError, router
@@ -17,6 +16,9 @@ from sentry.models.files.fileblobindex import FileBlobIndex
 from sentry.models.files.utils import DEFAULT_BLOB_SIZE, MAX_FILE_SIZE, AssembleChecksumMismatch
 from sentry.silo.base import SiloMode
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.config import TaskworkerConfig
+from sentry.taskworker.namespaces import export_tasks
+from sentry.taskworker.retry import NoRetriesRemainingError, Retry, retry_task
 from sentry.utils import metrics
 from sentry.utils.db import atomic_transaction
 from sentry.utils.sdk import capture_exception
@@ -44,6 +46,13 @@ logger = logging.getLogger(__name__)
     max_retries=3,
     acks_late=True,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=export_tasks,
+        retry=Retry(
+            times=3,
+            delay=60,
+        ),
+    ),
 )
 def assemble_download(
     data_export_id,
@@ -53,7 +62,6 @@ def assemble_download(
     bytes_written=0,
     environment_id=None,
     export_retries=3,
-    countdown=60,
     **kwargs,
 ):
     with sentry_sdk.start_span(op="assemble"):
@@ -74,13 +82,7 @@ def assemble_download(
             logger.exception(str(error))
             return
 
-        with sentry_sdk.configure_scope() as scope:
-            if data_export.user_id:
-                user = dict(id=data_export.user_id)
-                scope.set_user(user)
-            scope.set_tag("organization.slug", data_export.organization.slug)
-            scope.set_tag("export.type", ExportQueryType.as_str(data_export.query_type))
-            scope.set_extra("export.query", data_export.query_info)
+        _set_data_on_scope(data_export)
 
         base_bytes_written = bytes_written
 
@@ -153,7 +155,6 @@ def assemble_download(
                         "environment_id": environment_id,
                         "export_retries": export_retries - 1,
                     },
-                    countdown=countdown,
                 )
             else:
                 return data_export.email_failure(message=str(error))
@@ -167,8 +168,8 @@ def assemble_download(
             capture_exception(error)
 
             try:
-                current_task.retry()
-            except MaxRetriesExceededError:
+                retry_task()
+            except (MaxRetriesExceededError, NoRetriesRemainingError):
                 metrics.incr(
                     "dataexport.end",
                     tags={"success": False, "error": str(error)},
@@ -192,7 +193,6 @@ def assemble_download(
                         "environment_id": environment_id,
                         "export_retries": export_retries,
                     },
-                    countdown=3,
                 )
             else:
                 metrics.distribution("dataexport.row_count", next_offset, sample_rate=1.0)
@@ -216,7 +216,7 @@ def get_processor(data_export, environment_id):
         elif data_export.query_type == ExportQueryType.DISCOVER:
             return DiscoverProcessor(
                 discover_query=data_export.query_info,
-                organization_id=data_export.organization_id,
+                organization=data_export.organization,
             )
         else:
             raise ExportError(f"No processor found for this query type: {data_export.query_type}")
@@ -297,6 +297,9 @@ def store_export_chunk_as_blob(data_export, bytes_written, fileobj, blob_size=DE
     queue="data_export",
     acks_late=True,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=export_tasks,
+    ),
 )
 def merge_export_blobs(data_export_id, **kwargs):
     with sentry_sdk.start_span(op="merge"):
@@ -306,13 +309,7 @@ def merge_export_blobs(data_export_id, **kwargs):
             logger.exception(str(error))
             return
 
-        with sentry_sdk.configure_scope() as scope:
-            if data_export.user_id:
-                user = dict(id=data_export.user_id)
-                scope.set_user(user)
-            scope.set_tag("organization.slug", data_export.organization.slug)
-            scope.set_tag("export.type", ExportQueryType.as_str(data_export.query_type))
-            scope.set_extra("export.query", data_export.query_info)
+        _set_data_on_scope(data_export)
 
         # adapted from `putfile` in  `src/sentry/models/file.py`
         try:
@@ -381,3 +378,13 @@ def merge_export_blobs(data_export_id, **kwargs):
             else:
                 message = "Internal processing failure."
             return data_export.email_failure(message=message)
+
+
+def _set_data_on_scope(data_export):
+    scope = sentry_sdk.get_isolation_scope()
+    if data_export.user_id:
+        user = dict(id=data_export.user_id)
+        scope.set_user(user)
+    scope.set_tag("organization.slug", data_export.organization.slug)
+    scope.set_tag("export.type", ExportQueryType.as_str(data_export.query_type))
+    scope.set_extra("export.query", data_export.query_info)

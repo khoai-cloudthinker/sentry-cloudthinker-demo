@@ -3,19 +3,22 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any, TypedDict
 from urllib.parse import quote
 
 import orjson
-from isodate import parse_datetime
 
 from sentry.integrations.gitlab.utils import (
     GitLabApiClientPath,
     GitLabRateLimitInfo,
     get_rate_limit_info_from_response,
 )
-from sentry.integrations.mixins.commit_context import CommitInfo, FileBlameInfo, SourceLineInfo
+from sentry.integrations.source_code_management.commit_context import (
+    CommitInfo,
+    FileBlameInfo,
+    SourceLineInfo,
+)
 from sentry.shared_integrations.client.base import BaseApiClient
 from sentry.shared_integrations.exceptions import ApiError, ApiRateLimitedError
 from sentry.shared_integrations.response.sequence import SequenceApiResponse
@@ -97,11 +100,23 @@ def _fetch_file_blame(
             extra=extra,
         )
     else:
-        response = client.get(
-            request_path,
-            params=params,
-        )
-        client.set_cache(cache_key, response, 60)
+        try:
+            response = client.get(
+                request_path,
+                params=params,
+            )
+            client.set_cache(cache_key, response, 60)
+        except ApiError:
+            logger.exception(
+                "fetch_file_blame_ApiError",
+                extra={
+                    "file_path": file.path,
+                    "request_path": request_path,
+                    "repo_org_id": file.repo.organization_id,
+                    "repo_integration_id": file.repo.integration_id,
+                },
+            )
+            raise
 
     if not isinstance(response, SequenceApiResponse):
         raise ApiError("Response is not in expected format", code=500)
@@ -184,7 +199,7 @@ def _create_commit_from_blame(
             commitMessage=commit.get("message"),
             commitAuthorName=commit.get("author_name"),
             commitAuthorEmail=commit.get("author_email"),
-            committedDate=parse_datetime(committed_date).replace(tzinfo=timezone.utc),
+            committedDate=datetime.fromisoformat(committed_date).replace(tzinfo=timezone.utc),
         )
     except Exception:
         logger.exception("get_blame_for_files.invalid_commit_response", extra=extra)

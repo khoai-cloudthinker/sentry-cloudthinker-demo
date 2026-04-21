@@ -10,8 +10,11 @@ import {
   getCrashReportModalIntroduction,
   getCrashReportSDKInstallFirstStepRails,
 } from 'sentry/components/onboarding/gettingStartedDoc/utils/feedbackOnboarding';
-import {getRubyMetricsOnboarding} from 'sentry/components/onboarding/gettingStartedDoc/utils/metricsOnboarding';
-import replayOnboardingJsLoader from 'sentry/gettingStartedDocs/javascript/jsLoader/jsLoader';
+import {
+  feedbackOnboardingJsLoader,
+  replayOnboardingJsLoader,
+} from 'sentry/gettingStartedDocs/javascript/jsLoader/jsLoader';
+import {getRubyProfilingOnboarding} from 'sentry/gettingStartedDocs/ruby/ruby';
 import {t, tct} from 'sentry/locale';
 
 type Params = DocsParams;
@@ -21,15 +24,21 @@ const getInstallSnippet = (
 ) => `${params.isProfilingSelected ? 'gem "stackprof"\n' : ''}gem "sentry-ruby"
 gem "sentry-rails"`;
 
+const generatorSnippet = 'bin/rails generate sentry';
+
 const getConfigureSnippet = (params: Params) => `
 Sentry.init do |config|
-  config.dsn = '${params.dsn}'
-  config.breadcrumbs_logger = [:active_support_logger, :http_logger]${
+  config.dsn = '${params.dsn.public}'
+  config.breadcrumbs_logger = [:active_support_logger, :http_logger]
+
+  # Add data like request headers and IP for users,
+  # see https://docs.sentry.io/platforms/ruby/data-management/data-collected/ for more info
+  config.send_default_pii = true${
     params.isPerformanceSelected
       ? `
 
   # Set traces_sample_rate to 1.0 to capture 100%
-  # of transactions for performance monitoring.
+  # of transactions for tracing.
   # We recommend adjusting this value in production.
   config.traces_sample_rate = 1.0
   # or
@@ -48,6 +57,15 @@ Sentry.init do |config|
   }
 end`;
 
+const getVerifySnippet = () => `
+begin
+  1 / 0
+rescue ZeroDivisionError => exception
+  Sentry.capture_exception(exception)
+end
+
+Sentry.capture_message("test message")`;
+
 const onboarding: OnboardingConfig = {
   introduction: () =>
     t(
@@ -57,29 +75,31 @@ const onboarding: OnboardingConfig = {
     {
       type: StepType.INSTALL,
       description: tct(
-        'Add [sentryRubyCode:sentry-ruby] and [sentryRailsCode:sentry-rails] to your [sentryGemfileCode:Gemfile]:',
+        'The Sentry SDK for Rails comes as two gems that should be added to your [gemfileCode:Gemfile]:',
         {
-          sentryRubyCode: <code />,
-          sentryRailsCode: <code />,
-          sentryGemfileCode: <code />,
+          gemfileCode: <code />,
         }
       ),
       configurations: [
         {
-          description: params.isProfilingSelected
+          language: 'ruby',
+          code: getInstallSnippet(params),
+          additionalInfo: params.isProfilingSelected
             ? tct(
-                'Ruby Profiling beta is available since SDK version 5.9.0. We use the [stackprofLink:stackprof gem] to collect profiles for Ruby. Make sure [stackprofCode:stackprof] is loaded before [sentryRubyCode:sentry-ruby].',
+                'Ruby Profiling beta is available since SDK version 5.9.0. We use the [stackprofLink:stackprof gem] to collect profiles for Ruby. Make sure [code:stackprof] is loaded before [code:sentry-ruby].',
                 {
                   stackprofLink: (
                     <ExternalLink href="https://github.com/tmm1/stackprof" />
                   ),
-                  stackprofCode: <code />,
-                  sentryRubyCode: <code />,
+                  code: <code />,
                 }
               )
             : undefined,
+        },
+        {
+          description: t('After adding the gems, run the following to install the SDK:'),
           language: 'ruby',
-          code: getInstallSnippet(params),
+          code: 'bundle install',
         },
       ],
     },
@@ -88,7 +108,7 @@ const onboarding: OnboardingConfig = {
     {
       type: StepType.CONFIGURE,
       description: tct(
-        'Initialize the SDK within your [code:config/initializers/sentry.rb]:',
+        'Run the following Rails generator to create the initializer file [code:config/initializers/sentry.rb].',
         {
           code: <code />,
         }
@@ -96,21 +116,38 @@ const onboarding: OnboardingConfig = {
       configurations: [
         {
           language: 'ruby',
+          code: generatorSnippet,
+        },
+        {
+          description: t('You can then change the Sentry configuration as follows:'),
+        },
+        {
+          language: 'ruby',
           code: getConfigureSnippet(params),
         },
       ],
     },
+  ],
+  verify: () => [
     {
-      title: t('Caveats'),
-      description: tct(
-        'Currently, custom exception applications [code:(config.exceptions_app)] are not supported. If you are using a custom exception app, you must manually integrate Sentry yourself.',
-        {
-          code: <code />,
-        }
+      type: StepType.VERIFY,
+      description: t(
+        "This snippet contains a deliberate error and message sent to Sentry and can be used as a test to make sure that everything's working as expected."
       ),
+      configurations: [
+        {
+          code: [
+            {
+              label: 'ruby',
+              value: 'ruby',
+              language: 'ruby',
+              code: getVerifySnippet(),
+            },
+          ],
+        },
+      ],
     },
   ],
-  verify: () => [],
   nextSteps: () => [],
 };
 
@@ -142,7 +179,7 @@ const crashReportOnboarding: OnboardingConfig = {
               code: `<% sentry_id = request.env["sentry.error_event_id"] %>
 <% if sentry_id.present? %>
 <script>
-  Sentry.init({ dsn: "${params.dsn}" });
+  Sentry.init({ dsn: "${params.dsn.public}" });
   Sentry.showReportDialog({ eventId: "<%= sentry_id %>" });
 </script>
 <% end %>`,
@@ -166,9 +203,10 @@ const crashReportOnboarding: OnboardingConfig = {
 
 const docs: Docs = {
   onboarding,
-  customMetricsOnboarding: getRubyMetricsOnboarding(),
   replayOnboardingJsLoader,
   crashReportOnboarding,
+  feedbackOnboardingJsLoader,
+  profilingOnboarding: getRubyProfilingOnboarding({frameworkPackage: 'sentry-rails'}),
 };
 
 export default docs;

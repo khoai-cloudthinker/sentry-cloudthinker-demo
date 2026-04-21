@@ -3,8 +3,6 @@ import type {ClipWindow, VideoEvent} from 'sentry/utils/replays/types';
 
 import {findVideoSegmentIndex} from './utils';
 
-type RootElem = HTMLDivElement | null;
-
 // The number of segments to load on either side of the requested segment (around 15 seconds)
 // Also the number of segments we load initially
 const PRELOAD_BUFFER = 3;
@@ -14,11 +12,12 @@ interface OffsetOptions {
 }
 
 interface VideoReplayerOptions {
+  config: VideoReplayerConfig;
   durationMs: number;
   onBuffer: (isBuffering: boolean) => void;
   onFinished: () => void;
   onLoaded: (event: any) => void;
-  root: RootElem;
+  root: HTMLDivElement;
   start: number;
   videoApiPrefix: string;
   clipWindow?: ClipWindow;
@@ -44,11 +43,10 @@ export class VideoReplayer {
   private _attachments: VideoEvent[];
   private _callbacks: Record<string, (args?: any) => unknown>;
   private _currentIndex: number | undefined;
-  private _currentVideo: HTMLVideoElement | undefined;
   private _startTimestamp: number;
   private _timer = new Timer();
-  private _trackList: [ts: number, index: number][];
-  private _isPlaying: boolean = false;
+  private _trackList: Array<[ts: number, index: number]>;
+  private _isPlaying = false;
   private _listeners: RemoveListener[] = [];
   /**
    * Maps attachment index to the video element.
@@ -58,10 +56,7 @@ export class VideoReplayer {
   private _videoApiPrefix: string;
   private _clipDuration: number | undefined;
   private _durationMs: number;
-  public config: VideoReplayerConfig = {
-    skipInactive: false,
-    speed: 1.0,
-  };
+  public config: VideoReplayerConfig;
   public wrapper: HTMLElement;
   public iframe = {};
 
@@ -76,6 +71,7 @@ export class VideoReplayer {
       onLoaded,
       clipWindow,
       durationMs,
+      config,
     }: VideoReplayerOptions
   ) {
     this._attachments = attachments;
@@ -90,11 +86,11 @@ export class VideoReplayer {
     this._videos = new Map<any, HTMLVideoElement>();
     this._clipDuration = undefined;
     this._durationMs = durationMs;
+    this.config = config;
 
     this.wrapper = document.createElement('div');
-    if (root) {
-      root.appendChild(this.wrapper);
-    }
+    this.wrapper.className = 'video-replayer-wrapper';
+    root.appendChild(this.wrapper);
 
     this._trackList = this._attachments.map(({timestamp}, i) => [timestamp, i]);
 
@@ -141,10 +137,10 @@ export class VideoReplayer {
   private addListeners(el: HTMLVideoElement, index: number): void {
     const handleEnded = () => this.handleSegmentEnd(index);
 
-    const handleLoadedData = event => {
+    const handleLoadedData = (event: any) => {
       // Used to correctly set the dimensions of the first frame
       if (index === 0) {
-        this._callbacks.onLoaded(event);
+        this._callbacks.onLoaded!(event);
       }
 
       // Only call this for current segment as we preload multiple
@@ -160,24 +156,27 @@ export class VideoReplayer {
       }
     };
 
-    const handlePlay = event => {
+    const handlePlay = (event: any) => {
       if (index === this._currentIndex) {
-        this._callbacks.onLoaded(event);
+        this._callbacks.onLoaded!(event);
       }
     };
 
-    const handleLoadedMetaData = event => {
+    const handleLoadedMetaData = (event: any) => {
       // Only call this for current segment?
       if (index === this._currentIndex) {
         // Theoretically we could have different orientations and they should
         // only happen in different segments
-        this._callbacks.onLoaded(event);
+        this._callbacks.onLoaded!(event);
       }
     };
 
-    const handleSeeking = event => {
+    const handleSeeking = (event: any) => {
       // Centers the video when seeking (and video is not playing)
-      this._callbacks.onLoaded(event);
+      // Only call this for the segment that's being seeked to
+      if (index === this._currentIndex) {
+        this._callbacks.onLoaded!(event);
+      }
     };
 
     el.addEventListener('ended', handleEnded);
@@ -199,12 +198,13 @@ export class VideoReplayer {
     const el = document.createElement('video');
     const sourceEl = document.createElement('source');
     el.style.display = 'none';
+    el.style.zIndex = index.toString();
+    el.style.position = 'absolute';
     sourceEl.setAttribute('type', 'video/mp4');
     sourceEl.setAttribute('src', `${this._videoApiPrefix}${segmentData.id}/`);
     el.setAttribute('muted', '');
     el.setAttribute('playinline', '');
     el.setAttribute('preload', 'auto');
-    // TODO: Timer needs to also account for playback speed
     el.setAttribute('playbackRate', `${this.config.speed}`);
     el.appendChild(sourceEl);
 
@@ -288,12 +288,12 @@ export class VideoReplayer {
       this.resumeTimer();
     }
 
-    this._callbacks.onBuffer(isBuffering);
+    this._callbacks.onBuffer!(isBuffering);
   }
 
   private stopReplay() {
     this._timer.stop();
-    this._callbacks.onFinished();
+    this._callbacks.onFinished!();
     this._isPlaying = false;
   }
 
@@ -376,7 +376,7 @@ export class VideoReplayer {
     // TODO: Handle the case where relativeOffsetMs > length of the replay/seekbar (shouldn't happen)
     return {
       segment: isExactSegment ? result : undefined,
-      previousSegment: !isExactSegment ? result : undefined,
+      previousSegment: isExactSegment ? undefined : result,
     };
   }
 
@@ -401,8 +401,7 @@ export class VideoReplayer {
 
   /**
    * Shows the video -- it is assumed that it is preloaded. Also
-   * hides the previous video, there should not be a reason we show
-   * a video and not hide the previous video, otherwise there will
+   * hides all other videos, otherwise there will
    * be multiple video elements stacked on top of each other.
    */
   protected showVideo(nextVideo: HTMLVideoElement | undefined): void {
@@ -410,16 +409,34 @@ export class VideoReplayer {
       return;
     }
 
-    // This is the soon-to-be previous video that needs to be hidden
-    if (this._currentVideo) {
-      this._currentVideo.style.display = 'none';
+    for (const [index, videoElem] of this._videos) {
+      // On safari, some clips have a ~1 second gap in the beginning so we also need to show the previous video to hide this gap
+      // Edge case: Don't show previous video if size is different (eg. orientation changes)
+      if (
+        index === (this._currentIndex || 0) - 1 &&
+        videoElem.videoHeight === nextVideo.videoHeight &&
+        videoElem.videoWidth === nextVideo.videoWidth
+      ) {
+        if (videoElem.duration) {
+          // we need to set the previous video to the end so that it's shown in case the next video has a gap at the beginning
+          // setting it to the end of the video causes the 'ended' bug in Chrome so we set it to 1 ms before the video ends
+          this.setVideoTime(videoElem, videoElem.duration * 1000 - 1);
+        }
+        videoElem.style.display = 'block';
+      }
+      // hides all videos because videos have a different z-index depending on their index
+      else {
+        videoElem.style.display = 'none';
+        // resets the other videos to the beginning if it's ended so it starts from the beginning on restart
+        // we don't do this for videos that have a duration of 0 because this will incorrectly cause handleSegmentEnd to fire.
+        // We also don't want to reset during preview seeking operations
+        if (videoElem.ended && videoElem.duration > 0 && this._isPlaying) {
+          this.setVideoTime(videoElem, 0);
+        }
+      }
     }
 
     nextVideo.style.display = 'block';
-
-    // Update current video so that we can hide it when showing the
-    // next video
-    this._currentVideo = nextVideo;
   }
 
   protected async playVideo(video: HTMLVideoElement | undefined): Promise<void> {
@@ -446,6 +463,14 @@ export class VideoReplayer {
   }
 
   protected setVideoTime(video: HTMLVideoElement, timeMs: number) {
+    // If 'ended' is true, the current time will be overwritten to 0 after hitting play.
+    // Setting currentTime will cause a side-effect of resetting 'ended' to false.
+    // The additional assignment of currentTime is required to make sure ended is reset before we assign the actual currentTime
+    if (video.ended && timeMs > 0) {
+      // we set it to 1ms before to reduce flickering
+      video.currentTime = (timeMs - 1) / 1000;
+    }
+
     // Needs to be in seconds
     video.currentTime = timeMs / 1000;
   }
@@ -523,9 +548,7 @@ export class VideoReplayer {
    * segment's timestamp and duration. Displays the closest prior segment if
    * offset exists in a gap where there is no recorded segment.
    */
-  protected async loadSegmentAtTime(
-    videoOffsetMs: number = 0
-  ): Promise<number | undefined> {
+  protected async loadSegmentAtTime(videoOffsetMs = 0): Promise<number | undefined> {
     if (!this._trackList.length) {
       return undefined;
     }
@@ -537,11 +560,11 @@ export class VideoReplayer {
     // there is no segment, because we have the previous index, we know what
     // the next index will be since segments are expected to be sorted
     const nextSegmentIndex =
-      segmentIndex !== undefined
-        ? segmentIndex
-        : previousSegmentIndex !== undefined
-          ? previousSegmentIndex + 1
-          : undefined;
+      segmentIndex === undefined
+        ? previousSegmentIndex === undefined
+          ? undefined
+          : previousSegmentIndex + 1
+        : segmentIndex;
 
     // edge case where we have a gap between start of replay and first segment
     // wait until timer reaches the first segment before starting
@@ -667,6 +690,7 @@ export class VideoReplayer {
     Object.entries(config)
       .filter(([, value]) => value !== undefined)
       .forEach(([key, value]) => {
+        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
         this.config[key] = value;
       });
 
@@ -677,6 +701,7 @@ export class VideoReplayer {
         return;
       }
       currentVideo.playbackRate = this.config.speed;
+      this._timer.setSpeed(this.config.speed);
     }
   }
 }

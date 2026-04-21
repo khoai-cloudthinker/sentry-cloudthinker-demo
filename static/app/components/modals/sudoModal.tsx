@@ -1,37 +1,57 @@
-import {Component, Fragment} from 'react';
-import type {WithRouterProps} from 'react-router';
+import {Fragment, useCallback, useState} from 'react';
 import styled from '@emotion/styled';
 import trimEnd from 'lodash/trimEnd';
 
 import {logout} from 'sentry/actionCreators/account';
 import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import type {Client} from 'sentry/api';
-import {Alert} from 'sentry/components/alert';
-import {Button} from 'sentry/components/button';
+import {
+  getBoostrapTeamsQueryOptions,
+  getBootstrapOrganizationQueryOptions,
+  getBootstrapProjectsQueryOptions,
+} from 'sentry/bootstrap/bootstrapRequests';
+import {Alert} from 'sentry/components/core/alert';
+import {Button} from 'sentry/components/core/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import SecretField from 'sentry/components/forms/fields/secretField';
 import Form from 'sentry/components/forms/form';
 import Hook from 'sentry/components/hook';
-import U2fContainer from 'sentry/components/u2f/u2fContainer';
+import LoadingIndicator from 'sentry/components/loadingIndicator';
+import {WebAuthn} from 'sentry/components/webAuthn';
 import {ErrorCodes} from 'sentry/constants/superuserAccessErrors';
 import {t} from 'sentry/locale';
 import ConfigStore from 'sentry/stores/configStore';
 import {space} from 'sentry/styles/space';
-import type {Authenticator} from 'sentry/types';
-import withApi from 'sentry/utils/withApi';
-// eslint-disable-next-line no-restricted-imports
-import withSentryRouter from 'sentry/utils/withSentryRouter';
+import type {Authenticator} from 'sentry/types/auth';
+import {useApiQuery, useQuery} from 'sentry/utils/queryClient';
+import useApi from 'sentry/utils/useApi';
+import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
+import {useParams} from 'sentry/utils/useParams';
+import {useUser} from 'sentry/utils/useUser';
 import TextBlock from 'sentry/views/settings/components/text/textBlock';
 
-type OnTapProps = NonNullable<React.ComponentProps<typeof U2fContainer>['onTap']>;
+interface WebAuthnParams {
+  challenge: string;
+  response: string;
+  isSuperuserModal?: boolean;
+  superuserAccessCategory?: string;
+  superuserReason?: string;
+}
 
 type DefaultProps = {
   closeButton?: boolean;
 };
 
-type Props = WithRouterProps &
-  DefaultProps &
+type State = {
+  error: boolean;
+  errorType: string;
+  showAccessForms: boolean;
+  superuserAccessCategory: string;
+  superuserReason: string;
+};
+
+type Props = DefaultProps &
   Pick<ModalRenderProps, 'Body' | 'Header'> & {
-    api: Client;
     closeModal: () => void;
     /**
      * User is a superuser without an active su session
@@ -44,45 +64,85 @@ type Props = WithRouterProps &
     retryRequest?: () => Promise<any>;
   };
 
-type State = {
-  authenticators: Array<Authenticator>;
-  busy: boolean;
-  error: boolean;
-  errorType: string;
-  showAccessForms: boolean;
-  superuserAccessCategory: string;
-  superuserReason: string;
-};
-
-class SudoModal extends Component<Props, State> {
-  static defaultProps: DefaultProps = {
-    closeButton: true,
-  };
-
-  state: State = {
-    authenticators: [],
-    busy: false,
+function SudoModal({
+  closeModal,
+  isSuperuser,
+  needsReload,
+  retryRequest,
+  Header,
+  Body,
+  closeButton,
+}: Props) {
+  const user = useUser();
+  const navigate = useNavigate();
+  const params = useParams<{orgId?: string}>();
+  const location = useLocation();
+  const api = useApi();
+  const [state, setState] = useState<State>({
     error: false,
     errorType: '',
     showAccessForms: true,
     superuserAccessCategory: '',
     superuserReason: '',
-  };
+  });
 
-  componentDidMount() {
-    this.getAuthenticators();
-  }
+  const {error, errorType, showAccessForms, superuserAccessCategory, superuserReason} =
+    state;
 
-  handleSubmitCOPS = () => {
-    this.setState({
+  const orgSlug = params.orgId ?? null;
+  // We have to wait for these requests to finish before we can sudo, otherwise
+  // we'll overwrite the session cookie with a stale one.
+  // Not sharing the bootstrap hooks to avoid mutating the store.
+  const {isFetching: isOrganizationFetching} = useQuery(
+    getBootstrapOrganizationQueryOptions(orgSlug)
+  );
+  const {isFetching: isTeamsFetching} = useQuery(getBoostrapTeamsQueryOptions(orgSlug));
+  const {isFetching: isProjectsFetching} = useQuery(
+    getBootstrapProjectsQueryOptions(orgSlug)
+  );
+  const bootstrapIsPending =
+    isOrganizationFetching || isTeamsFetching || isProjectsFetching;
+
+  // XXX(epurkhiser): Using isFetchedAfterMount here since the WebAuthn
+  // authenticator will always produce a new challenge. We don't want to render
+  // the WebAuthnAssert and then re-render with a different challenge, causing
+  // the prompt to trigger twice.
+  const {data: authenticators = [], isFetchedAfterMount: authenticatorsLoaded} =
+    useApiQuery<Authenticator[]>(['/authenticators/'], {
+      // Fetch authenticators after preload requests to avoid overwriting session cookie
+      enabled: !bootstrapIsPending,
+      staleTime: 0,
+      retry: false,
+    });
+
+  const handleSubmitCOPS = () => {
+    setState(prevState => ({
+      ...prevState,
       superuserAccessCategory: 'cops_csm',
       superuserReason: 'COPS and CSM use',
-    });
+    }));
   };
 
-  handleSubmit = async data => {
-    const {api, isSuperuser} = this.props;
-    const {superuserAccessCategory, superuserReason, authenticators} = this.state;
+  const handleChangeReason = (e: React.MouseEvent) => {
+    // XXX(epurkhiser): We have to prevent default here to avoid react from
+    // propagating this event up to the form and causing the form to be
+    // submitted. This is happening because when the form is rendered the same
+    // button is replaced with a button that has type="submit", this happens
+    // before the event is propegated to the form, and by the time that handler
+    // is run react thinks the button is type submit and will submit the form.
+    //
+    // See https://github.com/facebook/react/issues/8554#issuecomment-278580583
+    e.preventDefault();
+
+    setState(prevState => ({
+      ...prevState,
+      showAccessForms: true,
+      superuserAccessCategory: '',
+      superuserReason: '',
+    }));
+  };
+
+  const handleSubmit = async (data: any) => {
     const disableU2FForSUForm = ConfigStore.get('disableU2FForSUForm');
 
     const suAccessCategory = superuserAccessCategory || data.superuserAccessCategory;
@@ -90,32 +150,33 @@ class SudoModal extends Component<Props, State> {
     const suReason = superuserReason || data.superuserReason;
 
     if (!authenticators.length && !disableU2FForSUForm) {
-      this.handleError(ErrorCodes.NO_AUTHENTICATOR);
+      handleError(ErrorCodes.NO_AUTHENTICATOR);
       return;
     }
 
-    if (this.state.showAccessForms && isSuperuser && !disableU2FForSUForm) {
-      this.setState({
+    if (showAccessForms && isSuperuser && !disableU2FForSUForm) {
+      setState(prevState => ({
+        ...prevState,
         showAccessForms: false,
         superuserAccessCategory: suAccessCategory,
         superuserReason: suReason,
-      });
+      }));
     } else {
       try {
         await api.requestPromise('/auth/', {method: 'PUT', data});
-        this.handleSuccess();
+        handleSuccess();
       } catch (err) {
-        this.handleError(err);
+        handleError(err);
       }
     }
   };
 
-  handleSuccess = () => {
-    const {closeModal, isSuperuser, location, needsReload, router, retryRequest} =
-      this.props;
-
+  const handleSuccess = useCallback(() => {
     if (isSuperuser) {
-      router.replace({pathname: location.pathname, state: {forceUpdate: new Date()}});
+      navigate(
+        {pathname: location.pathname, state: {forceUpdate: new Date()}},
+        {replace: true}
+      );
       if (needsReload) {
         window.location.reload();
       }
@@ -127,96 +188,77 @@ class SudoModal extends Component<Props, State> {
       return;
     }
 
-    this.setState({busy: true}, () => {
-      retryRequest().then(() => {
-        this.setState({busy: false, showAccessForms: true}, closeModal);
-      });
+    retryRequest().then(() => {
+      setState(prevState => ({...prevState, showAccessForms: true}));
+      closeModal();
     });
-  };
+  }, [closeModal, isSuperuser, location.pathname, navigate, needsReload, retryRequest]);
 
-  handleError = err => {
-    let errorType = '';
+  const handleError = useCallback((err: any) => {
+    let newErrorType = ''; // Create a new variable to store the error type
+
     if (err.status === 403) {
       if (err.responseJSON.detail.code === 'no_u2f') {
-        errorType = ErrorCodes.NO_AUTHENTICATOR;
+        newErrorType = ErrorCodes.NO_AUTHENTICATOR;
       } else {
-        errorType = ErrorCodes.INVALID_PASSWORD;
+        newErrorType = ErrorCodes.INVALID_PASSWORD;
       }
     } else if (err.status === 401) {
-      errorType = ErrorCodes.INVALID_SSO_SESSION;
+      newErrorType = ErrorCodes.INVALID_SSO_SESSION;
     } else if (err.status === 400) {
-      errorType = ErrorCodes.INVALID_ACCESS_CATEGORY;
+      newErrorType = ErrorCodes.INVALID_ACCESS_CATEGORY;
     } else if (err === ErrorCodes.NO_AUTHENTICATOR) {
-      errorType = ErrorCodes.NO_AUTHENTICATOR;
+      newErrorType = ErrorCodes.NO_AUTHENTICATOR;
     } else {
-      errorType = ErrorCodes.UNKNOWN_ERROR;
+      newErrorType = ErrorCodes.UNKNOWN_ERROR;
     }
-    this.setState({
-      busy: false,
+
+    setState(prevState => ({
+      ...prevState,
       error: true,
-      errorType,
+      errorType: newErrorType,
       showAccessForms: true,
-    });
-  };
+    }));
+  }, []);
 
-  handleU2fTap = async (data: Parameters<OnTapProps>[0]) => {
-    this.setState({busy: true});
-
-    const {api, isSuperuser} = this.props;
-
-    try {
+  const handleWebAuthn = useCallback(
+    async (data: WebAuthnParams) => {
       data.isSuperuserModal = isSuperuser;
-      data.superuserAccessCategory = this.state.superuserAccessCategory;
-      data.superuserReason = this.state.superuserReason;
+      data.superuserAccessCategory = state.superuserAccessCategory;
+      data.superuserReason = state.superuserReason;
+      // It's ok to throw from here, u2fInterface will handle it.
       await api.requestPromise('/auth/', {method: 'PUT', data});
-      this.handleSuccess();
-    } catch (err) {
-      this.setState({busy: false});
-      // u2fInterface relies on this
-      throw err;
-    }
-  };
+      handleSuccess();
+    },
+    [
+      api,
+      handleSuccess,
+      isSuperuser,
+      state.superuserAccessCategory,
+      state.superuserReason,
+    ]
+  );
 
-  getAuthLoginPath(): string {
+  const getAuthLoginPath = (): string => {
     const authLoginPath = `/auth/login/?next=${encodeURIComponent(window.location.href)}`;
     const {superuserUrl} = window.__initialData.links;
     if (window.__initialData?.customerDomain && superuserUrl) {
       return `${trimEnd(superuserUrl, '/')}${authLoginPath}`;
     }
     return authLoginPath;
-  }
-
-  handleLogout = async () => {
-    const {api} = this.props;
-    try {
-      await logout(api);
-    } catch {
-      // ignore errors
-    }
-    window.location.assign(this.getAuthLoginPath());
   };
 
-  async getAuthenticators() {
-    const {api} = this.props;
-
-    try {
-      const authenticators = await api.requestPromise('/authenticators/');
-      this.setState({authenticators: authenticators ?? []});
-    } catch {
-      // ignore errors
-    }
-  }
-
-  renderBodyContent() {
-    const {isSuperuser} = this.props;
-    const {authenticators, error, errorType, showAccessForms} = this.state;
-    const user = ConfigStore.get('user');
+  const renderBodyContent = () => {
     const isSelfHosted = ConfigStore.get('isSelfHosted');
     const validateSUForm = ConfigStore.get('validateSUForm');
 
     if (errorType === ErrorCodes.INVALID_SSO_SESSION) {
-      this.handleLogout();
+      logout(api, getAuthLoginPath());
       return null;
+    }
+
+    if (!authenticatorsLoaded || bootstrapIsPending) {
+      return <LoadingIndicator />;
     }
 
     if (
@@ -233,24 +275,30 @@ class SudoModal extends Component<Props, State> {
               : t('You will need to reauthenticate to continue')}
           </StyledTextBlock>
           {error && (
-            <StyledAlert type="error" showIcon>
+            <Alert type="error" showIcon>
               {errorType}
-            </StyledAlert>
+            </Alert>
           )}
           {isSuperuser ? (
             <Form
               apiMethod="PUT"
               apiEndpoint="/auth/"
               submitLabel={showAccessForms ? t('Continue') : t('Re-authenticate')}
-              onSubmit={this.handleSubmit}
-              onSubmitSuccess={this.handleSuccess}
-              onSubmitError={this.handleError}
+              onSubmit={handleSubmit}
+              onSubmitSuccess={handleSuccess}
+              onSubmitError={handleError}
               initialData={{isSuperuserModal: isSuperuser}}
               extraButton={
                 <BackWrapper>
-                  <Button type="submit" onClick={this.handleSubmitCOPS}>
-                    {t('COPS/CSM')}
-                  </Button>
+                  {showAccessForms ? (
+                    <Button type="submit" onClick={handleSubmitCOPS}>
+                      {t('COPS/CSM')}
+                    </Button>
+                  ) : (
+                    <Button borderless size="sm" onClick={handleChangeReason}>
+                      {t('Change reason')}
+                    </Button>
+                  )}
                 </BackWrapper>
               }
               resetOnError
@@ -259,17 +307,17 @@ class SudoModal extends Component<Props, State> {
                 <Hook name="component:superuser-access-category" />
               )}
               {!isSelfHosted && !showAccessForms && (
-                <U2fContainer
+                <WebAuthn
+                  mode="sudo"
                   authenticators={authenticators}
-                  displayMode="sudo"
-                  onTap={this.handleU2fTap}
+                  onWebAuthn={handleWebAuthn}
                 />
               )}
             </Form>
           ) : (
-            <Button priority="primary" href={this.getAuthLoginPath()}>
+            <LinkButton priority="primary" href={getAuthLoginPath()}>
               {t('Continue')}
-            </Button>
+            </LinkButton>
           )}
         </Fragment>
       );
@@ -286,24 +334,25 @@ class SudoModal extends Component<Props, State> {
         </StyledTextBlock>
 
         {error && (
-          <StyledAlert type="error" showIcon>
+          <Alert type="error" showIcon>
             {errorType}
-          </StyledAlert>
+          </Alert>
         )}
 
         <Form
           apiMethod="PUT"
           apiEndpoint="/auth/"
           submitLabel={t('Confirm Password')}
-          onSubmitSuccess={this.handleSuccess}
-          onSubmitError={this.handleError}
+          onSubmitSuccess={handleSuccess}
+          onSubmitError={handleError}
           hideFooter={!user.hasPasswordAuth && authenticators.length === 0}
           initialData={{isSuperuserModal: isSuperuser}}
           resetOnError
         >
           {user.hasPasswordAuth && (
-            <StyledSecretField
+            <SecretField
               inline={false}
+              stacked
               label={t('Password')}
               name="password"
               autoFocus
@@ -311,44 +360,34 @@ class SudoModal extends Component<Props, State> {
             />
           )}
 
-          <U2fContainer
+          <WebAuthn
+            mode="sudo"
             authenticators={authenticators}
-            displayMode="sudo"
-            onTap={this.handleU2fTap}
+            onWebAuthn={handleWebAuthn}
           />
         </Form>
       </Fragment>
     );
-  }
+  };
 
-  render() {
-    const {Header, Body, closeButton} = this.props;
-
-    return (
-      <Fragment>
-        <Header closeButton={closeButton}>{t('Confirm Password to Continue')}</Header>
-        <Body>{this.renderBodyContent()}</Body>
-      </Fragment>
-    );
-  }
+  return (
+    <Fragment>
+      <Header closeButton={closeButton}>
+        <h4>{t('Confirm Password to Continue')}</h4>
+      </Header>
+      <Body>{renderBodyContent()}</Body>
+    </Fragment>
+  );
 }
 
-export default withSentryRouter(withApi(SudoModal));
-export {SudoModal};
+export default SudoModal;
 
 const StyledTextBlock = styled(TextBlock)`
   margin-bottom: ${space(1)};
 `;
 
-const StyledSecretField = styled(SecretField)`
-  padding-left: 0;
-`;
-
-const StyledAlert = styled(Alert)`
-  margin-bottom: 0;
-`;
-
 const BackWrapper = styled('div')`
-  width: 100%;
-  margin-left: ${space(4)};
+  display: flex;
+  align-items: center;
+  margin: 0 ${space(4)};
 `;

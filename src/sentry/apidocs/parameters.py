@@ -5,6 +5,9 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
 from rest_framework import serializers
 
+from sentry.constants import SentryAppStatus
+from sentry.snuba.sessions import STATS_PERIODS
+
 # NOTE: Please add new params by path vs query, then in alphabetical order
 
 
@@ -14,34 +17,44 @@ def build_typed_list(type: Any):
     a typed list using this workaround. build_basic_type will dynamically check the type
     and pass a warning if it can't recognize it, failing any build command in the process as well.
     """
-    return build_array_type(build_basic_type(type))
+    basic_type = build_basic_type(type)
+    if basic_type is None:
+        raise ValueError("'None' type lists are not supported.")
+    return build_array_type(schema=basic_type)
 
 
 class GlobalParams:
-    ORG_SLUG = OpenApiParameter(
-        name="organization_slug",
-        description="The slug of the organization the resource belongs to.",
+    USER_ID = OpenApiParameter(
+        name="user_id",
+        description="The ID of the user the resource belongs to.",
         required=True,
         type=str,
         location="path",
     )
     ORG_ID_OR_SLUG = OpenApiParameter(
         name="organization_id_or_slug",
-        description="The id or slug of the organization the resource belongs to.",
+        description="The ID or slug of the organization the resource belongs to.",
         required=True,
         type=str,
         location="path",
     )
     PROJECT_ID_OR_SLUG = OpenApiParameter(
         name="project_id_or_slug",
-        description="The id or slug of the project the resource belongs to.",
+        description="The ID or slug of the project the resource belongs to.",
         required=True,
         type=str,
         location="path",
     )
     TEAM_ID_OR_SLUG = OpenApiParameter(
         name="team_id_or_slug",
-        description="The id or slug of the team the resource belongs to.",
+        description="The ID or slug of the team the resource belongs to.",
+        required=True,
+        type=str,
+        location="path",
+    )
+    INTEGRATION_ID = OpenApiParameter(
+        name="integration_id",
+        description="The ID of the integration installed on the organization.",
         required=True,
         type=str,
         location="path",
@@ -58,21 +71,21 @@ class GlobalParams:
 - `s` for seconds
 - `w` for weeks
 
-For example `24h`, to mean query data starting from 24 hours ago to now.""",
+For example, `24h`, to mean query data starting from 24 hours ago to now.""",
     )
     START = OpenApiParameter(
         name="start",
         location="query",
         required=False,
         type=OpenApiTypes.DATETIME,
-        description="The start of the period of time for the query, expected in ISO-8601 format. For example `2001-12-14T12:34:56.7890`.",
+        description="The start of the period of time for the query, expected in ISO-8601 format. For example, `2001-12-14T12:34:56.7890`.",
     )
     END = OpenApiParameter(
         name="end",
         location="query",
         required=False,
         type=OpenApiTypes.DATETIME,
-        description="The end of the period of time for the query, expected in ISO-8601 format. For example `2001-12-14T12:34:56.7890`.",
+        description="The end of the period of time for the query, expected in ISO-8601 format. For example, `2001-12-14T12:34:56.7890`.",
     )
     ENVIRONMENT = OpenApiParameter(
         name="environment",
@@ -94,6 +107,24 @@ For example `24h`, to mean query data starting from 24 hours ago to now.""",
         )
 
 
+class EnvironmentParams:
+    ENVIRONMENT = OpenApiParameter(
+        name="environment",
+        location="path",
+        required=True,
+        type=str,
+        description="The name of the environment.",
+    )
+    VISIBILITY = OpenApiParameter(
+        name="visibility",
+        location="query",
+        required=False,
+        type=str,
+        description="""The visibility of the environments to filter by. Defaults to `visible`.""",
+        enum=["all", "hidden", "visible"],
+    )
+
+
 class OrganizationParams:
     PROJECT_ID_OR_SLUG = OpenApiParameter(
         name="project_id_or_slug",
@@ -101,7 +132,7 @@ class OrganizationParams:
         required=False,
         many=True,
         type=str,
-        description="""The project slugs to filter by. Use `$all` to include all available projects. For example the following are valid parameters:
+        description="""The project slugs to filter by. Use `$all` to include all available projects. For example, the following are valid parameters:
 - `/?projectSlug=$all`
 - `/?projectSlug=android&projectSlug=javascript-react`
 """,
@@ -113,9 +144,18 @@ class OrganizationParams:
         many=True,
         type=int,
         description="""The IDs of projects to filter by. `-1` means all available projects.
-For example the following are valid parameters:
+For example, the following are valid parameters:
 - `/?project=1234&project=56789`
 - `/?project=-1`
+""",
+    )
+    DETAILED = OpenApiParameter(
+        name="detailed",
+        location="query",
+        required=False,
+        type=str,
+        description="""
+Specify `"0"` to return organization details that do not include projects or teams.
 """,
     )
     OWNER = OpenApiParameter(
@@ -157,14 +197,314 @@ Valid fields include:
 """,
     )
 
-
-class SCIMParams:
-    TEAM_ID = OpenApiParameter(
-        name="team_id",
+    EXTERNAL_USER_ID = OpenApiParameter(
+        name="external_user_id",
         location="path",
         required=True,
         type=int,
-        description="The ID of the team you'd like to query / update.",
+        description="The ID of the external user object. This is returned when creating an external user.",
+    )
+
+    EXTERNAL_TEAM_ID = OpenApiParameter(
+        name="external_team_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the external team object. This is returned when creating an external team.",
+    )
+
+
+class ReleaseParams:
+    VERSION = OpenApiParameter(
+        name="version",
+        location="path",
+        required=True,
+        type=str,
+        description="The version identifier of the release",
+    )
+    PROJECT_ID = OpenApiParameter(
+        name="project_id",
+        location="query",
+        required=False,
+        type=str,
+        description="The project ID to filter by.",
+    )
+    HEALTH = OpenApiParameter(
+        name="health",
+        location="query",
+        required=False,
+        type=bool,
+        description="Whether or not to include health data with the release. By default, this is false.",
+    )
+    ADOPTION_STAGES = OpenApiParameter(
+        name="adoptionStages",
+        location="query",
+        required=False,
+        type=bool,
+        description="Whether or not to include adoption stages with the release. By default, this is false.",
+    )
+    SUMMARY_STATS_PERIOD = OpenApiParameter(
+        name="summaryStatsPeriod",
+        location="query",
+        required=False,
+        type=str,
+        description="The period of time used to query summary stats for the release. By default, this is 14d.",
+        enum=list(STATS_PERIODS.keys()),
+    )
+    HEALTH_STATS_PERIOD = OpenApiParameter(
+        name="healthStatsPeriod",
+        location="query",
+        required=False,
+        type=str,
+        description="The period of time used to query health stats for the release. By default, this is 24h if health is enabled.",
+        enum=list(STATS_PERIODS.keys()),
+    )
+    SORT = OpenApiParameter(
+        name="sort",
+        location="query",
+        required=False,
+        type=str,
+        description="The field used to sort results by. By default, this is `date`.",
+        enum=["date", "sessions", "users", "crash_free_users", "crash_free_sessions"],
+    )
+    STATUS_FILTER = OpenApiParameter(
+        name="status",
+        location="query",
+        required=False,
+        type=str,
+        description="Release statuses that you can filter by.",
+        enum=["open", "archived"],
+    )
+
+
+class IssueParams:
+    KEY = OpenApiParameter(
+        name="key",
+        location=OpenApiParameter.PATH,
+        type=OpenApiTypes.STR,
+        description="The tag key to look the values up for.",
+        required=True,
+    )
+
+    ISSUES_OR_GROUPS = OpenApiParameter(
+        name="var",
+        location="path",
+        required=False,
+        type=str,
+        description="Issue URLs may be accessed with either `issues` or `groups`. This parameter is will be removed when building the API docs.",
+    )
+    ISSUE_ID = OpenApiParameter(
+        name="issue_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the issue you'd like to query.",
+    )
+
+    SORT = OpenApiParameter(
+        name="sort",
+        location="query",
+        required=False,
+        type=str,
+        description="Sort order of the resulting tag values. Prefix with '-' for descending order. Default is '-id'.",
+        enum=["id", "date", "age", "count"],
+    )
+
+    GROUP_STATS_PERIOD = OpenApiParameter(
+        name="groupStatsPeriod",
+        description="The timeline on which stats for the groups should be presented.",
+        enum=["", "24h", "14d", "auto"],
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+    )
+
+    SHORT_ID_LOOKUP = OpenApiParameter(
+        name="shortIdLookup",
+        description="If this is set to `1` then the query will be parsed for issue short IDs. These may ignore other filters (e.g. projects), which is why it is an opt-in.",
+        enum=["1", "0"],
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+    )
+
+    DEFAULT_QUERY = OpenApiParameter(
+        name="query",
+        description="An optional search query for filtering issues. A default query will apply if no view/query is set. For all results use this parameter with an empty string.",
+        default="is:unresolved issue.priority:[high,medium]",
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+    )
+
+    VIEW_ID = OpenApiParameter(
+        name="viewId",
+        description="The ID of the view to use. If no query is present, the view's query and filters will be applied.",
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+    )
+
+    VIEW_SORT = OpenApiParameter(
+        name="sort",
+        description="The sort order of the view. Options include 'Last Seen' (`date`), 'First Seen' (`new`), 'Trends' (`trends`), 'Events' (`freq`), 'Users' (`user`), and 'Date Added' (`inbox`).",
+        default="date",
+        enum=["date", "new", "trends", "freq", "user", "inbox"],
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+    )
+
+    LIMIT = OpenApiParameter(
+        name="limit",
+        description="The maximum number of issues to affect. The maximum is 100.",
+        default=100,
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.INT,
+        required=False,
+    )
+
+    GROUP_INDEX_EXPAND = OpenApiParameter(
+        name="expand",
+        description="Additional data to include in the response.",
+        enum=[
+            "inbox",
+            "owners",
+            "sessions",
+            "pluginActions",
+            "pluginIssues",
+            "integrationIssues",
+            "sentryAppIssues",
+            "latestEventHasAttachments",
+        ],
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+        many=True,
+    )
+
+    GROUP_INDEX_COLLAPSE = OpenApiParameter(
+        name="collapse",
+        description="Fields to remove from the response to improve query performance.",
+        enum=["stats", "lifetime", "base", "unhandled", "filtered"],
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        required=False,
+        many=True,
+    )
+    MUTATE_ISSUE_ID_LIST = OpenApiParameter(
+        name="id",
+        description="The list of issue IDs to mutate. It is optional for status updates, in which an implicit `update all` is assumed.",
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.INT,
+        required=False,
+        many=True,
+    )
+    DELETE_ISSUE_ID_LIST = OpenApiParameter(
+        name="id",
+        description="The list of issue IDs to be removed. If not provided, it will attempt to remove the first 1000 issues.",
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.INT,
+        required=False,
+        many=True,
+    )
+
+
+class DetectorParams:
+    DETECTOR_ID = OpenApiParameter(
+        name="detector_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the detector you'd like to query.",
+    )
+
+    QUERY = OpenApiParameter(
+        name="query",
+        location="query",
+        required=False,
+        type=str,
+        description="An optional search query for filtering detectors.",
+    )
+
+    SORT = OpenApiParameter(
+        name="sortBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""The property to sort results by. If not specified, the results are sorted by id.
+
+Available fields are:
+- `name`
+- `id`
+- `type`
+- `connectedWorkflows`
+
+Prefix with `-` to sort in descending order.
+        """,
+    )
+    ID = OpenApiParameter(
+        name="id",
+        location="query",
+        required=False,
+        type=int,
+        description="The ID of the detector you'd like to query.",
+        many=True,
+    )
+
+
+class WorkflowParams:
+    WORKFLOW_ID = OpenApiParameter(
+        name="workflow_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the workflow you'd like to query.",
+    )
+
+    QUERY = OpenApiParameter(
+        name="query",
+        location="query",
+        required=False,
+        type=str,
+        description="An optional search query for filtering workflows.",
+    )
+
+    SORT_BY = OpenApiParameter(
+        name="sortBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""The field to sort results by. If not specified, the results are sorted by id.
+
+Available fields are:
+- `name`
+- `id`
+- `dateCreated`
+- `dateUpdated`
+- `connectedDetectors`
+- `actions`
+
+Prefix with `-` to sort in descending order.
+    """,
+    )
+    ID = OpenApiParameter(
+        name="id",
+        location="query",
+        required=False,
+        type=int,
+        description="The ID of the workflow you'd like to query.",
+        many=True,
+    )
+
+
+class DetectorWorkflowParams:
+    DETECTOR_WORKFLOW_ID = OpenApiParameter(
+        name="detector_workflow_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the DetectorWorkflow you'd like to query.",
     )
 
 
@@ -188,6 +528,29 @@ class MetricAlertParams:
     )
 
 
+class SentryAppParams:
+    SENTRY_APP_ID_OR_SLUG = OpenApiParameter(
+        name="sentry_app_id_or_slug",
+        location="path",
+        required=True,
+        many=False,
+        type=str,
+        description="The ID or slug of the custom integration.",
+    )
+
+
+class SentryAppStatusParams:
+    SENTRY_APP_STATUS = OpenApiParameter(
+        name="sentry_app_status",
+        location="query",
+        required=False,
+        many=False,
+        type=int,
+        description=f"The status of the custom integration, values translate to the following: {SentryAppStatus.as_choices()}",
+        enum=SentryAppStatus.as_int_choices(),
+    )
+
+
 class VisibilityParams:
     QUERY = OpenApiParameter(
         name="query",
@@ -196,7 +559,7 @@ class VisibilityParams:
         type=str,
         description="""Filters results by using [query syntax](/product/sentry-basics/search/).
 
-example: `query=(transaction:foo AND release:abc) OR (transaction:[bar,baz] AND release:def)`
+Example: `query=(transaction:foo AND release:abc) OR (transaction:[bar,baz] AND release:def)`
 """,
     )
     FIELD = OpenApiParameter(
@@ -246,7 +609,7 @@ class MonitorParams:
         location="path",
         required=True,
         type=str,
-        description="The id or slug of the monitor.",
+        description="The ID or slug of the monitor.",
     )
     CHECKIN_ID = OpenApiParameter(
         name="checkin_id",
@@ -274,7 +637,24 @@ class MonitorParams:
         location="path",
         required=False,
         type=OpenApiTypes.UUID,
-        description="The id of the processing error.",
+        description="The ID of the processing error.",
+    )
+
+
+class UptimeParams:
+    UPTIME_ALERT_ID = OpenApiParameter(
+        name="uptime_subscription_id",
+        location="path",
+        required=True,
+        type=int,
+        description="The ID of the uptime alert rule you'd like to query.",
+    )
+    OWNER = OpenApiParameter(
+        name="owner",
+        location="query",
+        required=False,
+        type=str,
+        description="The owner of the uptime alert, in the format `user:id` or `team:id`. May be specified multiple times.",
     )
 
 
@@ -301,6 +681,41 @@ class EventParams:
         required=True,
         type=int,
         description="Index of the exception that should be used for source map resolution.",
+    )
+
+    EVENT_ID_EXTENDED = OpenApiParameter(
+        name="event_id",
+        type=OpenApiTypes.STR,
+        location=OpenApiParameter.PATH,
+        description="The ID of the event to retrieve, or 'latest', 'oldest', or 'recommended'.",
+        required=True,
+        enum=["latest", "oldest", "recommended"],
+    )
+
+    FULL_PAYLOAD = OpenApiParameter(
+        name="full",
+        type=OpenApiTypes.BOOL,
+        location=OpenApiParameter.QUERY,
+        description="Specify true to include the full event body, including the stacktrace, in the event payload.",
+        required=False,
+        default=False,
+    )
+
+    SAMPLE = OpenApiParameter(
+        name="sample",
+        type=OpenApiTypes.BOOL,
+        location=OpenApiParameter.QUERY,
+        description="Return events in pseudo-random order. This is deterministic so an identical query will always return the same events in the same order.",
+        required=False,
+        default=False,
+    )
+
+    QUERY = OpenApiParameter(
+        name="query",
+        location=OpenApiParameter.QUERY,
+        type=OpenApiTypes.STR,
+        description="An optional search query for filtering events.",
+        required=False,
     )
 
 
@@ -365,6 +780,25 @@ class TeamParams:
 Specify `"0"` to return team details that do not include projects.
 """,
     )
+    COLLAPSE = OpenApiParameter(
+        name="collapse",
+        location="query",
+        required=False,
+        type=str,
+        description="""
+List of strings to opt out of certain pieces of data. Supports `organization`.
+""",
+    )
+
+    EXPAND = OpenApiParameter(
+        name="expand",
+        location="query",
+        required=False,
+        type=str,
+        description="""
+List of strings to opt in to additional data. Supports `projects`, `externalTeams`.
+""",
+    )
 
 
 class ReplayParams:
@@ -417,22 +851,22 @@ class IntegrationParams:
         type=str,
         many=True,
         description="""Integration features to filter by. See our [Integrations Documentation](/product/integrations/) for an updated list of features. Current available ones are:
-- alert-rule
-- chat-unfurl
-- codeowners
-- commits
-- data-forwarding
-- deployment
-- enterprise-alert-rule
-- enterprise-incident-management
-- incident-management
-- issue-basic
-- issue-sync
-- mobile
-- serverless
-- session-replay
-- stacktrace-link
-- ticket-rules
+- `alert-rule`
+- `chat-unfurl`
+- `codeowners`
+- `commits`
+- `data-forwarding`
+- `deployment`
+- `enterprise-alert-rule`
+- `enterprise-incident-management`
+- `incident-management`
+- `issue-basic`
+- `issue-sync`
+- `mobile`
+- `serverless`
+- `session-replay`
+- `stacktrace-link`
+- `ticket-rules`
     """,
     )
     INCLUDE_CONFIG = OpenApiParameter(
@@ -451,12 +885,14 @@ class SessionsParams:
         required=True,
         type=str,
         many=True,
-        description="""The list of fields to query.\n\nThe available fields are\n  - `sum(session)`\n  - `count_unique("
-                    "user)`\n  - `avg`, `p50`, `p75`, `p90`, `p95`, `p99`, `max` applied to `session.duration`. For "
-                    "example, `p99(session.duration)`. Session duration is [no longer being recorded]("
-                    "https://github.com/getsentry/sentry/discussions/42716) as of on Jan 12, 2023. Returned data may "
-                    "be incomplete.\n  - `crash_rate`, `crash_free_rate` applied to `user` or `session`. For example, "
-                    "`crash_free_rate(user)`""",
+        description="""The list of fields to query.
+
+The available fields are
+- `sum(session)`
+- `count_unique(user)`
+- `avg`, `p50`, `p75`, `p90`, `p95`, `p99`, `max` applied to `session.duration`. For example, `p99(session.duration)`. Session duration is [no longer being recorded](https://github.com/getsentry/sentry/discussions/42716) as of on Jan 12, 2023. Returned data may be incomplete.
+- `crash_rate`, `crash_free_rate` applied to `user` or `session`. For example, `crash_free_rate(user)`
+""",
     )
     INTERVAL = OpenApiParameter(
         name="interval",
@@ -478,6 +914,7 @@ class SessionsParams:
         location="query",
         required=False,
         type=str,
+        many=True,
         description="""The list of properties to group by.\n\nThe available groupBy conditions are `project`,
         `release`, `environment` and `session.status`.""",
     )
@@ -487,7 +924,7 @@ class SessionsParams:
         required=False,
         type=str,
         description="""An optional field to order by, which must be one of the fields provided in `field`. Use `-`
-        for descending order, for example `-sum(session)`""",
+        for descending order, for example, `-sum(session)`""",
     )
     INCLUDE_TOTALS = OpenApiParameter(
         name="includeTotals",
@@ -502,4 +939,179 @@ class SessionsParams:
         required=False,
         type=int,
         description="""Specify `0` to exclude series from the response. The default is `1`""",
+    )
+
+
+class DashboardParams:
+    DASHBOARD_ID = OpenApiParameter(
+        name="dashboard_id",
+        location="path",
+        required=True,
+        type=int,
+        description="""The ID of the dashboard you'd like to retrieve.""",
+    )
+
+
+class DiscoverSavedQueryParams:
+    DISCOVER_SAVED_QUERY_ID = OpenApiParameter(
+        name="query_id",
+        location="path",
+        required=True,
+        type=int,
+        description="""The ID of the Discover query you'd like to retrieve.""",
+    )
+
+
+class DiscoverSavedQueriesParams:
+    QUERY = OpenApiParameter(
+        name="query",
+        location="query",
+        required=False,
+        type=str,
+        description="""The name of the Discover query you'd like to filter by.""",
+    )
+
+    SORT = OpenApiParameter(
+        name="sortBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""The property to sort results by. If not specified, the results are sorted by query name.
+
+Available fields are:
+- `name`
+- `dateCreated`
+- `dateUpdated`
+- `mostPopular`
+- `recentlyViewed`
+- `myqueries`
+        """,
+    )
+
+
+class ExploreSavedQueryParams:
+    EXPLORE_SAVED_QUERY_ID = OpenApiParameter(
+        name="id",
+        location="path",
+        required=True,
+        type=int,
+        description="""The ID of the Explore query you'd like to retrieve.""",
+    )
+
+
+class ExploreSavedQueriesParams:
+    QUERY = OpenApiParameter(
+        name="query",
+        location="query",
+        required=False,
+        type=str,
+        description="""The name of the Explore query you'd like to filter by.""",
+    )
+
+    SORT = OpenApiParameter(
+        name="sortBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""The property to sort results by. If not specified, the results are sorted by query name.
+
+Available fields are:
+- `name`
+- `dateCreated`
+- `dateUpdated`
+- `mostPopular`
+- `recentlyViewed`
+- `myqueries`
+        """,
+    )
+
+
+class PreventParams:
+    OWNER = OpenApiParameter(
+        name="owner",
+        location="path",
+        required=True,
+        type=str,
+        description="The owner of the repository.",
+    )
+    REPOSITORY = OpenApiParameter(
+        name="repository",
+        location="path",
+        required=True,
+        type=str,
+        description="The name of the repository.",
+    )
+    INTERVAL = OpenApiParameter(
+        name="interval",
+        location="query",
+        required=False,
+        type=str,
+        description="""The time interval to search for results by.
+
+Available fields are:
+- `INTERVAL_30_DAY`
+- `INTERVAL_7_DAY`
+- `INTERVAL_1_DAY`
+""",
+    )
+    BRANCH = OpenApiParameter(
+        name="branch",
+        location="query",
+        required=False,
+        type=str,
+        description="""The branch to search for results by. If not specified, the default is `main`.
+        """,
+    )
+    TEST_RESULTS_FILTER_BY = OpenApiParameter(
+        name="filterBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""An optional field to filter by, which will constrain the results to only include tests that match the filter.
+
+Available fields are:
+- `FLAKY_TESTS`
+- `FAILED_TESTS`
+- `SLOWEST_TESTS`
+- `SKIPPED_TESTS`
+        """,
+    )
+    TEST_RESULTS_SORT_BY = OpenApiParameter(
+        name="sortBy",
+        location="query",
+        required=False,
+        type=str,
+        description="""The property to sort results by. If not specified, the default is `COMMITS_WHERE_FAIL` in descending order. Use `-`
+        for descending order.
+
+Available fields are:
+- `AVG_DURATION`
+- `FLAKE_RATE`
+- `FAILURE_RATE`
+- `COMMITS_WHERE_FAIL`
+- `UPDATED_AT`
+        """,
+    )
+    FIRST = OpenApiParameter(
+        name="first",
+        location="query",
+        required=False,
+        type=int,
+        default=20,
+        description="""The number of results to return from the start of the list.""",
+    )
+    LAST = OpenApiParameter(
+        name="last",
+        location="query",
+        required=False,
+        type=int,
+        description="""The number of results to return from the end of the list.""",
+    )
+    CURSOR = OpenApiParameter(
+        name="cursor",
+        location="query",
+        required=False,
+        type=str,
+        description="""The cursor to start the query from. Will return results after the cursor if used with `first` or before the cursor if used with `last`.
+        """,
     )

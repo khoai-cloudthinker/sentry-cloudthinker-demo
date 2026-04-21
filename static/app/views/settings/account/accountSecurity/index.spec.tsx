@@ -1,7 +1,6 @@
 import {AccountEmailsFixture} from 'sentry-fixture/accountEmails';
 import {AuthenticatorsFixture} from 'sentry-fixture/authenticators';
 import {OrganizationsFixture} from 'sentry-fixture/organizations';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 import {RouterFixture} from 'sentry-fixture/routerFixture';
 
 import {
@@ -24,8 +23,6 @@ const AUTH_ENDPOINT = '/auth/';
 describe('AccountSecurity', function () {
   const router = RouterFixture();
   beforeEach(function () {
-    jest.spyOn(window.location, 'assign').mockImplementation(() => {});
-
     MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       url: ORG_ENDPOINT,
@@ -37,20 +34,9 @@ describe('AccountSecurity', function () {
     });
   });
 
-  afterEach(function () {
-    (window.location.assign as jest.Mock).mockRestore();
-  });
-
   function renderComponent() {
     return render(
-      <AccountSecurityWrapper
-        location={router.location}
-        route={router.routes[0]}
-        routes={router.routes}
-        router={router}
-        routeParams={router.params}
-        params={{...router.params, authId: '15'}}
-      >
+      <AccountSecurityWrapper>
         <AccountSecurity
           deleteDisabled={false}
           authenticators={[]}
@@ -60,14 +46,13 @@ describe('AccountSecurity', function () {
           onDisable={jest.fn()}
           orgsRequire2fa={[]}
           location={router.location}
-          route={router.routes[0]}
+          route={router.routes[0]!}
           routes={router.routes}
           router={router}
           routeParams={router.params}
           params={{...router.params, authId: '15'}}
         />
-      </AccountSecurityWrapper>,
-      {context: RouterContextFixture()}
+      </AccountSecurityWrapper>
     );
   }
 
@@ -179,7 +164,7 @@ describe('AccountSecurity', function () {
       await screen.findAllByRole('status', {name: 'Authentication Method Active'})
     ).toHaveLength(2);
 
-    await userEvent.click(screen.getAllByRole('button', {name: 'Delete'})[0]);
+    await userEvent.click(screen.getAllByRole('button', {name: 'Delete'})[0]!);
 
     renderGlobalModal();
     await userEvent.click(screen.getByTestId('confirm-button'));
@@ -219,7 +204,7 @@ describe('AccountSecurity', function () {
 
     expect(
       await screen.findByText(
-        'Two-factor authentication is required for organization(s): test 1 and test 2.'
+        'Two-factor authentication is required for organization(s): test-1 and test-2.'
       )
     ).toBeInTheDocument();
   });
@@ -296,7 +281,7 @@ describe('AccountSecurity', function () {
     renderComponent();
 
     expect(await screen.findByText('Authenticator App')).toBeInTheDocument();
-    expect(screen.getByText('U2F (Universal 2nd Factor)')).toBeInTheDocument();
+    expect(screen.getByText('Passkey / Biometric / Security Key')).toBeInTheDocument();
     expect(screen.queryByText('Text Message')).not.toBeInTheDocument();
   });
 
@@ -408,10 +393,12 @@ describe('AccountSecurity', function () {
     });
 
     renderComponent();
+    renderGlobalModal();
 
     await userEvent.click(
       await screen.findByRole('button', {name: 'Sign out of all devices'})
     );
+    await userEvent.click(await screen.findByRole('button', {name: 'Confirm'}));
 
     expect(mock).toHaveBeenCalled();
     await waitFor(() =>

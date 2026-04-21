@@ -1,7 +1,6 @@
 import {Fragment} from 'react';
-import type {RouteComponentProps} from 'react-router';
 
-import Alert from 'sentry/components/alert';
+import {Alert} from 'sentry/components/core/alert';
 import ApiForm from 'sentry/components/forms/apiForm';
 import HiddenField from 'sentry/components/forms/fields/hiddenField';
 import ExternalLink from 'sentry/components/links/externalLink';
@@ -10,6 +9,7 @@ import LoadingIndicator from 'sentry/components/loadingIndicator';
 import NarrowLayout from 'sentry/components/narrowLayout';
 import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import {t, tct} from 'sentry/locale';
+import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import {decodeScalar} from 'sentry/utils/queryString';
 import {useParams} from 'sentry/utils/useParams';
@@ -19,7 +19,7 @@ type RouteParams = {
   orgId: string;
 };
 
-type Props = RouteComponentProps<RouteParams, {}>;
+type Props = RouteComponentProps<RouteParams>;
 
 function UnsubscribeIssue({location}: Props) {
   const signature = decodeScalar(location.query._);
@@ -30,8 +30,8 @@ function UnsubscribeIssue({location}: Props) {
         <h3>{t('Issue Notification Unsubscribe')}</h3>
         <UnsubscribeBody
           signature={signature}
-          orgSlug={params.orgId}
-          issueId={params.id}
+          orgSlug={params.orgId!}
+          issueId={params.id!}
         />
       </NarrowLayout>
     </SentryDocumentTitle>
@@ -52,19 +52,21 @@ type BodyProps = {
 
 function UnsubscribeBody({orgSlug, issueId, signature}: BodyProps) {
   const endpoint = `/organizations/${orgSlug}/unsubscribe/issue/${issueId}/`;
-  const {isLoading, isError, data} = useApiQuery<UnsubscribeResponse>(
+  const {isPending, isError, data} = useApiQuery<UnsubscribeResponse>(
     [endpoint, {query: {_: signature}}],
     {staleTime: 0}
   );
 
-  if (isLoading) {
+  if (isPending) {
     return <LoadingIndicator />;
   }
   if (isError) {
     return (
-      <Alert type="error">
-        {t('There was an error loading unsubscribe data. Your link may have expired.')}
-      </Alert>
+      <Alert.Container>
+        <Alert type="error">
+          {t('There was an error loading unsubscribe data. Your link may have expired.')}
+        </Alert>
+      </Alert.Container>
     );
   }
 

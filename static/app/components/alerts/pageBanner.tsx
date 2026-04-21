@@ -1,7 +1,7 @@
 import type {CSSProperties, ReactNode} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
+import {Button} from 'sentry/components/core/button';
 import Panel from 'sentry/components/panels/panel';
 import {IconClose} from 'sentry/icons';
 import {t} from 'sentry/locale';
@@ -118,7 +118,7 @@ const SubText = styled('div')`
 const TypeText = styled(SubText)`
   align-items: center;
   display: flex;
-  font-weight: 500;
+  font-weight: ${p => p.theme.fontWeightNormal};
   gap: ${space(0.5)};
   text-transform: uppercase;
 `;

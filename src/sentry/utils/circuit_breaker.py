@@ -1,3 +1,8 @@
+"""
+NOTE: This circuit breaker implementation is deprecated and is slated to eventually be removed. Use
+the `CircuitBreaker` class found in `circuit_breaker2.py` instead.
+"""
+
 from typing import TypedDict
 
 from django.core.cache import cache
@@ -13,6 +18,31 @@ PASSTHROUGH_RATELIMIT_KEY = lambda key: f"circuit_breaker:{key}-passthrough"
 class CircuitBreakerPassthrough(TypedDict, total=True):
     limit: int
     window: int
+
+
+class CircuitBreakerConfig(TypedDict, total=False):
+    # The number of consecutive failures within a given window required to trigger the circuit breaker
+    error_limit: int
+    # The window of time in which those errors must happen
+    error_limit_window: int
+    # Allow a configurable subset of function calls to bypass the circuit breaker, for the purposes
+    # of determining when the service is healthy again and requests to it can resume.
+    allow_passthrough: bool
+    # The number of function calls allowed to bypass the circuit breaker every
+    # `passthrough_interval` seconds
+    passthrough_attempts_per_interval: int
+    # The window of time, in seconds, during which to allow `passthrough_attempts_per_interval`
+    # calls to bypass the circuit breaker
+    passthrough_interval: int
+
+
+CIRCUIT_BREAKER_DEFAULTS = CircuitBreakerConfig(
+    error_limit=DEFAULT_ERROR_LIMIT,
+    error_limit_window=3600,  # 1 hour
+    allow_passthrough=False,
+    passthrough_interval=15,  # 15 sec
+    passthrough_attempts_per_interval=1,
+)
 
 
 def circuit_breaker_activated(

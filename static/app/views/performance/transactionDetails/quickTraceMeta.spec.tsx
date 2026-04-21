@@ -1,6 +1,6 @@
 import {EventFixture} from 'sentry-fixture/event';
+import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 
 import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
 
@@ -12,8 +12,7 @@ import type {
 import QuickTraceMeta from 'sentry/views/performance/transactionDetails/quickTraceMeta';
 
 describe('QuickTraceMeta', function () {
-  const routerContext = RouterContextFixture();
-  const location = routerContext.context.location;
+  const location = LocationFixture();
   const project = ProjectFixture({platform: 'javascript'});
   const event = EventFixture({contexts: {trace: {trace_id: 'a'.repeat(32)}}});
   const emptyQuickTrace: QuickTraceQueryChildrenProps = {
@@ -28,6 +27,9 @@ describe('QuickTraceMeta', function () {
     transactions: 0,
     errors: 0,
     performance_issues: 0,
+    transaction_child_count_map: {},
+    span_count: 0,
+    span_count_map: {},
   };
 
   it('renders basic UI', function () {
@@ -122,6 +124,9 @@ describe('QuickTraceMeta', function () {
           transactions: 1,
           errors: 0,
           performance_issues: 0,
+          transaction_child_count_map: {},
+          span_count: 0,
+          span_count_map: {},
         }}
         anchor="left"
         errorDest="issue"
@@ -168,8 +173,7 @@ describe('QuickTraceMeta', function () {
         anchor="left"
         errorDest="issue"
         transactionDest="performance"
-      />,
-      {context: routerContext}
+      />
     );
 
     expect(screen.getByRole('heading', {name: 'Trace Navigator'})).toBeInTheDocument();
@@ -182,9 +186,7 @@ describe('QuickTraceMeta', function () {
       throw new Error('child is null');
     }
     await userEvent.hover(child as HTMLElement);
-    expect(
-      await screen.findByText('Requires performance monitoring.')
-    ).toBeInTheDocument();
+    expect(await screen.findByText('Requires tracing.')).toBeInTheDocument();
   });
 
   it('does not render when platform does not support tracing', function () {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from unittest import mock
+from unittest.mock import patch
 
 from sentry.integrations.discord.message_builder.base.component import (
     DiscordComponentCustomIds as CustomIds,
@@ -23,8 +24,10 @@ from sentry.integrations.discord.webhooks.message_component import (
     RESOLVED_IN_NEXT_RELEASE,
     UNRESOLVED,
 )
+from sentry.integrations.types import EventLifecycleOutcome
 from sentry.models.release import Release
 from sentry.silo.base import SiloMode
+from sentry.testutils.asserts import assert_slo_metric
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.silo import assume_test_silo_mode
 
@@ -162,7 +165,8 @@ class DiscordMessageComponentInteractionTest(APITestCase):
         assert response.status_code == 200
         assert self.get_message_content(response) == INVALID_GROUP_ID
 
-    def test_assign(self):
+    @patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
+    def test_assign(self, mock_record):
         response = self.send_interaction(
             {
                 "component_type": DiscordMessageComponentTypes.SELECT,
@@ -172,6 +176,8 @@ class DiscordMessageComponentInteractionTest(APITestCase):
         )
         assert response.status_code == 200
         assert self.get_message_content(response) == ASSIGNEE_UPDATED
+
+        assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
 
     def test_resolve_dialog(self):
         response = self.send_interaction(

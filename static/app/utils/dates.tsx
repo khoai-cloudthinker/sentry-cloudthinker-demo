@@ -1,17 +1,14 @@
-import moment from 'moment';
+import moment from 'moment-timezone';
 
-import {parseStatsPeriod} from 'sentry/components/organizations/pageFilters/parse';
 import ConfigStore from 'sentry/stores/configStore';
-import type {DateString} from 'sentry/types/core';
 
 import type {TableDataRow} from './discover/discoverQuery';
 
-// TODO(billy): Move to TimeRangeSelector specific utils
 export const DEFAULT_DAY_START_TIME = '00:00:00';
 export const DEFAULT_DAY_END_TIME = '23:59:59';
 const DATE_FORMAT_NO_TIMEZONE = 'YYYY/MM/DD HH:mm:ss';
 
-function getParser(local: boolean = false): typeof moment | typeof moment.utc {
+export function getParser(local = false): typeof moment | typeof moment.utc {
   return local ? moment : moment.utc;
 }
 
@@ -93,7 +90,11 @@ export function setDateToTime(
   timeStr: string,
   {local}: {local?: boolean} = {}
 ): Date {
-  const [hours, minutes, seconds] = timeStr.split(':').map(t => parseInt(t, 10));
+  const [hours, minutes, seconds] = timeStr.split(':').map(t => parseInt(t, 10)) as [
+    number,
+    number,
+    number,
+  ];
 
   const date = new Date(+dateObj);
 
@@ -142,7 +143,7 @@ export function getLocalToSystem(dateObj: moment.MomentInput): Date {
 /**
  * Get the beginning of day (e.g. midnight)
  */
-export function getStartOfDay(date: moment.MomentInput): Date {
+function getStartOfDay(date: moment.MomentInput): Date {
   return moment(date)
     .startOf('day')
     .startOf('hour')
@@ -186,54 +187,6 @@ export function getStartOfPeriodAgo(
 }
 
 /**
- * This parses our period shorthand strings (e.g. <int><unit>)
- * and converts it into hours
- */
-export function parsePeriodToHours(str: string): number {
-  const result = parseStatsPeriod(str);
-
-  if (!result) {
-    return -1;
-  }
-
-  const {period, periodLength} = result;
-
-  const periodNumber = parseInt(period, 10);
-
-  switch (periodLength) {
-    case 's':
-      return periodNumber / (60 * 60);
-    case 'm':
-      return periodNumber / 60;
-    case 'h':
-      return periodNumber;
-    case 'd':
-      return periodNumber * 24;
-    case 'w':
-      return periodNumber * 24 * 7;
-    default:
-      return -1;
-  }
-}
-
-export function statsPeriodToDays(
-  statsPeriod?: string | null,
-  start?: DateString,
-  end?: DateString
-) {
-  if (statsPeriod?.endsWith('d')) {
-    return parseInt(statsPeriod.slice(0, -1), 10);
-  }
-  if (statsPeriod?.endsWith('h')) {
-    return parseInt(statsPeriod.slice(0, -1), 10) / 24;
-  }
-  if (start && end) {
-    return (new Date(end).getTime() - new Date(start).getTime()) / (24 * 60 * 60 * 1000);
-  }
-  return 0;
-}
-
-/**
  * Does the user prefer a 24 hour clock?
  */
 export function shouldUse24Hours() {
@@ -243,7 +196,7 @@ export function shouldUse24Hours() {
 /**
  * Get a common date format
  */
-export function getDateFormat({year}: {year?: boolean}) {
+function getDateFormat({year}: {year?: boolean}) {
   // "Jan 1, 2022" or "Jan 1"
   return year ? 'MMM D, YYYY' : 'MMM D';
 }
@@ -255,17 +208,27 @@ export function getTimeFormat({
   clock24Hours,
   seconds,
   timeZone,
+  milliseconds,
 }: {
   clock24Hours?: boolean;
+  milliseconds?: boolean;
   seconds?: boolean;
   timeZone?: boolean;
 } = {}) {
   let format = '';
 
   if (clock24Hours ?? shouldUse24Hours()) {
-    format = seconds ? 'HH:mm:ss' : 'HH:mm';
+    if (milliseconds) {
+      format = 'HH:mm:ss.SSS';
+    } else {
+      format = seconds ? 'HH:mm:ss' : 'HH:mm';
+    }
   } else {
-    format = seconds ? 'LTS' : 'LT';
+    if (milliseconds) {
+      format = 'h:mm:ss.SSS A';
+    } else {
+      format = seconds ? 'LTS' : 'LT';
+    }
   }
 
   if (timeZone) {
@@ -284,6 +247,10 @@ interface FormatProps {
    * If true, will only return the date part, e.g. "Jan 1".
    */
   dateOnly?: boolean;
+  /**
+   * Whether to show the milliseconds.
+   */
+  milliseconds?: boolean;
   /**
    * Whether to show the seconds.
    */
@@ -311,6 +278,7 @@ export function getFormat({
   seconds,
   timeZone,
   clock24Hours,
+  milliseconds,
 }: FormatProps = {}) {
   if (dateOnly) {
     return getDateFormat({year});
@@ -324,6 +292,7 @@ export function getFormat({
   const timeFormat = getTimeFormat({
     clock24Hours,
     seconds,
+    milliseconds,
     timeZone,
   });
 
@@ -353,4 +322,21 @@ export function getDateWithTimezoneInUtc(date?: Date, utc?: boolean | null) {
     )
     .utc()
     .toDate();
+}
+
+/**
+ * Converts a string or timestamp in milliseconds to a Date
+ */
+export function getDateFromTimestamp(value: unknown): Date | null {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    return null;
+  }
+
+  const dateObj = new Date(value);
+
+  if (isNaN(dateObj.getTime())) {
+    return null;
+  }
+
+  return dateObj;
 }

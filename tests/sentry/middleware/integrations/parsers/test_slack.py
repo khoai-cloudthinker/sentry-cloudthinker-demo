@@ -10,11 +10,12 @@ from django.test import RequestFactory
 from django.urls import reverse
 from rest_framework import status
 
+from sentry.hybridcloud.models.outbox import outbox_context
+from sentry.integrations.middleware.hybrid_cloud.parser import create_async_request_payload
+from sentry.integrations.models.organization_integration import OrganizationIntegration
 from sentry.integrations.slack.utils.auth import _encode_data
-from sentry.middleware.integrations.parsers.base import create_async_request_payload
+from sentry.integrations.slack.views import SALT
 from sentry.middleware.integrations.parsers.slack import SlackRequestParser
-from sentry.models.integrations.organization_integration import OrganizationIntegration
-from sentry.models.outbox import outbox_context
 from sentry.testutils.cases import TestCase
 from sentry.testutils.outbox import assert_no_webhook_payloads
 from sentry.testutils.silo import assume_test_silo_mode_of, control_silo_test, create_test_regions
@@ -38,7 +39,11 @@ class SlackRequestParserTest(TestCase):
         return HttpResponse(status=200, content="passthrough")
 
     @responses.activate
-    def test_webhook(self):
+    @patch(
+        "slack_sdk.signature.SignatureVerifier.is_valid",
+        return_value=True,
+    )
+    def test_webhook(self, mock_verify):
         # Retrieve the correct integration
         data = urlencode({"team_id": self.integration.external_id}).encode("utf-8")
         signature = _encode_data(secret="slack-signing-secret", data=data, timestamp=self.timestamp)
@@ -57,12 +62,12 @@ class SlackRequestParserTest(TestCase):
         responses.add(
             responses.POST,
             "http://us.testserver/extensions/slack/commands/",
-            status=201,
+            status=status.HTTP_201_CREATED,
             body=b"region_response",
         )
         response = parser.get_response()
         assert isinstance(response, HttpResponse)
-        assert response.status_code == 201
+        assert response.status_code == status.HTTP_201_CREATED
         assert response.content == b"region_response"
         assert len(responses.calls) == 1
         assert_no_webhook_payloads()
@@ -76,7 +81,7 @@ class SlackRequestParserTest(TestCase):
         )
         response = parser.get_response()
         assert isinstance(response, HttpResponse)
-        assert response.status_code == 401
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert response.content == b"error_response"
         assert len(responses.calls) == 2
         assert_no_webhook_payloads()
@@ -86,19 +91,19 @@ class SlackRequestParserTest(TestCase):
         # Retrieve the correct integration
         path = reverse(
             "sentry-integration-slack-link-identity",
-            kwargs={"signed_params": sign(integration_id=self.integration.id)},
+            kwargs={"signed_params": sign(salt=SALT, integration_id=self.integration.id)},
         )
         request = self.factory.post(path)
         parser = SlackRequestParser(request, self.get_response)
         parser_integration = parser.get_integration_from_request()
         if not parser_integration:
-            raise ValueError("Parser could not identify an integration")
+            raise AssertionError("Parser could not identify an integration")
         assert parser_integration.id == self.integration.id
 
         # Passes through to control silo
         response = parser.get_response()
         assert isinstance(response, HttpResponse)
-        assert response.status_code == 200
+        assert response.status_code == status.HTTP_200_OK
         assert response.content == b"passthrough"
         assert len(responses.calls) == 0
         assert_no_webhook_payloads()
@@ -125,16 +130,15 @@ class SlackRequestParserTest(TestCase):
                 "response_url": response_url,
             }
         )
-        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.status_code == status.HTTP_200_OK
 
-    @patch("sentry.middleware.integrations.parsers.slack.convert_to_async_slack_response")
-    @patch.object(
-        SlackRequestParser,
-        "get_regions_from_organizations",
-        side_effect=OrganizationIntegration.DoesNotExist(),
+    @patch(
+        "sentry.integrations.slack.requests.base.SlackRequest._check_signing_secret",
+        return_value=True,
     )
+    @patch("sentry.middleware.integrations.parsers.slack.convert_to_async_slack_response")
     def test_skips_async_response_if_org_integration_missing(
-        self, mock_slack_task, mock_get_regions
+        self, mock_slack_task, mock_signing_secret
     ):
         response_url = "https://hooks.slack.com/commands/TXXXXXXX1/1234567890123/something"
         data = {
@@ -142,8 +146,9 @@ class SlackRequestParserTest(TestCase):
                 {"team_id": self.integration.external_id, "response_url": response_url}
             )
         }
-        with assume_test_silo_mode_of(OrganizationIntegration), outbox_context(
-            transaction.atomic(using=router.db_for_write(OrganizationIntegration))
+        with (
+            assume_test_silo_mode_of(OrganizationIntegration),
+            outbox_context(transaction.atomic(using=router.db_for_write(OrganizationIntegration))),
         ):
             OrganizationIntegration.objects.filter(organization_id=self.organization.id).delete()
         request = self.factory.post(reverse("sentry-integration-slack-action"), data=data)

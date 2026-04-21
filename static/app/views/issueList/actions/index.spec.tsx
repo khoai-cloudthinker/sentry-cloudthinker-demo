@@ -3,9 +3,16 @@ import {GroupFixture} from 'sentry-fixture/group';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
 
-import {render, screen, userEvent, within} from 'sentry-test/reactTestingLibrary';
+import {
+  render,
+  screen,
+  userEvent,
+  waitFor,
+  within,
+} from 'sentry-test/reactTestingLibrary';
 
 import GlobalModal from 'sentry/components/globalModal';
+import {DEFAULT_QUERY} from 'sentry/constants';
 import GroupStore from 'sentry/stores/groupStore';
 import SelectedGroupStore from 'sentry/stores/selectedGroupStore';
 import {IssueCategory} from 'sentry/types/group';
@@ -31,11 +38,9 @@ const defaultProps = {
   statsPeriod: '24h',
   onDelete: jest.fn(),
   displayReprocessingActions: false,
-  onSortChange: jest.fn(),
-  sort: '',
 };
 
-function WrappedComponent(props) {
+function WrappedComponent(props: any) {
   return (
     <Fragment>
       <GlobalModal />
@@ -65,14 +70,7 @@ describe('IssueListActions', function () {
       it('after checking "Select all" checkbox, displays bulk select message', async function () {
         render(<WrappedComponent queryCount={1500} />);
 
-        await userEvent.click(screen.getByRole('checkbox'));
-      });
-
-      it('can bulk select', async function () {
-        render(<WrappedComponent queryCount={1500} />);
-
-        await userEvent.click(screen.getByRole('checkbox'));
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
       });
 
       it('bulk resolves', async function () {
@@ -82,9 +80,11 @@ describe('IssueListActions', function () {
         });
 
         render(<WrappedComponent queryCount={1500} />);
-        await userEvent.click(screen.getByRole('checkbox'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select the first 1,000 issues that match this search query/)
+        );
 
         await userEvent.click(await screen.findByRole('button', {name: 'Resolve'}));
 
@@ -109,12 +109,12 @@ describe('IssueListActions', function () {
           method: 'PUT',
         });
 
-        render(<WrappedComponent queryCount={1500} />, {
-          organization: OrganizationFixture({features: ['issue-priority-ui']}),
-        });
+        render(<WrappedComponent queryCount={1500} />);
 
-        await userEvent.click(screen.getByRole('checkbox'));
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
+        await userEvent.click(
+          screen.getByText(/Select the first 1,000 issues that match this search query/)
+        );
         await userEvent.click(await screen.findByRole('button', {name: 'Set Priority'}));
         await userEvent.click(screen.getByRole('menuitemradio', {name: 'High'}));
 
@@ -144,15 +144,12 @@ describe('IssueListActions', function () {
       it('after checking "Select all" checkbox, displays bulk select message', async function () {
         render(<WrappedComponent queryCount={15} />);
 
-        await userEvent.click(screen.getByRole('checkbox'));
-      });
-
-      it('can bulk select', async function () {
-        render(<WrappedComponent queryCount={15} />);
-
-        await userEvent.click(screen.getByRole('checkbox'));
-
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        const checkbox = screen.getByRole('checkbox', {name: 'Select all'});
+        await userEvent.click(checkbox);
+        expect(checkbox).toBeChecked();
+        await userEvent.click(
+          screen.getByText(/Select all 15 issues that match this search query/)
+        );
       });
 
       it('bulk resolves', async function () {
@@ -163,9 +160,11 @@ describe('IssueListActions', function () {
 
         render(<WrappedComponent queryCount={15} />);
 
-        await userEvent.click(screen.getByRole('checkbox'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select all 15 issues that match this search query/)
+        );
 
         await userEvent.click(await screen.findByRole('button', {name: 'Resolve'}));
 
@@ -223,9 +222,7 @@ describe('IssueListActions', function () {
     });
     jest.spyOn(SelectedGroupStore, 'getSelectedIds').mockReturnValue(new Set(['1']));
 
-    render(<WrappedComponent {...defaultProps} />, {
-      organization: OrganizationFixture({features: ['issue-priority-ui']}),
-    });
+    render(<WrappedComponent {...defaultProps} />);
 
     await userEvent.click(screen.getByRole('button', {name: 'Set Priority'}));
     await userEvent.click(screen.getByRole('menuitemradio', {name: 'High'}));
@@ -316,7 +313,53 @@ describe('IssueListActions', function () {
 
     // Can resolve but not merge issues from multiple projects
     expect(await screen.findByRole('button', {name: 'Resolve'})).toBeEnabled();
-    expect(screen.getByRole('button', {name: 'Merge Selected Issues'})).toBeDisabled();
+    await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+    expect(screen.getByRole('menuitemradio', {name: 'Merge'})).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+  });
+
+  it('sets the project ID when My Projects is selected', async function () {
+    jest
+      .spyOn(SelectedGroupStore, 'getSelectedIds')
+      .mockImplementation(() => new Set(['1']));
+    jest
+      .spyOn(GroupStore, 'get')
+      .mockImplementation(id =>
+        GroupFixture({id, project: ProjectFixture({id: '123', slug: 'project-1'})})
+      );
+
+    const apiMock = MockApiClient.addMockResponse({
+      url: '/organizations/org-slug/issues/',
+      method: 'PUT',
+    });
+
+    render(
+      <WrappedComponent
+        selection={{
+          // No selected projects => My Projects
+          projects: [],
+          environments: [],
+          datetime: {start: null, end: null, period: null, utc: true},
+        }}
+      />
+    );
+
+    await userEvent.click(await screen.findByRole('button', {name: 'Resolve'}));
+
+    // API request should have project ID set to 123
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          query: {
+            id: ['1'],
+            project: ['123'],
+          },
+        })
+      );
+    });
   });
 
   describe('mark reviewed', function () {
@@ -343,8 +386,8 @@ describe('IssueListActions', function () {
       });
       render(<WrappedComponent onActionTaken={mockOnActionTaken} />);
 
-      const reviewButton = screen.getByRole('button', {name: 'Mark Reviewed'});
-      expect(reviewButton).toBeEnabled();
+      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+      const reviewButton = screen.getByRole('menuitemradio', {name: 'Mark Reviewed'});
       await userEvent.click(reviewButton);
 
       expect(mockOnActionTaken).toHaveBeenCalledWith(['1', '2', '3'], {inbox: false});
@@ -357,20 +400,10 @@ describe('IssueListActions', function () {
 
       render(<WrappedComponent {...defaultProps} />);
 
-      expect(await screen.findByRole('button', {name: 'Mark Reviewed'})).toBeDisabled();
-    });
-  });
-
-  describe('sort', function () {
-    it('calls onSortChange with new sort value', async function () {
-      const mockOnSortChange = jest.fn();
-      render(<WrappedComponent onSortChange={mockOnSortChange} />);
-
-      await userEvent.click(screen.getByRole('button', {name: 'Last Seen'}));
-
-      await userEvent.click(screen.getByText(/Number of events/));
-
-      expect(mockOnSortChange).toHaveBeenCalledWith('freq');
+      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+      expect(
+        await screen.findByRole('menuitemradio', {name: 'Mark Reviewed'})
+      ).toHaveAttribute('aria-disabled', 'true');
     });
   });
 
@@ -398,11 +431,14 @@ describe('IssueListActions', function () {
       expect(screen.getByRole('button', {name: 'Resolve'})).toBeEnabled();
       expect(screen.getByRole('button', {name: 'Archive'})).toBeEnabled();
 
-      // Merge is not supported and should be disabled
-      expect(screen.getByRole('button', {name: 'Merge Selected Issues'})).toBeDisabled();
-
       // Open overflow menu
       await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+
+      // Merge is not supported and should be disabled
+      expect(screen.getByRole('menuitemradio', {name: 'Merge'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
 
       // 'Add to Bookmarks' is supported
       expect(
@@ -416,9 +452,30 @@ describe('IssueListActions', function () {
       );
     });
 
+    it('disables delete if user does not have permission to delete issues', async () => {
+      jest
+        .spyOn(SelectedGroupStore, 'getSelectedIds')
+        .mockImplementation(() => new Set(['1', '2']));
+      jest.spyOn(GroupStore, 'get').mockImplementation(id => {
+        return GroupFixture({id});
+      });
+
+      render(<WrappedComponent />);
+
+      await userEvent.click(screen.getByRole('button', {name: 'More issue actions'}));
+      expect(screen.getByRole('menuitemradio', {name: 'Delete'})).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+      expect(screen.getByRole('menuitemradio', {name: 'Delete'})).toHaveTextContent(
+        'You do not have permission to delete issues'
+      );
+    });
+
     describe('bulk action performance issues', function () {
       const orgWithPerformanceIssues = OrganizationFixture({
         features: ['performance-issues'],
+        access: ['event:admin'],
       });
 
       it('silently filters out performance issues when bulk deleting', async function () {
@@ -430,14 +487,16 @@ describe('IssueListActions', function () {
         render(
           <Fragment>
             <GlobalModal />
-            <IssueListActions {...defaultProps} query="is:unresolved" queryCount={100} />
+            <IssueListActions {...defaultProps} query={DEFAULT_QUERY} queryCount={100} />
           </Fragment>,
           {organization: orgWithPerformanceIssues}
         );
 
-        await userEvent.click(screen.getByRole('checkbox'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(
+          screen.getByText(/Select all 100 issues that match this search query/)
+        );
 
         await userEvent.click(
           await screen.findByRole('button', {name: 'More issue actions'})
@@ -458,7 +517,7 @@ describe('IssueListActions', function () {
           expect.anything(),
           expect.objectContaining({
             query: expect.objectContaining({
-              query: 'is:unresolved issue.category:error',
+              query: DEFAULT_QUERY + ' issue.category:error',
             }),
           })
         );
@@ -478,18 +537,22 @@ describe('IssueListActions', function () {
         render(
           <Fragment>
             <GlobalModal />
-            <IssueListActions {...defaultProps} query="is:unresolved" queryCount={100} />
+            <IssueListActions {...defaultProps} query={DEFAULT_QUERY} queryCount={100} />
           </Fragment>,
           {organization: orgWithPerformanceIssues}
         );
 
-        await userEvent.click(screen.getByRole('checkbox'));
-
-        await userEvent.click(screen.getByTestId('issue-list-select-all-notice-link'));
+        await userEvent.click(screen.getByRole('checkbox', {name: 'Select all'}));
 
         await userEvent.click(
-          screen.getByRole('button', {name: 'Merge Selected Issues'})
+          screen.getByText(/Select all 100 issues that match this search query/)
         );
+
+        await userEvent.click(
+          await screen.findByRole('button', {name: 'More issue actions'})
+        );
+
+        await userEvent.click(screen.getByRole('menuitemradio', {name: 'Merge'}));
 
         const modal = screen.getByRole('dialog');
 
@@ -505,7 +568,7 @@ describe('IssueListActions', function () {
           expect.anything(),
           expect.objectContaining({
             query: expect.objectContaining({
-              query: 'is:unresolved issue.category:error',
+              query: DEFAULT_QUERY + ' issue.category:error',
             }),
           })
         );

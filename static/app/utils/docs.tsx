@@ -1,4 +1,4 @@
-import type {AvatarProject} from 'sentry/types';
+import type {AvatarProject} from 'sentry/types/project';
 
 const platforms = [
   'dotnet',
@@ -14,6 +14,7 @@ const platforms = [
   'node',
   'perl',
   'php',
+  'powershell',
   'python',
   'react-native',
   'ruby',
@@ -21,7 +22,7 @@ const platforms = [
   'unity',
 ] as const;
 
-export type DocPlatform = (typeof platforms)[number];
+type DocPlatform = (typeof platforms)[number];
 
 const performancePlatforms: DocPlatform[] = [
   'dotnet',
@@ -32,6 +33,7 @@ const performancePlatforms: DocPlatform[] = [
   'javascript',
   'node',
   'php',
+  'powershell',
   'python',
   'react-native',
   'ruby',
@@ -68,15 +70,5 @@ export function getConfigurePerformanceDocsLink(
   const docsPlatform = platform ? getDocsPlatform(platform, true) : null;
   return docsPlatform === null
     ? null // this platform does not support performance
-    : `https://docs.sentry.io/platforms/${docsPlatform}/performance/`;
-}
-
-export function getConfigureIntegrationsDocsLink(
-  project: AvatarProject | undefined
-): string | null {
-  const platform = project?.platform ?? null;
-  const docsPlatform = platform ? getDocsPlatform(platform, true) : null;
-  return docsPlatform === null
-    ? null // this platform does not support performance
-    : `https://docs.sentry.io/platforms/${docsPlatform}/configuration/integrations`;
+    : `https://docs.sentry.io/platforms/${docsPlatform}/tracing/`;
 }

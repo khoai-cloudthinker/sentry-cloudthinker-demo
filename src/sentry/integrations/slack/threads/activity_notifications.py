@@ -3,25 +3,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from sentry.models.activity import Activity
-from sentry.notifications.notifications.activity.assigned import (
-    AssignedActivityNotification as BaseAssignedActivityNotification,
-)
 from sentry.notifications.notifications.activity.base import GroupActivityNotification
 from sentry.types.activity import ActivityType
 from sentry.utils import metrics
 
 _default_logger = logging.getLogger(__name__)
-
-
-class AssignedActivityNotification(BaseAssignedActivityNotification):
-    """
-    This notification overrides the base AssignedActivityNotification text template to remove the explicit issue name,
-    and instead leverages "this issue" since this notification is already attached to an existing notification where
-    the issue name exists.
-    """
-
-    def get_description(self) -> tuple[str, str | None, Mapping[str, Any]]:
-        return "{author} assigned this issue to {assignee}", None, {"assignee": self.get_assignee()}
 
 
 class _ExternalIssueCreatedActivity:
@@ -128,6 +114,12 @@ class _ExternalIssueCreatedActivity:
 
         return ticket_number
 
+    def get_formatted_provider_name(self) -> str:
+        # Make sure to make the proper noun have correct capitalization
+        # I.e. github -> GitHub, jira -> Jira
+        # Special cases like github -> GitHub are implemented in their overriden classes
+        return self.get_provider().capitalize()
+
 
 class _AsanaExternalIssueCreatedActivity(_ExternalIssueCreatedActivity):
     """
@@ -161,17 +153,32 @@ class _AsanaExternalIssueCreatedActivity(_ExternalIssueCreatedActivity):
         return last_part
 
 
+class _GithubExternalIssueCreatedActivity(_ExternalIssueCreatedActivity):
+    """
+    Override class for Github, as the provider name that we want to display should be GitHub, not "Github"
+    """
+
+    def get_formatted_provider_name(self) -> str:
+        return "GitHub"
+
+
+_activity_classes = {
+    "asana": _AsanaExternalIssueCreatedActivity,
+    "github": _GithubExternalIssueCreatedActivity,
+}
+
+
 def _external_issue_activity_factory(activity: Activity) -> _ExternalIssueCreatedActivity:
     """
     Returns the correct ExternalIssueCreatedActivity class based on the provider.
     All classes have the same interface, the method for one is simply modified for its use case.
     """
+
     base_activity = _ExternalIssueCreatedActivity(activity=activity)
     provider = base_activity.get_provider()
-    if provider == "asana":
-        return _AsanaExternalIssueCreatedActivity(activity=activity)
 
-    return base_activity
+    ActivityClass = _activity_classes.get(provider, None)
+    return ActivityClass(activity=activity) if ActivityClass else base_activity
 
 
 class ExternalIssueCreatedActivityNotification(GroupActivityNotification):
@@ -187,9 +194,7 @@ class ExternalIssueCreatedActivityNotification(GroupActivityNotification):
             base_template = "an "
         else:
             base_template = "a "
-            # Make sure to make the proper noun have correct capitalization
-            # I.e. github -> Github, jira -> Jira
-            provider = provider.capitalize()
+            provider = external_issue.get_formatted_provider_name()
         base_template += "{provider} issue"
 
         ticket_number = external_issue.get_ticket_number()
@@ -201,6 +206,9 @@ class ExternalIssueCreatedActivityNotification(GroupActivityNotification):
             base_template = "<{link}|" + base_template + ">"
 
         # Template should look something like "{author} created <{link}| a/an {provider} issue {ticket}>"
-        base_template = "{author} created " + base_template
+        if self.activity.data.get("new", True):
+            base_template = "{author} created " + base_template
+        else:
+            base_template = "{author} linked " + base_template
 
         return base_template, None, {"provider": provider, "ticket": ticket_number, "link": link}

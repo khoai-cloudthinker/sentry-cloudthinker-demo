@@ -2,8 +2,8 @@ import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
 import Link from 'sentry/components/links/link';
+import Placeholder from 'sentry/components/placeholder';
 import ErrorCounts from 'sentry/components/replays/header/errorCounts';
-import HeaderPlaceholder from 'sentry/components/replays/header/headerPlaceholder';
 import ReplayViewers from 'sentry/components/replays/header/replayViewers';
 import {IconCursorArrow} from 'sentry/icons';
 import {t} from 'sentry/locale';
@@ -15,13 +15,19 @@ import {useLocation} from 'sentry/utils/useLocation';
 import {useRoutes} from 'sentry/utils/useRoutes';
 import type {ReplayError, ReplayRecord} from 'sentry/views/replays/types';
 
-type Props = {
+interface Props {
   replayErrors: ReplayError[];
-  replayRecord: ReplayRecord | undefined;
+  replayRecord: ReplayRecord;
   showDeadRageClicks?: boolean;
-};
+}
 
-function ReplayMetaData({replayErrors, replayRecord, showDeadRageClicks = true}: Props) {
+export default function ReplayMetaData({
+  replayErrors,
+  replayRecord,
+  showDeadRageClicks = true,
+}: Props) {
+  const nonFeedbackErrors = replayErrors.filter(e => e.title !== 'User Feedback');
+
   const location = useLocation();
   const routes = useRoutes();
   const referrer = getRouteStringFromRoutes(routes);
@@ -78,9 +84,9 @@ function ReplayMetaData({replayErrors, replayRecord, showDeadRageClicks = true}:
       <KeyMetricLabel>{t('Errors')}</KeyMetricLabel>
       <KeyMetricData>
         {replayRecord ? (
-          <ErrorCounts replayErrors={replayErrors} replayRecord={replayRecord} />
+          <ErrorCounts replayErrors={nonFeedbackErrors} replayRecord={replayRecord} />
         ) : (
-          <HeaderPlaceholder width="20px" height="16px" />
+          <Placeholder width="20px" height="16px" />
         )}
       </KeyMetricData>
       <KeyMetricLabel>{t('Seen By')}</KeyMetricLabel>
@@ -88,7 +94,7 @@ function ReplayMetaData({replayErrors, replayRecord, showDeadRageClicks = true}:
         {replayRecord ? (
           <ReplayViewers projectId={replayRecord.project_id} replayId={replayRecord.id} />
         ) : (
-          <HeaderPlaceholder width="55px" height="27px" />
+          <Placeholder width="55px" height="27px" />
         )}
       </KeyMetricData>
     </KeyMetrics>
@@ -103,7 +109,7 @@ const KeyMetrics = styled('dl')`
   gap: 0 ${space(3)};
   align-items: center;
   align-self: end;
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
   margin: 0;
 
   @media (min-width: ${p => p.theme.breakpoints.medium}) {
@@ -117,7 +123,7 @@ const KeyMetricLabel = styled('dt')`
 
 const KeyMetricData = styled('dd')`
   font-size: ${p => p.theme.fontSizeExtraLarge};
-  font-weight: normal;
+  font-weight: ${p => p.theme.fontWeightNormal};
   display: flex;
   align-items: center;
   gap: ${space(1)};
@@ -129,10 +135,8 @@ const Count = styled('span')`
 `;
 
 const ClickCount = styled(Count)`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
   display: flex;
   gap: ${space(0.75)};
   align-items: center;
 `;
-
-export default ReplayMetaData;

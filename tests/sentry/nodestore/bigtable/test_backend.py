@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 from google.cloud.bigtable import table
+from google.cloud.bigtable.row_data import DEFAULT_RETRY_READ_ROWS
 from google.rpc.status_pb2 import Status
 
 from sentry.nodestore.bigtable.backend import BigtableNodeStorage
@@ -46,14 +47,23 @@ class MockedBigtableKVStorage(BigtableKVStorage):
         def direct_row(self, key):
             return MockedBigtableKVStorage.Row(self, key)
 
-        def read_row(self, key):
-            return MockedBigtableKVStorage.Row(self, key)
+        def read_row(self, row_key, filter_=None, retry=DEFAULT_RETRY_READ_ROWS):
+            return MockedBigtableKVStorage.Row(self, row_key)
 
-        def read_rows(self, row_set):
+        def read_rows(
+            self,
+            start_key=None,
+            end_key=None,
+            limit=None,
+            filter_=None,
+            end_inclusive=False,
+            row_set=None,
+            retry=None,
+        ):
             assert not row_set.row_ranges, "unsupported"
             return [self.read_row(key) for key in row_set.row_keys]
 
-        def mutate_rows(self, rows):
+        def mutate_rows(self, rows, retry=None, timeout=None):
             # commits not implemented, changes are applied immediately
             return [Status(code=0) for row in rows]
 
@@ -65,7 +75,7 @@ class MockedBigtableKVStorage(BigtableKVStorage):
 
         return table
 
-    def bootstrap(self, automatic_expiry):
+    def bootstrap(self, automatic_expiry: bool = True) -> None:
         pass
 
 
@@ -74,7 +84,7 @@ class MockedBigtableNodeStorage(BigtableNodeStorage):
 
 
 @contextmanager
-def get_temporary_bigtable_nodestorage() -> Generator[BigtableNodeStorage, None, None]:
+def get_temporary_bigtable_nodestorage() -> Generator[BigtableNodeStorage]:
     if "BIGTABLE_EMULATOR_HOST" not in os.environ:
         pytest.skip(
             "Bigtable is not available, set BIGTABLE_EMULATOR_HOST environment variable to enable"
@@ -98,6 +108,7 @@ def ns(request):
         yield MockedBigtableNodeStorage(project="test")
 
 
+@pytest.mark.django_db
 def test_cache(ns):
     node_1 = ("a" * 32, {"foo": "a"})
     node_2 = ("b" * 32, {"foo": "b"})

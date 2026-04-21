@@ -11,10 +11,10 @@ from confluent_kafka import KafkaException
 from django.conf import settings
 
 from sentry.conf.types.kafka_definition import Topic
+from sentry.hybridcloud.rpc import ValueEqualityEnum
 from sentry.issues.issue_occurrence import IssueOccurrence
 from sentry.issues.run import process_message
 from sentry.issues.status_change_message import StatusChangeMessage
-from sentry.services.hybrid_cloud import ValueEqualityEnum
 from sentry.utils import json
 from sentry.utils.arroyo_producer import SingletonProducer
 from sentry.utils.kafka_config import get_kafka_producer_cluster_options, get_topic_definition
@@ -66,7 +66,9 @@ def produce_occurrence_to_kafka(
 
     partition_key = None
     if occurrence and occurrence.fingerprint:
-        partition_key = occurrence.fingerprint[0].encode()
+        partition_key = f"{occurrence.fingerprint[0]}-{occurrence.project_id}".encode()
+    elif status_change and status_change.fingerprint:
+        partition_key = f"{status_change.fingerprint[0]}-{status_change.project_id}".encode()
     payload = KafkaPayload(partition_key, json.dumps(payload_data).encode("utf-8"), [])
     if settings.SENTRY_EVENTSTREAM != "sentry.eventstream.kafka.KafkaEventStream":
         # If we're not running Kafka then we're just in dev.

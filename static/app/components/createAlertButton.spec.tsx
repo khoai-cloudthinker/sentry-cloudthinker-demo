@@ -1,36 +1,23 @@
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {ProjectFixture} from 'sentry-fixture/project';
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
 
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import {navigateTo} from 'sentry/actionCreators/navigation';
 import CreateAlertButton, {
   CreateAlertFromViewButton,
 } from 'sentry/components/createAlertButton';
 import GuideStore from 'sentry/stores/guideStore';
+import ProjectsStore from 'sentry/stores/projectsStore';
 import EventView from 'sentry/utils/discover/eventView';
-import useProjects from 'sentry/utils/useProjects';
-import {DEFAULT_EVENT_VIEW} from 'sentry/views/discover/data';
+import {DEFAULT_EVENT_VIEW} from 'sentry/views/discover/results/data';
 
 const onClickMock = jest.fn();
-
-jest.mock('sentry/utils/useProjects');
-jest.mock('sentry/actionCreators/navigation');
 
 describe('CreateAlertFromViewButton', () => {
   const organization = OrganizationFixture();
 
   beforeEach(() => {
-    jest.mocked(useProjects).mockReturnValue({
-      projects: [],
-      onSearch: jest.fn(),
-      placeholders: [],
-      fetching: false,
-      hasMore: null,
-      fetchError: null,
-      initiallyLoaded: false,
-    });
+    ProjectsStore.loadInitialData([]);
   });
 
   afterEach(() => {
@@ -38,8 +25,6 @@ describe('CreateAlertFromViewButton', () => {
   });
 
   it('should trigger onClick callback', async () => {
-    const context = RouterContextFixture();
-
     const eventView = EventView.fromSavedQuery({
       ...DEFAULT_EVENT_VIEW,
       query: 'event.type:error',
@@ -51,8 +36,7 @@ describe('CreateAlertFromViewButton', () => {
         eventView={eventView}
         projects={[ProjectFixture()]}
         onClick={onClickMock}
-      />,
-      {context}
+      />
     );
     await userEvent.click(screen.getByRole('button', {name: 'Create Alert'}));
     expect(onClickMock).toHaveBeenCalledTimes(1);
@@ -72,15 +56,7 @@ describe('CreateAlertFromViewButton', () => {
         access: [],
       },
     ];
-    jest.mocked(useProjects).mockReturnValue({
-      projects,
-      onSearch: jest.fn(),
-      placeholders: [],
-      fetching: false,
-      hasMore: null,
-      fetchError: null,
-      initiallyLoaded: false,
-    });
+    ProjectsStore.loadInitialData(projects);
 
     render(
       <CreateAlertFromViewButton
@@ -90,12 +66,14 @@ describe('CreateAlertFromViewButton', () => {
         onClick={onClickMock}
       />,
       {
-        context: RouterContextFixture([{organization: noAccessOrg}]),
         organization: noAccessOrg,
       }
     );
 
-    expect(screen.getByRole('button', {name: 'Create Alert'})).toBeDisabled();
+    expect(screen.getByRole('button', {name: 'Create Alert'})).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
   });
 
   it('enables the button for org-owner/manager', () => {
@@ -108,15 +86,7 @@ describe('CreateAlertFromViewButton', () => {
         access: [],
       },
     ];
-    jest.mocked(useProjects).mockReturnValue({
-      projects,
-      onSearch: jest.fn(),
-      placeholders: [],
-      fetching: false,
-      hasMore: null,
-      fetchError: null,
-      initiallyLoaded: false,
-    });
+    ProjectsStore.loadInitialData(projects);
 
     render(
       <CreateAlertFromViewButton
@@ -126,7 +96,6 @@ describe('CreateAlertFromViewButton', () => {
         onClick={onClickMock}
       />,
       {
-        context: RouterContextFixture([{organization}]),
         organization,
       }
     );
@@ -156,16 +125,7 @@ describe('CreateAlertFromViewButton', () => {
         access: ['alerts:read' as const],
       },
     ];
-
-    jest.mocked(useProjects).mockReturnValue({
-      projects,
-      onSearch: jest.fn(),
-      placeholders: [],
-      fetching: false,
-      hasMore: null,
-      fetchError: null,
-      initiallyLoaded: false,
-    });
+    ProjectsStore.loadInitialData(projects);
 
     render(
       <CreateAlertFromViewButton
@@ -175,7 +135,6 @@ describe('CreateAlertFromViewButton', () => {
         onClick={onClickMock}
       />,
       {
-        context: RouterContextFixture([{organization: noAccessOrg}]),
         organization: noAccessOrg,
       }
     );
@@ -224,16 +183,23 @@ describe('CreateAlertFromViewButton', () => {
   });
 
   it('redirects to alert wizard with no project', async () => {
-    render(<CreateAlertButton aria-label="Create Alert" organization={organization} />, {
-      organization,
-    });
+    const {router} = render(
+      <CreateAlertButton aria-label="Create Alert" organization={organization} />,
+      {
+        organization,
+        initialRouterConfig: {
+          location: {
+            pathname: '/organizations/org-slug/alerts/wizard/',
+          },
+          route: `/organizations/:orgId/alerts/wizard/`,
+        },
+      }
+    );
     await userEvent.click(screen.getByRole('button'));
-    expect(navigateTo).toHaveBeenCalledWith(
-      `/organizations/org-slug/alerts/wizard/?`,
+    expect(router.location).toEqual(
       expect.objectContaining({
-        params: expect.objectContaining({
-          orgId: 'org-slug',
-        }),
+        pathname: `/organizations/org-slug/alerts/wizard/`,
+        query: {},
       })
     );
   });
@@ -257,40 +223,31 @@ describe('CreateAlertFromViewButton', () => {
   });
 
   it('removes a duplicate project filter', async () => {
-    const context = RouterContextFixture();
-
     const projects = [ProjectFixture()];
-    jest.mocked(useProjects).mockReturnValue({
-      projects,
-      onSearch: jest.fn(),
-      placeholders: [],
-      fetching: false,
-      hasMore: null,
-      fetchError: null,
-      initiallyLoaded: false,
-    });
+    ProjectsStore.loadInitialData(projects);
 
     const eventView = EventView.fromSavedQuery({
       ...DEFAULT_EVENT_VIEW,
       query: 'event.type:error project:project-slug',
       projects: [2],
     });
-    render(
+    const {router} = render(
       <CreateAlertFromViewButton
         organization={organization}
         eventView={eventView}
         projects={projects}
         onClick={onClickMock}
-      />,
-      {context}
+      />
     );
     await userEvent.click(screen.getByRole('button'));
-    expect(context.context.router.push).toHaveBeenCalledWith({
-      pathname: `/organizations/org-slug/alerts/new/metric/`,
-      query: expect.objectContaining({
-        query: 'event.type:error ',
-        project: 'project-slug',
-      }),
-    });
+    expect(router.location).toEqual(
+      expect.objectContaining({
+        pathname: `/organizations/org-slug/alerts/new/metric/`,
+        query: expect.objectContaining({
+          query: 'event.type:error ',
+          project: 'project-slug',
+        }),
+      })
+    );
   });
 });

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -7,12 +8,15 @@ from django.conf import settings
 from django.test.utils import override_settings
 from rest_framework.exceptions import ErrorDetail
 
+from sentry import audit_log
 from sentry.constants import ObjectStatus
 from sentry.models.rule import Rule, RuleSource
-from sentry.monitors.models import Monitor, MonitorStatus, MonitorType, ScheduleType
+from sentry.monitors.models import Monitor, MonitorStatus, ScheduleType
 from sentry.quotas.base import SeatAssignmentResult
 from sentry.slug.errors import DEFAULT_SLUG_ERROR_MESSAGE
+from sentry.testutils.asserts import assert_org_audit_log_exists
 from sentry.testutils.cases import MonitorTestCase
+from sentry.testutils.outbox import outbox_runner
 from sentry.utils.outcomes import Outcome
 
 
@@ -29,13 +33,13 @@ class ListOrganizationMonitorsTest(MonitorTestCase):
         ]
 
     def check_valid_environments_response(self, response, monitor, expected_environments):
-        assert {
+        assert [
             monitor_environment.get_environment().name
             for monitor_environment in expected_environments
-        } == {
+        ] == [
             monitor_environment_resp["name"]
             for monitor_environment_resp in monitor.get("environments", [])
-        }
+        ]
 
     def test_simple(self):
         monitor = self._create_monitor()
@@ -209,6 +213,45 @@ class ListOrganizationMonitorsTest(MonitorTestCase):
         )
         self.check_valid_response(response, expected)
 
+    def test_environments_sorted(self):
+        last_checkin = datetime.now(UTC) - timedelta(minutes=1)
+
+        monitor = self._create_monitor(
+            status=ObjectStatus.ACTIVE,
+            name="A monitor",
+        )
+        env_error = self._create_monitor_environment(
+            monitor,
+            name="jungle",
+            last_checkin=last_checkin - timedelta(seconds=30),
+            status=MonitorStatus.ERROR,
+        )
+        env_muted = self._create_monitor_environment(
+            monitor,
+            name="tree",
+            last_checkin=last_checkin - timedelta(seconds=45),
+            status=MonitorStatus.OK,
+            is_muted=True,
+        )
+        env_ok_older = self._create_monitor_environment(
+            monitor,
+            name="vines",
+            last_checkin=last_checkin - timedelta(seconds=20),
+            status=MonitorStatus.OK,
+        )
+        env_ok_newer = self._create_monitor_environment(
+            monitor,
+            name="volcano",
+            last_checkin=last_checkin - timedelta(seconds=15),
+            status=MonitorStatus.OK,
+        )
+
+        response = self.get_success_response(self.organization.slug)
+        self.check_valid_response(response, [monitor])
+        self.check_valid_environments_response(
+            response, response.data[0], [env_error, env_ok_newer, env_ok_older, env_muted]
+        )
+
     def test_filter_owners(self):
         user_1 = self.create_user()
         user_2 = self.create_user()
@@ -335,7 +378,8 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
             "owner": f"user:{self.user.id}",
             "config": {"schedule_type": "crontab", "schedule": "@daily"},
         }
-        response = self.get_success_response(self.organization.slug, **data)
+        with outbox_runner():
+            response = self.get_success_response(self.organization.slug, **data)
 
         monitor = Monitor.objects.get(slug=response.data["slug"])
         assert monitor.organization_id == self.organization.id
@@ -344,7 +388,6 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
         assert monitor.status == ObjectStatus.ACTIVE
         assert monitor.owner_user_id == self.user.id
         assert monitor.owner_team_id is None
-        assert monitor.type == MonitorType.CRON_JOB
         assert monitor.config == {
             "schedule_type": ScheduleType.CRONTAB,
             "schedule": "0 0 * * *",
@@ -353,6 +396,11 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
             "failure_issue_threshold": None,
             "recovery_threshold": None,
         }
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MONITOR_ADD"),
+            data={"upsert": False, **monitor.get_audit_log_data()},
+        )
 
         self.project.refresh_from_db()
         assert self.project.flags.has_cron_monitors
@@ -408,6 +456,18 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
         assert slug.startswith("1234-")
         assert not slug.isdecimal()
 
+    def test_crontab_whitespace(self):
+        data = {
+            "project": self.project.slug,
+            "name": "1234",
+            "type": "cron_job",
+            "config": {"schedule_type": "crontab", "schedule": "  *\t* *     * * "},
+        }
+        response = self.get_success_response(self.organization.slug, **data, status_code=201)
+
+        schedule = response.data["config"]["schedule"]
+        assert schedule == "* * * * *"
+
     @override_settings(MAX_MONITORS_PER_ORG=2)
     def test_monitor_organization_limit(self):
         for i in range(settings.MAX_MONITORS_PER_ORG):
@@ -443,7 +503,7 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
         response = self.get_success_response(self.organization.slug, **data)
 
         monitor = Monitor.objects.get(slug=response.data["slug"])
-        alert_rule_id = monitor.config.get("alert_rule_id")
+        alert_rule_id = monitor.config["alert_rule_id"]
         rule = Rule.objects.get(
             project_id=monitor.project_id, id=alert_rule_id, source=RuleSource.CRON_MONITOR
         )
@@ -501,6 +561,17 @@ class CreateOrganizationMonitorTest(MonitorTestCase):
         assert response.data["status"] == "disabled"
         assert monitor.status == ObjectStatus.DISABLED
 
+    def test_invalid_schedule(self):
+        data = {
+            "project": self.project.slug,
+            "name": "My Monitor",
+            "type": "cron_job",
+            # There is no Febuary 31st
+            "config": {"schedule_type": "crontab", "schedule": "0 0 31 2 *"},
+        }
+        response = self.get_error_response(self.organization.slug, **data, status_code=400)
+        assert response.data["config"]["schedule"][0] == "Schedule is invalid"
+
 
 class BulkEditOrganizationMonitorTest(MonitorTestCase):
     endpoint = "sentry-api-0-organization-monitor-index"
@@ -510,19 +581,19 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         super().setUp()
         self.login_as(self.user)
 
-    def test_valid_slugs(self):
-        self._create_monitor(slug="monitor_one")
+    def test_valid_ids(self):
+        monitor_one = self._create_monitor(slug="monitor_one")
         self._create_monitor(slug="monitor_two")
 
         data = {
-            "slugs": ["monitor_three", "monitor_two"],
+            "ids": [uuid.uuid4().hex, monitor_one.guid],
             "isMuted": True,
         }
         response = self.get_error_response(self.organization.slug, **data)
         assert response.status_code == 400
         assert response.data == {
-            "slugs": [
-                ErrorDetail(string="Not all slugs are valid for this organization.", code="invalid")
+            "ids": [
+                ErrorDetail(string="Not all ids are valid for this organization.", code="invalid")
             ]
         }
 
@@ -531,19 +602,30 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         monitor_two = self._create_monitor(slug="monitor_two")
 
         data = {
-            "slugs": ["monitor_one", "monitor_two"],
+            "ids": [monitor_one.guid, monitor_two.guid],
             "isMuted": True,
         }
-        response = self.get_success_response(self.organization.slug, **data)
-        assert response.status_code == 200
+        with outbox_runner():
+            response = self.get_success_response(self.organization.slug, **data)
+            assert response.status_code == 200
 
         monitor_one.refresh_from_db()
         monitor_two.refresh_from_db()
         assert monitor_one.is_muted
         assert monitor_two.is_muted
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MONITOR_EDIT"),
+            data=monitor_one.get_audit_log_data(),
+        )
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MONITOR_EDIT"),
+            data=monitor_two.get_audit_log_data(),
+        )
 
         data = {
-            "slugs": ["monitor_one", "monitor_two"],
+            "ids": [monitor_one.guid, monitor_two.guid],
             "isMuted": False,
         }
         response = self.get_success_response(self.organization.slug, **data)
@@ -558,7 +640,7 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         monitor_one = self._create_monitor(slug="monitor_one")
         monitor_two = self._create_monitor(slug="monitor_two")
         data = {
-            "slugs": ["monitor_one", "monitor_two"],
+            "ids": [monitor_one.guid, monitor_two.guid],
             "status": "disabled",
         }
         response = self.get_success_response(self.organization.slug, **data)
@@ -570,7 +652,7 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         assert monitor_two.status == ObjectStatus.DISABLED
 
         data = {
-            "slugs": ["monitor_one", "monitor_two"],
+            "ids": [monitor_one.guid, monitor_two.guid],
             "status": "active",
         }
         response = self.get_success_response(self.organization.slug, **data)
@@ -593,7 +675,7 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         check_assign_monitor_seats.return_value = result
 
         data = {
-            "slugs": ["monitor_one", "monitor_two"],
+            "ids": [monitor_one.guid, monitor_two.guid],
             "status": "active",
         }
         response = self.get_error_response(self.organization.slug, **data)
@@ -605,3 +687,28 @@ class BulkEditOrganizationMonitorTest(MonitorTestCase):
         monitor_two.refresh_from_db()
         assert monitor_one.status == ObjectStatus.DISABLED
         assert monitor_two.status == ObjectStatus.DISABLED
+
+    def test_disallow_when_no_open_membership(self):
+        monitor = self._create_monitor()
+
+        # disable Open Membership
+        self.organization.flags.allow_joinleave = False
+        self.organization.save()
+
+        # user has no access to all the projects
+        user_no_team = self.create_user(is_superuser=False)
+        self.create_member(
+            user=user_no_team, organization=self.organization, role="member", teams=[]
+        )
+        self.login_as(user_no_team)
+
+        data = {
+            "ids": [monitor.guid],
+            "isMuted": True,
+        }
+        response = self.get_success_response(self.organization.slug, **data)
+        assert response.status_code == 200
+        assert response.data == {"updated": [], "errored": []}
+
+        monitor.refresh_from_db()
+        assert not monitor.is_muted

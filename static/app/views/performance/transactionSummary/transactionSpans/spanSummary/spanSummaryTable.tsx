@@ -1,15 +1,20 @@
-import {Fragment} from 'react';
-import {browserHistory} from 'react-router';
+import {Fragment, useCallback, useMemo} from 'react';
+import type {Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {Location} from 'history';
 
+import {Tooltip} from 'sentry/components/core/tooltip';
 import type {GridColumnHeader} from 'sentry/components/gridEditable';
 import GridEditable, {COL_WIDTH_UNDEFINED} from 'sentry/components/gridEditable';
 import Pagination, {type CursorHandler} from 'sentry/components/pagination';
+import {SpanSearchQueryBuilder} from 'sentry/components/performance/spanSearchQueryBuilder';
 import {ROW_HEIGHT, ROW_PADDING} from 'sentry/components/performance/waterfall/constants';
+import PerformanceDuration from 'sentry/components/performanceDuration';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {Organization, Project} from 'sentry/types';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {defined} from 'sentry/utils';
 import EventView, {type MetaType} from 'sentry/utils/discover/eventView';
 import {getFieldRenderer} from 'sentry/utils/discover/fieldRenderers';
 import type {ColumnType} from 'sentry/utils/discover/fields';
@@ -21,24 +26,27 @@ import {VisuallyCompleteWithData} from 'sentry/utils/performanceForSentry';
 import {decodeScalar} from 'sentry/utils/queryString';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import {useLocation} from 'sentry/utils/useLocation';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import useOrganization from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
+import {renderHeadCell} from 'sentry/views/insights/common/components/tableCells/renderHeadCell';
+import {SpanIdCell} from 'sentry/views/insights/common/components/tableCells/spanIdCell';
+import {useSpansIndexed} from 'sentry/views/insights/common/queries/useDiscover';
+import {QueryParameterNames} from 'sentry/views/insights/common/views/queryParameters';
+import {
+  ModuleName,
+  SpanIndexedField,
+  type SpanIndexedResponse,
+  type SpanMetricsQueryFilters,
+} from 'sentry/views/insights/types';
+import {TraceViewSources} from 'sentry/views/performance/newTraceDetails/traceHeader/breadcrumbs';
+import Tab from 'sentry/views/performance/transactionSummary/tabs';
 import {SpanDurationBar} from 'sentry/views/performance/transactionSummary/transactionSpans/spanDetails/spanDetailsTable';
 import {SpanSummaryReferrer} from 'sentry/views/performance/transactionSummary/transactionSpans/spanSummary/referrers';
 import {useSpanSummarySort} from 'sentry/views/performance/transactionSummary/transactionSpans/spanSummary/useSpanSummarySort';
-import {renderHeadCell} from 'sentry/views/starfish/components/tableCells/renderHeadCell';
-import {SpanIdCell} from 'sentry/views/starfish/components/tableCells/spanIdCell';
-import {useIndexedSpans} from 'sentry/views/starfish/queries/useIndexedSpans';
-import {
-  type IndexedResponse,
-  ModuleName,
-  SpanIndexedField,
-  type SpanMetricsQueryFilters,
-} from 'sentry/views/starfish/types';
-import {QueryParameterNames} from 'sentry/views/starfish/views/queryParameters';
 
 type DataRowKeys =
-  | SpanIndexedField.ID
+  | SpanIndexedField.SPAN_ID
   | SpanIndexedField.TIMESTAMP
   | SpanIndexedField.SPAN_DURATION
   | SpanIndexedField.TRANSACTION_ID
@@ -46,17 +54,17 @@ type DataRowKeys =
   | SpanIndexedField.PROJECT;
 
 type ColumnKeys =
-  | SpanIndexedField.ID
+  | SpanIndexedField.SPAN_ID
   | SpanIndexedField.TIMESTAMP
   | SpanIndexedField.SPAN_DURATION;
 
-type DataRow = Pick<IndexedResponse, DataRowKeys> & {'transaction.duration': number};
+type DataRow = Pick<SpanIndexedResponse, DataRowKeys> & {'transaction.duration': number};
 
 type Column = GridColumnHeader<ColumnKeys>;
 
 const COLUMN_ORDER: Column[] = [
   {
-    key: SpanIndexedField.ID,
+    key: SpanIndexedField.SPAN_ID,
     name: t('Span ID'),
     width: COL_WIDTH_UNDEFINED,
   },
@@ -91,11 +99,13 @@ export default function SpanSummaryTable(props: Props) {
   const {project} = props;
   const organization = useOrganization();
   const {spanSlug} = useParams();
-  const [spanOp, groupId] = spanSlug.split(':');
+  const navigate = useNavigate();
+  const [spanOp, groupId] = spanSlug!.split(':');
 
   const location = useLocation();
   const {transaction} = location.query;
   const spansCursor = decodeScalar(location.query?.[QueryParameterNames.SPANS_CURSOR]);
+  const spansQuery = decodeScalar(location.query.spansQuery, '');
 
   const filters: SpanMetricsQueryFilters = {
     'span.group': groupId,
@@ -104,25 +114,31 @@ export default function SpanSummaryTable(props: Props) {
   };
 
   const sort = useSpanSummarySort();
+  const spanSearchString = new MutableSearch(spansQuery).formatString();
+  const search = MutableSearch.fromQueryObject(filters);
+  search.addStringMultiFilter(spanSearchString);
 
   const {
     data: rowData,
     pageLinks,
-    isLoading: isRowDataLoading,
-  } = useIndexedSpans({
-    fields: [
-      SpanIndexedField.ID,
-      SpanIndexedField.TRANSACTION_ID,
-      SpanIndexedField.TIMESTAMP,
-      SpanIndexedField.SPAN_DURATION,
-      SpanIndexedField.TRACE,
-    ],
-    search: MutableSearch.fromQueryObject(filters),
-    limit: LIMIT,
-    referrer: SpanSummaryReferrer.SPAN_SUMMARY_TABLE,
-    sorts: [sort],
-    cursor: spansCursor,
-  });
+    isPending: isRowDataLoading,
+  } = useSpansIndexed(
+    {
+      fields: [
+        SpanIndexedField.SPAN_ID,
+        SpanIndexedField.TRANSACTION_ID,
+        SpanIndexedField.TIMESTAMP,
+        SpanIndexedField.SPAN_DURATION,
+        SpanIndexedField.TRACE,
+        SpanIndexedField.PROJECT,
+      ],
+      search,
+      limit: LIMIT,
+      sorts: [sort],
+      cursor: spansCursor,
+    },
+    SpanSummaryReferrer.SPAN_SUMMARY_TABLE
+  );
 
   const transactionIds = rowData?.map(row => row[SpanIndexedField.TRANSACTION_ID]);
 
@@ -140,7 +156,7 @@ export default function SpanSummaryTable(props: Props) {
   );
 
   const {
-    isLoading: isTxnDurationDataLoading,
+    isPending: isTxnDurationDataLoading,
     data: txnDurationData,
     isError: isTxnDurationError,
   } = useGenericDiscoverQuery<
@@ -167,30 +183,52 @@ export default function SpanSummaryTable(props: Props) {
   });
 
   // Restructure the transaction durations into a map for faster lookup
-  const transactionDurationMap = {};
+  const transactionDurationMap: Record<string, number> = {};
   txnDurationData?.data.forEach(datum => {
     transactionDurationMap[datum.id] = datum['transaction.duration'];
   });
 
   const mergedData: DataRow[] =
-    rowData?.map((row: Pick<IndexedResponse, DataRowKeys>) => {
+    rowData?.map((row: Pick<SpanIndexedResponse, DataRowKeys>) => {
       const transactionId = row[SpanIndexedField.TRANSACTION_ID];
       const newRow = {
         ...row,
-        'transaction.duration': transactionDurationMap[transactionId],
+        'transaction.duration': transactionDurationMap[transactionId]!,
       };
       return newRow;
     }) ?? [];
 
   const handleCursor: CursorHandler = (cursor, pathname, query) => {
-    browserHistory.push({
+    navigate({
       pathname,
       query: {...query, [QueryParameterNames.SPANS_CURSOR]: cursor},
     });
   };
 
+  const handleSearch = useCallback(
+    (searchString: string) => {
+      navigate({
+        ...location,
+        query: {
+          ...location.query,
+          spansQuery: new MutableSearch(searchString).formatString(),
+        },
+      });
+    },
+    [location, navigate]
+  );
+  const projectIds = useMemo(() => eventView.project.slice(), [eventView]);
+
   return (
     <Fragment>
+      <StyledSearchBarWrapper>
+        <SpanSearchQueryBuilder
+          projects={projectIds}
+          initialQuery={spansQuery}
+          onSearch={handleSearch}
+          searchSource="transaction_span_summary"
+        />
+      </StyledSearchBarWrapper>
       <VisuallyCompleteWithData
         id="SpanDetails-SpanDetailsTable"
         hasData={!!mergedData?.length}
@@ -213,6 +251,9 @@ export default function SpanSummaryTable(props: Props) {
                 location,
                 sort,
               }),
+            // This is now caught by noUncheckedIndexedAccess, ignoring for now as
+            // it seems related to some nasty grid editable generic.
+            // @ts-expect-error TS(2769): No overload matches this call.
             renderBodyCell: renderBodyCell(
               location,
               organization,
@@ -220,7 +261,6 @@ export default function SpanSummaryTable(props: Props) {
               isTxnDurationDataLoading || isTxnDurationError
             ),
           }}
-          location={location}
         />
       </VisuallyCompleteWithData>
       <Pagination pageLinks={pageLinks} onCursor={handleCursor} />
@@ -231,8 +271,9 @@ export default function SpanSummaryTable(props: Props) {
 function renderBodyCell(
   location: Location,
   organization: Organization,
-  spanOp: string = '',
-  isTxnDurationDataLoading: boolean
+  spanOp = '',
+  isTxnDurationDataLoading: boolean,
+  theme: Theme
 ) {
   return function (column: Column, dataRow: DataRow): React.ReactNode {
     const {timestamp, span_id, trace, project} = dataRow;
@@ -242,7 +283,20 @@ function renderBodyCell(
 
     if (column.key === SpanIndexedField.SPAN_DURATION) {
       if (isTxnDurationDataLoading) {
-        return <SpanDurationBarLoading />;
+        return <EmptySpanDurationBar />;
+      }
+
+      if (!transactionDuration) {
+        return (
+          <EmptySpanDurationBar>
+            <Tooltip
+              title={t('Transaction duration unknown')}
+              containerDisplayMode="block"
+            >
+              <PerformanceDuration abbreviation milliseconds={spanDuration} />
+            </Tooltip>
+          </EmptySpanDurationBar>
+        );
       }
 
       return (
@@ -254,7 +308,11 @@ function renderBodyCell(
       );
     }
 
-    if (column.key === SpanIndexedField.ID) {
+    if (column.key === SpanIndexedField.SPAN_ID) {
+      if (!defined(span_id)) {
+        return null;
+      }
+
       return (
         <SpanIdCell
           moduleName={ModuleName.OTHER}
@@ -263,22 +321,42 @@ function renderBodyCell(
           timestamp={timestamp}
           traceId={trace}
           transactionId={transactionId}
+          location={{
+            ...location,
+            query: {
+              ...location.query,
+              tab: Tab.SPANS,
+              spanSlug: `${spanOp}:${transactionId}`,
+            },
+          }}
+          source={TraceViewSources.PERFORMANCE_TRANSACTION_SUMMARY}
         />
       );
     }
 
     const fieldRenderer = getFieldRenderer(column.key, COLUMN_TYPE);
-    const rendered = fieldRenderer(dataRow, {location, organization});
+    const rendered = fieldRenderer(dataRow, {location, organization, theme});
 
     return rendered;
   };
 }
 
-const SpanDurationBarLoading = styled('div')`
+const EmptySpanDurationBar = styled('div')`
   height: ${ROW_HEIGHT - 2 * ROW_PADDING}px;
   width: 100%;
   position: relative;
   display: flex;
+  align-items: center;
   top: ${space(0.5)};
   background-color: ${p => p.theme.gray100};
+  padding-left: ${space(1)};
+
+  color: ${p => p.theme.subText};
+  font-size: ${p => p.theme.fontSizeExtraSmall};
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+`;
+
+const StyledSearchBarWrapper = styled('div')`
+  margin-bottom: ${space(2)};
 `;

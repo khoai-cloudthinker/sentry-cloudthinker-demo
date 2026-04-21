@@ -1,6 +1,8 @@
 import {t} from 'sentry/locale';
+import ConfigStore from 'sentry/stores/configStore';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
+import {hasTempestAccess} from 'sentry/utils/tempest/features';
 import type {NavigationSection} from 'sentry/views/settings/types';
 
 type ConfigParams = {
@@ -17,8 +19,11 @@ export default function getConfiguration({
   debugFilesNeedsReview,
 }: ConfigParams): NavigationSection[] {
   const plugins = (project?.plugins || []).filter(plugin => plugin.enabled);
+  const isSelfHostedErrorsOnly = ConfigStore.get('isSelfHostedErrorsOnly');
+  const isSelfHosted = ConfigStore.get('isSelfHosted');
   return [
     {
+      id: 'settings-project',
       name: t('Project'),
       items: [
         {
@@ -57,12 +62,25 @@ export default function getConfiguration({
           title: t('Data Forwarding'),
         },
         {
+          path: `${pathPrefix}/seer/`,
+          title: t('Seer'),
+          show: () => !organization?.hideAiFeatures,
+        },
+        {
           path: `${pathPrefix}/user-feedback/`,
           title: t('User Feedback'),
+          show: () => !isSelfHostedErrorsOnly,
+        },
+        {
+          path: `${pathPrefix}/toolbar/`,
+          title: t('Dev Toolbar'),
+          show: () => !!organization?.features?.includes('sentry-toolbar-ui'),
+          badge: () => 'beta',
         },
       ],
     },
     {
+      id: 'settings-processing',
       name: t('Processing'),
       items: [
         {
@@ -84,19 +102,6 @@ export default function getConfiguration({
           title: t('Issue Grouping'),
         },
         {
-          path: `${pathPrefix}/processing-issues/`,
-          title: t('Processing Issues'),
-          show: () => {
-            // NOTE: both `project` and `options` are non-null here.
-            return 'sentry:reprocessing_active' in (project?.options ?? {});
-          },
-          // eslint-disable-next-line @typescript-eslint/no-shadow
-          badge: ({project}) => {
-            const issues = project?.processingIssues ?? 0;
-            return issues <= 0 ? null : issues > 99 ? '99+' : issues;
-          },
-        },
-        {
           path: `${pathPrefix}/debug-symbols/`,
           title: t('Debug Files'),
           badge: debugFilesNeedsReview ? () => 'warning' : undefined,
@@ -112,21 +117,28 @@ export default function getConfiguration({
         {
           path: `${pathPrefix}/performance/`,
           title: t('Performance'),
-          show: () => !!organization?.features?.includes('performance-view'),
+          show: () =>
+            !!organization?.features?.includes('performance-view') &&
+            !isSelfHostedErrorsOnly,
         },
-        {
-          path: `${pathPrefix}/metrics/`,
-          title: t('Metrics'),
-          show: () => !!organization?.features?.includes('custom-metrics'),
-        },
+
         {
           path: `${pathPrefix}/replays/`,
           title: t('Replays'),
-          show: () => !!organization?.features?.includes('session-replay-ui'),
+          show: () =>
+            !!organization?.features?.includes('session-replay-ui') &&
+            !isSelfHostedErrorsOnly,
+        },
+        {
+          path: `${pathPrefix}/playstation/`,
+          title: t('PlayStation'),
+          badge: () => 'beta',
+          show: () => !!(organization && hasTempestAccess(organization)) && !isSelfHosted,
         },
       ],
     },
     {
+      id: 'settings-sdk',
       name: t('SDK Setup'),
       items: [
         {
@@ -150,6 +162,7 @@ export default function getConfiguration({
       ],
     },
     {
+      id: 'settings-legacy-integrations',
       name: t('Legacy Integrations'),
       items: [
         {
@@ -162,7 +175,7 @@ export default function getConfiguration({
         ...plugins.map(plugin => ({
           path: `${pathPrefix}/plugins/${plugin.id}/`,
           title: plugin.name,
-          show: opts => opts?.access?.has('project:write') && !plugin.isDeprecated,
+          show: (opts: any) => opts?.access?.has('project:write') && !plugin.isDeprecated,
           id: 'plugin_details',
           recordAnalytics: true,
         })),

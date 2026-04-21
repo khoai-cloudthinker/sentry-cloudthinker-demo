@@ -19,16 +19,16 @@ from sentry.backup.helpers import ImportFlags
 from sentry.backup.sanitize import SanitizableField, Sanitizer
 from sentry.backup.scopes import ImportScope, RelocationScope
 from sentry.db.models.fields.uuid import UUIDField
+from sentry.db.models.manager.base import BaseManager, create_silo_limited_copy
 from sentry.silo.base import SiloLimit, SiloMode
 
 from .fields.bounded import BoundedBigAutoField
-from .manager import BaseManager
-from .manager.base import create_silo_limited_copy
 from .query import update
 
 __all__ = (
     "BaseModel",
     "Model",
+    "DefaultFieldsModelExisting",
     "DefaultFieldsModel",
     "sane_repr",
     "get_model_if_available",
@@ -111,17 +111,17 @@ class BaseModel(models.Model):
         # for when you would like to inspect the cache.
         # In production, you should guard `model.field` with an
         # `if model.is_field_cached`.
-        name = self._get_relational_field(field_name).get_cache_name()
+        name = self._get_relational_field(field_name).cache_name
         return self._state.fields_cache.get(name, None)
 
     def delete_cached_field_value(self, field_name: str) -> None:
-        name = self._get_relational_field(field_name).get_cache_name()
+        name = self._get_relational_field(field_name).cache_name
         if name in self._state.fields_cache:
             del self._state.fields_cache[name]
 
     def is_field_cached(self, field_name: str) -> bool:
         # Ask if a relational field has a cached value.
-        name = self._get_relational_field(field_name).get_cache_name()
+        name = self._get_relational_field(field_name).cache_name
         return name in self._state.fields_cache
 
     def get_relocation_scope(self) -> RelocationScope:
@@ -322,7 +322,12 @@ class Model(BaseModel):
     __repr__ = sane_repr("id")
 
 
-class DefaultFieldsModel(Model):
+class DefaultFieldsModelExisting(Model):
+    """
+    A base model that adds default date fields to existing models. Don't use this on new models, since it makes `date_added`
+    nullable.
+    """
+
     date_updated = models.DateTimeField(default=timezone.now)
     date_added = models.DateTimeField(default=timezone.now, null=True)
 
@@ -330,10 +335,24 @@ class DefaultFieldsModel(Model):
         abstract = True
 
 
+class DefaultFieldsModel(Model):
+    """
+    A base model that adds default date fields to existing models.
+    """
+
+    date_updated = models.DateTimeField(auto_now=True)
+    date_added = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+
+
 def __model_pre_save(instance: models.Model, **kwargs: Any) -> None:
-    if not isinstance(instance, DefaultFieldsModel):
+    if not isinstance(instance, DefaultFieldsModelExisting):
         return
-    instance.date_updated = timezone.now()
+    # Only update this field when we're updating the row, not on create.
+    if instance.pk is not None:
+        instance.date_updated = timezone.now()
 
 
 def __model_post_save(instance: models.Model, **kwargs: Any) -> None:
@@ -364,7 +383,16 @@ def __model_class_prepared(sender: Any, **kwargs: Any) -> None:
             f"`Excluded`, which does not make sense. `Excluded` must always be a standalone value."
         )
 
-    from .outboxes import ReplicatedControlModel, ReplicatedRegionModel
+    if (
+        getattr(sender._meta, "app_label", None) == "getsentry"
+        and sender.__relocation_scope__ != RelocationScope.Excluded
+    ):
+        raise ValueError(
+            f"{sender!r} model is in the `getsentry` app, and therefore cannot be exported. "
+            f"Please set `__relocation_scope__ = RelocationScope.Excluded` on the model definition."
+        )
+
+    from sentry.hybridcloud.outbox.base import ReplicatedControlModel, ReplicatedRegionModel
 
     if issubclass(sender, ReplicatedControlModel):
         sender.category.connect_control_model_updates(sender)

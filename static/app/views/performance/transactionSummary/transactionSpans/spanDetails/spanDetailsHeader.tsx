@@ -6,7 +6,7 @@ import PerformanceDuration from 'sentry/components/performanceDuration';
 import {t, tct} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import {defined} from 'sentry/utils';
-import {formatPercentage} from 'sentry/utils/formatters';
+import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import type {SpanSlug, SuspectSpan} from 'sentry/utils/performance/suspectSpans/types';
 
 interface HeaderProps {
@@ -152,12 +152,12 @@ const PercentileHeaderBodyWrapper = styled('div')`
   gap: ${space(3)};
 `;
 
-export const SpanLabelContainer = styled('div')`
+const SpanLabelContainer = styled('div')`
   ${p => p.theme.overflowEllipsis};
 `;
 
 const EmptyValueContainer = styled('span')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
 `;
 
 const emptyValue = <EmptyValueContainer>{t('(unnamed span)')}</EmptyValueContainer>;

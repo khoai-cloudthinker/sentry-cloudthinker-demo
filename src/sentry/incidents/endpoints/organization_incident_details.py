@@ -32,8 +32,8 @@ class IncidentSerializer(serializers.Serializer):
 class OrganizationIncidentDetailsEndpoint(IncidentEndpoint):
     owner = ApiOwner.ISSUES
     publish_status = {
-        "GET": ApiPublishStatus.UNKNOWN,
-        "PUT": ApiPublishStatus.UNKNOWN,
+        "GET": ApiPublishStatus.PRIVATE,
+        "PUT": ApiPublishStatus.PRIVATE,
     }
     permission_classes = (IncidentPermission,)
 
@@ -55,8 +55,6 @@ class OrganizationIncidentDetailsEndpoint(IncidentEndpoint):
                 incident = update_incident_status(
                     incident=incident,
                     status=result["status"],
-                    user=request.user,
-                    comment=result.get("comment"),
                     status_method=IncidentStatusMethod.MANUAL,
                 )
                 return Response(

@@ -1,5 +1,7 @@
 import styled from '@emotion/styled';
+import type {Location} from 'history';
 
+import {useAnalyticsArea} from 'sentry/components/analyticsArea';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
 import Link from 'sentry/components/links/link';
 import {generateTraceTarget} from 'sentry/components/quickTrace/utils';
@@ -20,8 +22,11 @@ interface TraceTimelineTooltipProps {
 
 export function TraceTimelineTooltip({event, timelineEvents}: TraceTimelineTooltipProps) {
   const organization = useOrganization();
+  const location = useLocation();
+  const area = useAnalyticsArea();
+
   // TODO: should handling of current event + other events look different
-  if (timelineEvents.length === 1 && timelineEvents[0].id === event.id) {
+  if (timelineEvents.length === 1 && timelineEvents[0]!.id === event.id) {
     return <YouAreHere>{t('You are here')}</YouAreHere>;
   }
 
@@ -30,27 +35,42 @@ export function TraceTimelineTooltip({event, timelineEvents}: TraceTimelineToolt
   );
   const displayYouAreHere = filteredTimelineEvents.length !== timelineEvents.length;
   const hasTitle = filteredTimelineEvents.length > 1 || displayYouAreHere;
+
   return (
     <UnstyledUnorderedList>
       {displayYouAreHere && <YouAreHereItem>{t('You are here')}</YouAreHereItem>}
       <EventItemsWrapper hasTitle={hasTitle}>
         {hasTitle && <EventItemsTitle>{t('Around the same time')}</EventItemsTitle>}
         {filteredTimelineEvents.slice(0, 3).map(timelineEvent => {
-          return <EventItem key={timelineEvent.id} timelineEvent={timelineEvent} />;
+          return (
+            <EventItem
+              key={timelineEvent.id}
+              timelineEvent={timelineEvent}
+              location={location}
+            />
+          );
         })}
       </EventItemsWrapper>
       {filteredTimelineEvents.length > 3 && (
         <TraceItem>
           <Link
-            to={generateTraceTarget(event, organization)}
+            to={generateTraceTarget(event, organization, location)}
             onClick={() => {
-              trackAnalytics(
-                'issue_details.issue_tab.trace_timeline_more_events_clicked',
-                {
-                  organization,
-                  num_hidden: filteredTimelineEvents.length - 3,
-                }
-              );
+              if (area.startsWith('issue_details')) {
+                // Track this event for backwards compatibility. TODO: remove after issues team dashboards/queries are migrated
+                trackAnalytics(
+                  'issue_details.issue_tab.trace_timeline_more_events_clicked',
+                  {
+                    organization,
+                    num_hidden: filteredTimelineEvents.length - 3,
+                  }
+                );
+              }
+              trackAnalytics('trace_timeline_more_events_clicked', {
+                organization,
+                num_hidden: filteredTimelineEvents.length - 3,
+                area,
+              });
             }}
           >
             {tn(
@@ -66,17 +86,19 @@ export function TraceTimelineTooltip({event, timelineEvents}: TraceTimelineToolt
 }
 
 interface EventItemProps {
+  location: Location;
   timelineEvent: TimelineEvent;
 }
 
-function EventItem({timelineEvent}: EventItemProps) {
+function EventItem({timelineEvent, location}: EventItemProps) {
   const organization = useOrganization();
-  const location = useLocation();
   const {projects} = useProjects({
     slugs: [timelineEvent.project],
     orgId: organization.slug,
   });
   const project = projects.find(p => p.slug === timelineEvent.project);
+  const area = useAnalyticsArea();
+
   return (
     <EventItemRoot
       to={{
@@ -84,14 +106,25 @@ function EventItem({timelineEvent}: EventItemProps) {
         query: {
           ...location.query,
           project: undefined,
-          referrer: 'issues_trace_timeline',
+          referrer: area.includes('issue_details')
+            ? 'issues_trace_timeline' // TODO: remove this condition after queries are migrated
+            : area,
         },
       }}
       onClick={() => {
-        trackAnalytics('issue_details.issue_tab.trace_timeline_clicked', {
+        if (area.includes('issue_details')) {
+          // Track this event for backwards compatibility. TODO: remove after issues team dashboards/queries are migrated
+          trackAnalytics('issue_details.issue_tab.trace_timeline_clicked', {
+            organization,
+            event_id: timelineEvent.id,
+            group_id: `${timelineEvent['issue.id']}`,
+          });
+        }
+        trackAnalytics('trace_timeline_clicked', {
           organization,
           event_id: timelineEvent.id,
           group_id: `${timelineEvent['issue.id']}`,
+          area,
         });
       }}
     >
@@ -127,7 +160,7 @@ const EventItemsTitle = styled('div')`
   padding-left: ${space(1)};
   text-transform: uppercase;
   font-size: ${p => p.theme.fontSizeExtraSmall};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
   color: ${p => p.theme.subText};
 `;
 
@@ -168,7 +201,7 @@ const EventTitleWrapper = styled('div')`
 
 const EventTitle = styled('div')`
   ${p => p.theme.overflowEllipsis};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
 `;
 
 const EventDescription = styled('div')`

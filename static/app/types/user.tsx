@@ -1,6 +1,5 @@
 import type {UserEnrolledAuthenticator} from './auth';
 import type {Avatar, Scope} from './core';
-import type {UserExperiments} from './experiments';
 
 /**
  * Avatars are a more primitive version of User.
@@ -22,15 +21,20 @@ export type AvatarUser = {
   };
 };
 
+// This object tracks the status of the quick start display for each organization.
+// The key is the organization ID, and the value represents the display status:
+// Null = Hidden on the first visit
+// 1 = Shown once (on the second visit)
+// 2 = Hidden automatically after the second visit
+type QuickStartDisplay = Record<string, number>;
 export interface User extends Omit<AvatarUser, 'options'> {
   canReset2fa: boolean;
   dateJoined: string;
-  emails: {
+  emails: Array<{
     email: string;
     id: string;
     is_verified: boolean;
-  }[];
-  experiments: Partial<UserExperiments>;
+  }>;
   flags: {newsletter_consent_prompt: boolean};
   has2fa: boolean;
   hasPasswordAuth: boolean;
@@ -46,8 +50,13 @@ export interface User extends Omit<AvatarUser, 'options'> {
     avatarType: Avatar['avatarType'];
     clock24Hours: boolean;
     defaultIssueEvent: 'recommended' | 'latest' | 'oldest';
-    issueDetailsNewExperienceQ42023: boolean;
     language: string;
+    prefersAgentsInsightsModule: boolean;
+    prefersChonkUI: boolean;
+    prefersIssueDetailsStreamlinedUI: boolean | null;
+    prefersNextjsInsightsOverview: boolean;
+    prefersStackedNavigation: boolean | null;
+    quickStartDisplay: QuickStartDisplay;
     stacktraceOrder: number;
     theme: 'system' | 'light' | 'dark';
     timezone: string;
@@ -120,5 +129,3 @@ export type InternetProtocol = {
   lastSeen: string;
   regionCode: string | null;
 };
-
-export type SubscriptionDetails = {disabled?: boolean; reason?: string};

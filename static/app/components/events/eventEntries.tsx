@@ -3,23 +3,20 @@ import styled from '@emotion/styled';
 
 import {CommitRow} from 'sentry/components/commitRow';
 import {EventEvidence} from 'sentry/components/events/eventEvidence';
+import EventHydrationDiff from 'sentry/components/events/eventHydrationDiff';
 import EventReplay from 'sentry/components/events/eventReplay';
+import {EventGroupingInfoSection} from 'sentry/components/events/groupingInfo/groupingInfoSection';
 import {ActionableItems} from 'sentry/components/events/interfaces/crashContent/exception/actionableItems';
 import {actionableItemsEnabled} from 'sentry/components/events/interfaces/crashContent/exception/useActionableItems';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {
-  Entry,
-  Event,
-  Group,
-  Organization,
-  Project,
-  SharedViewOrganization,
-} from 'sentry/types';
-import {EntryType, EventOrGroupType} from 'sentry/types/event';
+import type {Entry, Event} from 'sentry/types/event';
+import {EntryType} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
+import type {Organization, SharedViewOrganization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
 import {isNotSharedOrganization} from 'sentry/types/utils';
-import {objectIsEmpty} from 'sentry/utils';
-import {CustomMetricsEventData} from 'sentry/views/metrics/customMetricsEventData';
+import {isEmptyObject} from 'sentry/utils/object/isEmptyObject';
 
 import {EventContexts} from './contexts';
 import {EventDevice} from './device';
@@ -30,7 +27,6 @@ import {EventExtraData} from './eventExtraData';
 import {EventSdk} from './eventSdk';
 import {EventTagsAndScreenshot} from './eventTagsAndScreenshot';
 import {EventViewHierarchy} from './eventViewHierarchy';
-import {EventGroupingInfo} from './groupingInfo';
 import {EventPackageData} from './packageData';
 import {EventRRWebIntegration} from './rrwebIntegration';
 import {DataSection} from './styles';
@@ -71,7 +67,7 @@ function EventEntries({
     );
   }
 
-  const hasContext = !objectIsEmpty(event.user ?? {}) || !objectIsEmpty(event.contexts);
+  const hasContext = !isEmptyObject(event.user ?? {}) || !isEmptyObject(event.contexts);
   const hasActionableItems = actionableItemsEnabled({
     eventId: event.id,
     organization,
@@ -80,12 +76,12 @@ function EventEntries({
 
   return (
     <div className={className}>
-      {hasActionableItems && (
-        <ActionableItems event={event} project={project} isShare={isShare} />
+      {!isShare && hasActionableItems && (
+        <ActionableItems event={event} project={project} />
       )}
       {!isShare && isNotSharedOrganization(organization) && (
         <SuspectCommits
-          project={project}
+          projectSlug={project.slug}
           eventId={event.id}
           group={group}
           commitRow={CommitRow}
@@ -117,20 +113,13 @@ function EventEntries({
       />
       {hasContext && <EventContexts group={group} event={event} />}
       <EventExtraData event={event} />
-      <EventPackageData event={event} />
       <EventDevice event={event} />
       {!isShare && <EventViewHierarchy event={event} project={project} />}
-      {!isShare && <EventAttachments event={event} projectSlug={projectSlug} />}
+      {!isShare && <EventAttachments event={event} project={project} group={group} />}
+      <EventPackageData event={event} />
       <EventSdk sdk={event.sdk} meta={event._meta?.sdk} />
-      {event.type === EventOrGroupType.TRANSACTION && event._metrics_summary && (
-        <CustomMetricsEventData
-          projectId={event.projectID}
-          metricsSummary={event._metrics_summary}
-          startTimestamp={event.startTimestamp}
-        />
-      )}
       {!isShare && event.groupID && (
-        <EventGroupingInfo
+        <EventGroupingInfoSection
           projectSlug={projectSlug}
           event={event}
           showGroupingConfig={
@@ -206,11 +195,12 @@ export function Entries({
   return (
     <Fragment>
       {!hideBeforeReplayEntries &&
-        beforeReplayEntries.map((entry, entryIdx) => (
+        beforeReplayEntries!.map((entry, entryIdx) => (
           <EventEntry key={entryIdx} entry={entry} {...eventEntryProps} />
         ))}
+      {!isShare && <EventHydrationDiff {...eventEntryProps} />}
       {!isShare && <EventReplay {...eventEntryProps} />}
-      {afterReplayEntries.map((entry, entryIdx) => {
+      {afterReplayEntries!.map((entry, entryIdx) => {
         if (hideBreadCrumbs && entry.type === EntryType.BREADCRUMBS) {
           return null;
         }

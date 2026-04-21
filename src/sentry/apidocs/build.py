@@ -105,6 +105,16 @@ OPENAPI_TAGS = [
         },
     },
     {
+        "name": "Dashboards",
+        "x-sidebar-name": "Dashboards",
+        "description": "Endpoints for Dashboards",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
         "name": "Crons",
         "x-sidebar-name": "Crons",
         "description": "Endpoints for Crons",
@@ -142,6 +152,36 @@ OPENAPI_TAGS = [
         "externalDocs": {
             "description": "Found an error? Let us know.",
             "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Environments",
+        "x-sidebar-name": "Environments",
+        "description": "Endpoints for Environments",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Users",
+        "x-sidebar-name": "Users",
+        "description": "Endpoints for Users",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/integration-platform/&template=api_error_template.md",
+        },
+    },
+    {
+        "name": "Prevent",
+        "x-sidebar-name": "Prevent",
+        "description": "Endpoints for Prevent",
+        "x-display-description": False,
+        "externalDocs": {
+            "description": "Found an error? Let us know.",
+            "url": "https://github.com/getsentry/sentry-docs/issues/new/?title=API%20Documentation%20Error:%20/api/prevent/&template=api_error_template.md",
         },
     },
 ]

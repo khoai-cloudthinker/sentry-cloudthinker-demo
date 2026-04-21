@@ -1,24 +1,26 @@
 ---
-created: '2021-08-23T14:18:12.669833Z'
+created: '2025-04-25T21:22:29.080361+00:00'
 creator: sentry
 source: tests/sentry/grouping/test_variants.py
 ---
 app:
-  hash: null
+  hash: "82639bcdd4eca16551e8cd3448f48ed4"
+  contributing component: stacktrace
   component:
-    app (stacktrace of system takes precedence)
-      stacktrace (ignored because hash matches system variant)
-        frame*
+    app*
+      stacktrace*
+        frame* (marked in-app by the client)
           filename*
             "async_patch.dart"
           function*
             "_asyncStartSync"
 --------------------------------------------------------------------------
 system:
-  hash: "82639bcdd4eca16551e8cd3448f48ed4"
+  hash: null
+  contributing component: null
   component:
-    system*
-      stacktrace*
+    system (stacktrace of app takes precedence)
+      stacktrace (ignored because hash matches app variant)
         frame*
           filename*
             "async_patch.dart"

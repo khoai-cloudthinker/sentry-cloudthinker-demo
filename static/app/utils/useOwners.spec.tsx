@@ -1,3 +1,4 @@
+import {MemberFixture} from 'sentry-fixture/member';
 import {OrganizationFixture} from 'sentry-fixture/organization';
 import {TeamFixture} from 'sentry-fixture/team';
 import {UserFixture} from 'sentry-fixture/user';
@@ -9,6 +10,7 @@ import MemberListStore from 'sentry/stores/memberListStore';
 import OrganizationStore from 'sentry/stores/organizationStore';
 import TeamStore from 'sentry/stores/teamStore';
 import {QueryClientProvider} from 'sentry/utils/queryClient';
+import {OrganizationContext} from 'sentry/views/organizationContext';
 
 import {useOwners} from './useOwners';
 
@@ -22,8 +24,12 @@ describe('useOwners', () => {
 
   const queryClient = makeTestQueryClient();
 
-  function Wrapper({children}) {
-    return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+  function Wrapper({children}: {children: React.ReactNode}) {
+    return (
+      <OrganizationContext.Provider value={org}>
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      </OrganizationContext.Provider>
+    );
   }
 
   beforeEach(() => {
@@ -33,6 +39,7 @@ describe('useOwners', () => {
     TeamStore.loadInitialData(mockTeams);
     OrganizationStore.onUpdate(org, {replace: true});
 
+    MockApiClient.clearMockResponses();
     MockApiClient.addMockResponse({
       url: `/organizations/org-slug/user-teams/`,
       body: [],
@@ -60,6 +67,22 @@ describe('useOwners', () => {
   });
 
   it('fetches users and memberrs', async () => {
+    const members = [
+      MemberFixture({
+        user: UserFixture({id: '5'}),
+      }),
+    ];
+    const teams = [TeamFixture({id: '4', slug: 'other-slug'})];
+
+    teamsRequest = MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/teams/`,
+      body: teams,
+    });
+    membersRequest = MockApiClient.addMockResponse({
+      url: `/organizations/org-slug/members/`,
+      body: members,
+    });
+
     const {result} = renderHook(useOwners, {
       wrapper: Wrapper,
       initialProps: {currentValue: ['user:5', 'team:4']},
@@ -80,7 +103,10 @@ describe('useOwners', () => {
       })
     );
 
-    expect(result.current.members).toEqual(mockUsers);
-    expect(result.current.teams).toEqual(mockTeams);
+    expect(result.current.members).toEqual([
+      ...members.map(member => member.user),
+      ...mockUsers,
+    ]);
+    expect(result.current.teams).toEqual([...teams, ...mockTeams]);
   });
 });

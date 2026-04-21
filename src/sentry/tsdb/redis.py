@@ -1,12 +1,10 @@
 import binascii
 import itertools
 import logging
-import random
 import uuid
 from collections import defaultdict, namedtuple
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
-from functools import reduce
 from hashlib import md5
 from typing import Any, ContextManager, Generic, TypeVar
 
@@ -15,14 +13,16 @@ from django.utils import timezone
 from django.utils.encoding import force_bytes
 from redis.client import Script
 
-from sentry.tsdb.base import BaseTSDB, IncrMultiOptions, TSDBModel
-from sentry.utils.dates import to_datetime
-from sentry.utils.redis import (
-    check_cluster_versions,
-    get_cluster_from_options,
-    is_instance_rb_cluster,
-    load_redis_script,
+from sentry.tsdb.base import (
+    BaseTSDB,
+    IncrMultiOptions,
+    SnubaCondition,
+    TSDBItem,
+    TSDBKey,
+    TSDBModel,
 )
+from sentry.utils.dates import to_datetime
+from sentry.utils.redis import check_cluster_versions, get_cluster_from_options, load_redis_script
 from sentry.utils.versioning import Version
 
 logger = logging.getLogger(__name__)
@@ -232,7 +232,7 @@ class RedisTSDB(BaseTSDB):
     def incr(
         self,
         model: TSDBModel,
-        key: int,
+        key: TSDBKey,
         timestamp: datetime | None = None,
         count: int = 1,
         environment_id: int | None = None,
@@ -243,7 +243,7 @@ class RedisTSDB(BaseTSDB):
 
     def incr_multi(
         self,
-        items: list[tuple[TSDBModel, int] | tuple[TSDBModel, int, IncrMultiOptions]],
+        items: Sequence[tuple[TSDBModel, TSDBKey] | tuple[TSDBModel, TSDBKey, IncrMultiOptions]],
         timestamp: datetime | None = None,
         count: int = 1,
         environment_id: int | None = None,
@@ -312,16 +312,18 @@ class RedisTSDB(BaseTSDB):
     def get_range(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[TSDBKey],
         start: datetime,
         end: datetime,
         rollup: int | None = None,
-        environment_ids: list[int] | None = None,
+        environment_ids: Sequence[int] | None = None,
+        conditions=None,
         use_cache: bool = False,
         jitter_value: int | None = None,
         tenant_ids: dict[str, str | int] | None = None,
         referrer_suffix: str | None = None,
-    ) -> dict[int, list[tuple[float, int]]]:
+        group_on_time: bool = True,
+    ) -> dict[TSDBKey, list[tuple[int, int]]]:
         """
         To get a range of data for group ID=[1, 2, 3]:
 
@@ -338,9 +340,9 @@ class RedisTSDB(BaseTSDB):
         self.validate_arguments([model], [environment_id])
 
         rollup, series = self.get_optimal_rollup_series(start, end, rollup)
-        _series: list[datetime] = [to_datetime(item) for item in series]
+        _series = [to_datetime(item) for item in series]
 
-        results: list[tuple[float, int, Any]] = []
+        results = []
         cluster, _ = self.get_cluster(environment_id)
         with cluster.map() as client:
             for key in keys:
@@ -348,13 +350,15 @@ class RedisTSDB(BaseTSDB):
                     hash_key, hash_field = self.make_counter_key(
                         model, rollup, timestamp, key, environment_id
                     )
-                    results.append((timestamp.timestamp(), key, client.hget(hash_key, hash_field)))
+                    results.append(
+                        (int(timestamp.timestamp()), key, client.hget(hash_key, hash_field))
+                    )
 
-        results_by_key: dict[int, dict[float, int]] = defaultdict(dict)
+        results_by_key: dict[TSDBKey, dict[int, int]] = defaultdict(dict)
         for epoch, key, count in results:
             results_by_key[key][epoch] = int(count.value or 0)
 
-        output: dict[int, list[tuple[float, int]]] = {}
+        output = {}
         for key, points in results_by_key.items():
             output[key] = sorted(points.items())
         return output
@@ -489,7 +493,7 @@ class RedisTSDB(BaseTSDB):
     def get_distinct_counts_series(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[int],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
@@ -525,7 +529,7 @@ class RedisTSDB(BaseTSDB):
     def get_distinct_counts_totals(
         self,
         model: TSDBModel,
-        keys: list[int],
+        keys: Sequence[TSDBKey],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
@@ -534,7 +538,9 @@ class RedisTSDB(BaseTSDB):
         jitter_value: int | None = None,
         tenant_ids: dict[str, int | str] | None = None,
         referrer_suffix: str | None = None,
-    ) -> dict[int, Any]:
+        conditions: list[SnubaCondition] | None = None,
+        group_on_time: bool = False,
+    ) -> Mapping[TSDBKey, int]:
         """
         Count distinct items during a time range.
         """
@@ -559,95 +565,6 @@ class RedisTSDB(BaseTSDB):
                 responses[key] = client.target_key(key).execute_command("PFCOUNT", *ks)
 
         return {key: value.value for key, value in responses.items()}
-
-    def get_distinct_counts_union(
-        self,
-        model: TSDBModel,
-        keys: list[int] | None,
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> int:
-        self.validate_arguments([model], [environment_id])
-
-        if not keys:
-            return 0
-
-        rollup, series = self.get_optimal_rollup_series(start, end, rollup)
-
-        temporary_id = uuid.uuid1().hex
-
-        def make_temporary_key(key: str | int) -> str:
-            return f"{self.prefix}{temporary_id}:{key}"
-
-        def expand_key(key: int) -> list[int | str]:
-            """
-            Return a list containing all keys for each interval in the series for a key.
-            """
-            return [
-                self.make_key(model, rollup, timestamp, key, environment_id) for timestamp in series
-            ]
-
-        cluster, _ = self.get_cluster(environment_id)
-        if is_instance_rb_cluster(cluster, False):
-            router = cluster.get_router()
-        else:
-            raise AssertionError("unreachable")
-
-        def map_key_to_host(hosts: dict[int, set[int]], key: int) -> dict[int, set[int]]:
-            """
-            Identify the host where a key is located and add it to the host map.
-            """
-            hosts[router.get_host_for_key(key)].add(key)
-            return hosts
-
-        def get_partition_aggregate(value: tuple[int, set[int]]) -> tuple[int, int]:
-            """
-            Fetch the HyperLogLog value (in its raw byte representation) that
-            results from merging all HyperLogLogs at the provided keys.
-            """
-            (host, _keys) = value
-            destination = make_temporary_key(f"p:{host}")
-            client = cluster.get_local_client(host)
-            with client.pipeline(transaction=False) as pipeline:
-                pipeline.execute_command(
-                    "PFMERGE",
-                    destination,
-                    *itertools.chain.from_iterable(expand_key(key) for key in _keys),
-                )
-                pipeline.get(destination)
-                pipeline.delete(destination)
-                return host, pipeline.execute()[1]
-
-        def merge_aggregates(values: list[tuple[int, int]]) -> int:
-            """
-            Calculate the cardinality of the provided HyperLogLog values.
-            """
-            destination = make_temporary_key("a")  # all values will be merged into this key
-            aggregates = {make_temporary_key(f"a:{host}"): value for host, value in values}
-
-            # Choose a random host to execute the reduction on. (We use a host
-            # here that we've already accessed as part of this process -- this
-            # way, we constrain the choices to only hosts that we know are
-            # running.)
-            client = cluster.get_local_client(random.choice(values)[0])
-            with client.pipeline(transaction=False) as pipeline:
-                pipeline.mset(aggregates)
-                pipeline.execute_command("PFMERGE", destination, *aggregates.keys())
-                pipeline.execute_command("PFCOUNT", destination)
-                pipeline.delete(destination, *aggregates.keys())
-                return pipeline.execute()[2]
-
-        # TODO: This could be optimized to skip the intermediate step for the
-        # host that has the largest number of keys if the final merge and count
-        # is performed on that host. If that host contains *all* keys, the
-        # final reduction could be performed as a single PFCOUNT, skipping the
-        # MSET and PFMERGE operations entirely.
-
-        reduced: dict[int, set[int]] = reduce(map_key_to_host, set(keys), defaultdict(set))
-        return merge_aggregates([get_partition_aggregate(x) for x in reduced.items()])
 
     def merge_distinct_counts(
         self,
@@ -772,7 +689,7 @@ class RedisTSDB(BaseTSDB):
 
     def record_frequency_multi(
         self,
-        requests: Iterable[tuple[TSDBModel, dict[str, dict[str, int | float]]]],
+        requests: Sequence[tuple[TSDBModel, Mapping[str, Mapping[str, int | float]]]],
         timestamp: datetime | None = None,
         environment_id: int | None = None,
     ) -> None:
@@ -825,100 +742,16 @@ class RedisTSDB(BaseTSDB):
                 if durable:
                     raise
 
-    def get_most_frequent(
-        self,
-        model: TSDBModel,
-        keys: Iterable[str],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        limit: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, int | str] | None = None,
-    ) -> dict[str, list[tuple[str, float]]]:
-        self.validate_arguments([model], [environment_id])
-
-        if not self.enable_frequency_sketches:
-            raise NotImplementedError("Frequency sketches are disabled.")
-
-        rollup, series = self.get_optimal_rollup_series(start, end, rollup)
-
-        arguments = ["RANKED"] + list(self.DEFAULT_SKETCH_PARAMETERS)
-        if limit is not None:
-            arguments.append(int(limit))
-
-        commands: dict[str, list[tuple[Script, list[str], list[int]]]] = {}
-        for key in keys:
-            ks: list[str] = []
-            for timestamp in series:
-                ks.extend(
-                    self.make_frequency_table_keys(model, rollup, timestamp, key, environment_id)
-                )
-            commands[key] = [(CountMinScript, ks, arguments)]
-
-        results: dict[str, list[tuple[str, float]]] = {}
-        cluster, _ = self.get_cluster(environment_id)
-        for _key, responses in cluster.execute_commands(commands).items():
-            results[_key] = [
-                (member.decode("utf-8"), float(score)) for member, score in responses[0].value
-            ]
-
-        return results
-
-    def get_most_frequent_series(
-        self,
-        model: TSDBModel,
-        keys: Iterable[str],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        limit: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, int | str] | None = None,
-    ) -> dict[str, Iterable[dict[str, float]]]:
-        self.validate_arguments([model], [environment_id])
-
-        if not self.enable_frequency_sketches:
-            raise NotImplementedError("Frequency sketches are disabled.")
-
-        rollup, series = self.get_optimal_rollup_series(start, end, rollup)
-
-        arguments = ["RANKED"] + list(self.DEFAULT_SKETCH_PARAMETERS)
-        if limit is not None:
-            arguments.append(int(limit))
-
-        commands: dict[str, list[tuple[Script, list[str], list[str | int]]]] = {}
-        for key in keys:
-            commands[key] = [
-                (
-                    CountMinScript,
-                    self.make_frequency_table_keys(model, rollup, timestamp, key, environment_id),
-                    arguments,
-                )
-                for timestamp in series
-            ]
-
-        def unpack_response(response: rb.Promise) -> dict[str, float]:
-            return {item.decode("utf-8"): float(score) for item, score in response.value}
-
-        results: dict[str, Iterable[Any]] = {}
-        cluster, _ = self.get_cluster(environment_id)
-        for key, responses in cluster.execute_commands(commands).items():
-            zipped_series = zip(series, (unpack_response(response) for response in responses))
-            results[key] = list(zipped_series)
-
-        return results
-
     def get_frequency_series(
         self,
         model: TSDBModel,
-        items: dict[str, Iterable[str]],
+        items: Mapping[TSDBKey, Sequence[TSDBItem]],
         start: datetime,
         end: datetime | None = None,
         rollup: int | None = None,
         environment_id: int | None = None,
         tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, list[tuple[float, dict[str, float]]]]:
+    ) -> dict[TSDBKey, list[tuple[float, dict[TSDBItem, float]]]]:
         self.validate_arguments([model], [environment_id])
 
         if not self.enable_frequency_sketches:
@@ -930,10 +763,9 @@ class RedisTSDB(BaseTSDB):
         # as positional arguments to the Redis script and later associating the
         # results (which are returned in the same order that the arguments were
         # provided) with the original input values to compose the result.
-        for key, members in list(items.items()):
-            items[key] = list(members)
+        items = {k: list(members) for k, members in items.items()}
 
-        commands: dict[str, list[tuple[Script, list[str], list[str | int]]]] = {}
+        commands: dict[TSDBKey, list[tuple[Script, list[str], list[str | int]]]] = {}
 
         arguments = ["ESTIMATE"] + list(self.DEFAULT_SKETCH_PARAMETERS)
         for item_key, members in items.items():
@@ -947,7 +779,7 @@ class RedisTSDB(BaseTSDB):
 
             commands[item_key] = [(CountMinScript, ks, arguments + list(members))]
 
-        results: dict[str, list[tuple[float, dict[str, float]]]] = {}
+        results: dict[TSDBKey, list[tuple[float, dict[TSDBItem, float]]]] = {}
 
         cluster, _ = self.get_cluster(environment_id)
         for _key, responses in cluster.execute_commands(commands).items():
@@ -959,41 +791,14 @@ class RedisTSDB(BaseTSDB):
 
         return results
 
-    def get_frequency_totals(
-        self,
-        model: TSDBModel,
-        items: dict[str, Iterable[str]],
-        start: datetime,
-        end: datetime | None = None,
-        rollup: int | None = None,
-        environment_id: int | None = None,
-        tenant_ids: dict[str, str | int] | None = None,
-    ) -> dict[str, dict[str, float]]:
-        self.validate_arguments([model], [environment_id])
-
-        if not self.enable_frequency_sketches:
-            raise NotImplementedError("Frequency sketches are disabled.")
-
-        responses: dict[str, dict[str, float]] = {}
-        frequency_series = self.get_frequency_series(
-            model, items, start, end, rollup, environment_id
-        )
-        for _key, series in frequency_series.items():
-            response = responses[_key] = defaultdict(float)
-            for timestamp, results in series:
-                for member, value in results.items():
-                    response[member] = response.get(member, 0) + value
-
-        return responses
-
     def merge_frequencies(
         self,
         model: TSDBModel,
         destination: str,
-        sources: list[str],
+        sources: Sequence[TSDBKey],
         timestamp: datetime | None = None,
         environment_ids: Iterable[int] | None = None,
-    ):
+    ) -> None:
         ids = (set(environment_ids) if environment_ids is not None else set()).union([None])
 
         self.validate_arguments([model], ids)
@@ -1011,9 +816,8 @@ class RedisTSDB(BaseTSDB):
             rollups.append((rollup, [to_datetime(item) for item in rollup_series]))
 
         for (cluster, durable), _ids in self.get_cluster_groups(ids):
-            exports: dict[str, list[tuple[Script, list[str], list[str]] | list[str]]] = defaultdict(
-                list
-            )
+            exports: dict[TSDBKey, list[tuple[Script, list[str], list[str]] | list[str]]]
+            exports = defaultdict(list)
 
             for source in sources:
                 for rollup, series in rollups:

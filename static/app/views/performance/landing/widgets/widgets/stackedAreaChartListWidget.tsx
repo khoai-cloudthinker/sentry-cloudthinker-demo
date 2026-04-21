@@ -2,7 +2,6 @@ import {Fragment, useMemo, useState} from 'react';
 import {useTheme} from '@emotion/react';
 import pick from 'lodash/pick';
 
-import Accordion from 'sentry/components/accordion/accordion';
 import _EventsRequest from 'sentry/components/charts/eventsRequest';
 import StackedAreaChart from 'sentry/components/charts/stackedAreaChart';
 import {getInterval} from 'sentry/components/charts/utils';
@@ -24,42 +23,51 @@ import {usePageAlert} from 'sentry/utils/performance/contexts/pageAlert';
 import {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import {useLocation} from 'sentry/utils/useLocation';
 import withApi from 'sentry/utils/withApi';
+import {Accordion} from 'sentry/views/performance/landing/widgets/components/accordion';
+import {GenericPerformanceWidget} from 'sentry/views/performance/landing/widgets/components/performanceWidget';
+import {
+  GrowLink,
+  RightAlignedCell,
+  Subtitle,
+  WidgetEmptyStateWarning,
+} from 'sentry/views/performance/landing/widgets/components/selectableList';
+import {transformDiscoverToList} from 'sentry/views/performance/landing/widgets/transforms/transformDiscoverToList';
+import {transformEventsRequestToStackedArea} from 'sentry/views/performance/landing/widgets/transforms/transformEventsToStackedBars';
+import type {
+  GenericPerformanceWidgetProps,
+  PerformanceWidgetProps,
+  QueryDefinition,
+  WidgetDataResult,
+} from 'sentry/views/performance/landing/widgets/types';
+import {
+  eventsRequestQueryProps,
+  getMEPParamsIfApplicable,
+  QUERY_LIMIT_PARAM,
+} from 'sentry/views/performance/landing/widgets/utils';
 import {transactionSummaryRouteWithQuery} from 'sentry/views/performance/transactionSummary/utils';
 import {
   createUnnamedTransactionsDiscoverTarget,
   UNPARAMETERIZED_TRANSACTION,
 } from 'sentry/views/performance/utils';
 
-import {GenericPerformanceWidget} from '../components/performanceWidget';
-import {
-  GrowLink,
-  RightAlignedCell,
-  Subtitle,
-  WidgetEmptyStateWarning,
-} from '../components/selectableList';
-import {transformDiscoverToList} from '../transforms/transformDiscoverToList';
-import {transformEventsRequestToStackedArea} from '../transforms/transformEventsToStackedBars';
-import type {PerformanceWidgetProps, QueryDefinition, WidgetDataResult} from '../types';
-import {
-  eventsRequestQueryProps,
-  getMEPParamsIfApplicable,
-  QUERY_LIMIT_PARAM,
-} from '../utils';
-
 type DataType = {
   chart: WidgetDataResult & ReturnType<typeof transformEventsRequestToStackedArea>;
   list: WidgetDataResult & ReturnType<typeof transformDiscoverToList>;
 };
 
+type ComponentData = React.ComponentProps<
+  GenericPerformanceWidgetProps<DataType>['Visualizations'][0]['component']
+>;
+
 export function StackedAreaChartListWidget(props: PerformanceWidgetProps) {
+  const theme = useTheme();
   const location = useLocation();
   const mepSetting = useMEPSettingContext();
   const [selectedListIndex, setSelectListIndex] = useState<number>(0);
   const {ContainerActions, organization, InteractiveTitle, fields} = props;
   const {setPageError} = usePageAlert();
-  const theme = useTheme();
 
-  const colors = [...theme.charts.getColorPalette(5)].reverse();
+  const colors = [...theme.chart.getColorPalette(5)].reverse();
 
   const listQuery = useMemo<QueryDefinition<DataType, WidgetDataResult>>(
     () => ({
@@ -146,6 +154,7 @@ export function StackedAreaChartListWidget(props: PerformanceWidgetProps) {
           return (
             <EventsRequest
               {...pick(prunedProvided, eventsRequestQueryProps)}
+              includeAllArgs={false}
               limit={5}
               includePrevious={false}
               includeTransformedData
@@ -178,81 +187,77 @@ export function StackedAreaChartListWidget(props: PerformanceWidgetProps) {
     chart: chartQuery,
   };
 
-  const assembleAccordionItems = provided =>
+  const assembleAccordionItems = (provided: ComponentData) =>
     getHeaders(provided).map(header => ({header, content: getAreaChart(provided)}));
 
-  const getAreaChart = provided =>
-    function () {
-      const durationUnit = getDurationUnit(provided.widgetData.chart.data);
-      return (
-        <StackedAreaChart
-          {...provided.widgetData.chart}
-          {...provided}
-          colors={colors}
-          series={provided.widgetData.chart.data}
-          animation
-          isGroupedByDate
-          showTimeInTooltip
-          yAxis={{
-            minInterval: durationUnit,
-            axisLabel: {
-              formatter(value: number) {
-                return axisLabelFormatter(
-                  value,
-                  aggregateOutputType(provided.widgetData.chart.data[0].seriesName),
-                  undefined,
-                  durationUnit
-                );
-              },
+  const getAreaChart = (provided: ComponentData) => {
+    const durationUnit = getDurationUnit(provided.widgetData.chart.data ?? []);
+    return (
+      <StackedAreaChart
+        {...provided.widgetData.chart}
+        {...(provided as any)}
+        colors={colors}
+        series={provided.widgetData.chart.data ?? []}
+        animation
+        isGroupedByDate
+        showTimeInTooltip
+        yAxis={{
+          minInterval: durationUnit,
+          axisLabel: {
+            formatter(value: number) {
+              return axisLabelFormatter(
+                value,
+                aggregateOutputType(provided.widgetData.chart.data?.[0].seriesName),
+                undefined,
+                durationUnit
+              );
             },
-          }}
-          xAxis={{
-            show: false,
-            axisLabel: {show: true, margin: 8},
-            axisLine: {show: false},
-          }}
-          tooltip={{
-            valueFormatter: value => tooltipFormatter(value, 'duration'),
-          }}
-        />
-      );
-    };
-
-  const getHeaders = provided =>
-    provided.widgetData.list.data.map(
-      listItem =>
-        function () {
-          const transaction = (listItem.transaction as string | undefined) ?? '';
-
-          const isUnparameterizedRow = transaction === UNPARAMETERIZED_TRANSACTION;
-          const transactionTarget = isUnparameterizedRow
-            ? createUnnamedTransactionsDiscoverTarget({
-                organization,
-                location,
-              })
-            : transactionSummaryRouteWithQuery({
-                orgSlug: props.organization.slug,
-                projectID: listItem['project.id'] as string,
-                transaction,
-                query: props.eventView.generateQueryStringObject(),
-                subPath: 'spans',
-              });
-
-          const displayedField = 'count()';
-          const rightValue = listItem[displayedField];
-
-          return (
-            <Fragment>
-              <GrowLink to={transactionTarget}>
-                <Truncate value={transaction} maxLength={40} />
-              </GrowLink>
-              <RightAlignedCell>
-                <Count value={rightValue} />
-              </RightAlignedCell>
-            </Fragment>
-          );
-        }
+          },
+        }}
+        xAxis={{
+          show: false,
+          axisLabel: {show: true, margin: 8},
+          axisLine: {show: false},
+        }}
+        tooltip={{
+          valueFormatter: value => tooltipFormatter(value, 'duration'),
+        }}
+      />
     );
+  };
+
+  const getHeaders = (provided: ComponentData) =>
+    provided.widgetData.list.data.map((listItem, i) => {
+      const transaction = (listItem.transaction as string | undefined) ?? '';
+
+      const isUnparameterizedRow = transaction === UNPARAMETERIZED_TRANSACTION;
+      const transactionTarget = isUnparameterizedRow
+        ? createUnnamedTransactionsDiscoverTarget({
+            organization,
+            location,
+          })
+        : transactionSummaryRouteWithQuery({
+            organization: props.organization,
+            projectID: listItem['project.id'] as string,
+            transaction,
+            query: props.eventView.generateQueryStringObject(),
+            subPath: 'spans',
+          });
+
+      const displayedField = 'count()';
+      const rightValue = listItem[displayedField]!;
+
+      return (
+        <Fragment key={i}>
+          <GrowLink to={transactionTarget}>
+            <Truncate value={transaction} maxLength={40} />
+          </GrowLink>
+          <RightAlignedCell>
+            <Count value={rightValue} />
+          </RightAlignedCell>
+        </Fragment>
+      );
+    });
 
   return (
     <GenericPerformanceWidget<DataType>

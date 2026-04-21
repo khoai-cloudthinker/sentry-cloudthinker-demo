@@ -9,10 +9,9 @@ from django.http.request import HttpRequest
 from rest_framework.response import Response
 
 from sentry import features
-from sentry.constants import SentryAppInstallationStatus
+from sentry.auth.services.auth import AuthenticatedToken
 from sentry.ratelimits.concurrent import ConcurrentRateLimiter
 from sentry.ratelimits.config import DEFAULT_RATE_LIMIT_CONFIG, RateLimitConfig
-from sentry.services.hybrid_cloud.auth import AuthenticatedToken
 from sentry.types.ratelimit import RateLimit, RateLimitCategory, RateLimitMeta, RateLimitType
 from sentry.utils.hashlib import md5_text
 
@@ -21,9 +20,10 @@ from . import backend as ratelimiter
 logger = logging.getLogger("sentry.api.rate-limit")
 
 if TYPE_CHECKING:
-    from sentry.models.apitoken import ApiToken
+    from django.contrib.auth.models import AnonymousUser
+
     from sentry.models.organization import Organization
-    from sentry.models.user import User
+    from sentry.users.models.user import User
 
 # TODO(mgaeta): It's not currently possible to type a Callable's args with kwargs.
 EndpointFunction = Callable[..., Response]
@@ -134,24 +134,16 @@ def get_rate_limit_key(
 
 
 def get_organization_id_from_token(token_id: int) -> int | None:
-    from sentry.services.hybrid_cloud.app import app_service
+    from sentry.sentry_apps.services.app import app_service
 
-    installations = app_service.get_many(
-        filter={
-            "status": SentryAppInstallationStatus.INSTALLED,
-            "api_installation_token_id": token_id,
-        }
-    )
-
-    installation = installations[0] if installations else None
-
+    organization_id = app_service.get_installation_org_id_by_token_id(token_id=token_id)
     # Return None to avoid collisions caused by tokens not being associated with
     # a SentryAppInstallation. We fallback to IP address rate limiting in this case.
-    if not installation:
+    if not organization_id:
         logger.info("installation.not_found", extra={"token_id": token_id})
         return None
 
-    return installation.organization_id
+    return organization_id
 
 
 def get_rate_limit_config(
@@ -227,8 +219,8 @@ def finish_request(key: str, request_uid: str) -> None:
 def for_organization_member_invite(
     organization: Organization,
     email: str,
-    user: User | None = None,
-    auth: ApiToken | None = None,
+    user: User | AnonymousUser | None = None,
+    auth: AuthenticatedToken | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> bool:
     """

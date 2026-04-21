@@ -4,9 +4,12 @@
     "allowJs": true
   },
   "include": [
+    "*.config.mjs",
+    "*.config.ts",
     "static/app",
+    "static/gsApp",
+    "static/gsAdmin",
     "tests/js",
-    "fixtures/js-stubs",
     "config",
     "scripts"
   ]

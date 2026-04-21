@@ -71,7 +71,7 @@ def assert_expected_response(response: dict[str, Any], expected_response: dict[s
 
 
 def mock_expected_response(
-    project_id: str,
+    project_id: int,
     replay_id: str,
     started_at: datetime.datetime,
     finished_at: datetime.datetime,
@@ -114,12 +114,23 @@ def mock_expected_response(
             "name": kwargs.pop("sdk_name", "sentry.javascript.react"),
             "version": kwargs.pop("sdk_version", "6.18.1"),
         },
+        "ota_updates": {
+            "channel": kwargs.pop("ota_updates_channel", "test-channel"),
+            "runtime_version": kwargs.pop("ota_updates_runtime_version", "test-runtime-version"),
+            "update_id": kwargs.pop("ota_updates_update_id", "test-update-id"),
+        },
         "user": {
             "id": kwargs.pop("user_id", "123"),
             "display_name": kwargs.pop("user_display_name", "username"),
             "email": kwargs.pop("user_email", "username@example.com"),
             "username": kwargs.pop("user_name", "username"),
             "ip": kwargs.pop("user_ip", "127.0.0.1"),
+            "geo": {
+                "city": kwargs.pop("user_geo_city", "San Francisco"),
+                "country_code": kwargs.pop("user_geo_country_code", "USA"),
+                "region": kwargs.pop("user_geo_region", "United States"),
+                "subdivision": kwargs.pop("user_geo_subdivision", "California"),
+            },
         },
         "tags": kwargs.pop("tags", {}),
         "activity": kwargs.pop("activity", 0),
@@ -180,6 +191,12 @@ def mock_replay(
                             "username": kwargs.pop("user_name", "username"),
                             "email": kwargs.pop("user_email", "username@example.com"),
                             "ip_address": kwargs.pop("ipv4", "127.0.0.1"),
+                            "geo": {
+                                "city": kwargs.pop("user_geo_city", "San Francisco"),
+                                "country_code": kwargs.pop("user_geo_country_code", "USA"),
+                                "region": kwargs.pop("user_geo_region", "United States"),
+                                "subdivision": kwargs.pop("user_geo_subdivision", "California"),
+                            },
                         },
                         "sdk": {
                             "name": kwargs.pop("sdk_name", "sentry.javascript.react"),
@@ -207,6 +224,13 @@ def mock_replay(
                                 "family": kwargs.pop("device_family", "iPhone"),
                                 "model": kwargs.pop("device_model", "13 Pro"),
                             },
+                            "ota_updates": {
+                                "channel": kwargs.pop("ota_updates_channel", "test-channel"),
+                                "runtime_version": kwargs.pop(
+                                    "ota_updates_runtime_version", "test-runtime-version"
+                                ),
+                                "update_id": kwargs.pop("ota_updates_update_id", "test-update-id"),
+                            },
                         },
                         "request": {
                             "url": "Doesn't matter not ingested.",
@@ -222,7 +246,7 @@ def mock_replay(
 
 def mock_replay_click(
     timestamp: datetime.datetime,
-    project_id: str,
+    project_id: int,
     replay_id: str,
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -238,6 +262,7 @@ def mock_replay_click(
                     {
                         "type": "replay_actions",
                         "replay_id": replay_id,
+                        "environment": kwargs.pop("environment", "production"),
                         "clicks": [
                             {
                                 "node_id": kwargs["node_id"],
@@ -266,7 +291,7 @@ def mock_replay_click(
 
 def mock_replay_viewed(
     timestamp: float,
-    project_id: str,
+    project_id: int,
     replay_id: str,
     viewed_by_id: int,
     retention_days: int = 30,
@@ -423,9 +448,11 @@ def mock_segment_rageclick(
         {
             "timestamp": sec(timestamp),  # sentry data inside rrweb is in seconds
             "type": "default",
-            "category": "ui.multiClick",
+            "category": "ui.slowClickDetected",
             "message": message,
             "data": {
+                "endReason": "timeout",
+                "timeAfterClickMs": 7000,
                 "node": {
                     "tagName": tagName,
                     "attributes": {

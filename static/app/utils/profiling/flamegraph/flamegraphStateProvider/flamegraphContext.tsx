@@ -1,5 +1,6 @@
 import {createContext} from 'react';
 
+import type {ReducerAction} from 'sentry/types/reducerAction';
 import {Rect} from 'sentry/utils/profiling/speedscope';
 import {makeCombinedReducers} from 'sentry/utils/useCombinedReducer';
 import type {
@@ -22,12 +23,12 @@ export const DEFAULT_FLAMEGRAPH_STATE: FlamegraphState = {
   },
   preferences: {
     timelines: {
-      battery_chart: true,
-      ui_frames: true,
+      battery_chart: false,
+      cpu_chart: false,
+      memory_chart: false,
       minimap: true,
       transaction_spans: true,
-      cpu_chart: true,
-      memory_chart: true,
+      ui_frames: false,
     },
     colorCoding: 'by system vs application frame',
     sorting: 'call order',
@@ -64,7 +65,7 @@ export type FlamegraphStateValue = [
 ];
 
 export type FlamegraphStateDispatch = React.Dispatch<
-  UndoableReducerAction<React.ReducerAction<FlamegraphReducer>>
+  UndoableReducerAction<ReducerAction<FlamegraphReducer>>
 >;
 
 export const FlamegraphStateValueContext = createContext<FlamegraphStateValue | null>(

@@ -2,76 +2,61 @@ import {useMemo} from 'react';
 import type {Location} from 'history';
 import * as qs from 'query-string';
 
-import type {Client} from 'sentry/api';
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
-import type {EventTransaction, PageFilters} from 'sentry/types';
+import type {PageFilters} from 'sentry/types/core';
+import type {EventTransaction} from 'sentry/types/event';
 import type {
   TraceFullDetailed,
   TraceSplitResults,
 } from 'sentry/utils/performance/quickTrace/types';
 import {useApiQuery, type UseApiQueryResult} from 'sentry/utils/queryClient';
 import {decodeScalar} from 'sentry/utils/queryString';
+import type RequestError from 'sentry/utils/requestError/requestError';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
-import {useParams} from 'sentry/utils/useParams';
-
-export function fetchTrace(
-  api: Client,
-  params: {
-    orgSlug: string;
-    query: string;
-    traceId: string;
-  }
-): Promise<TraceSplitResults<TraceFullDetailed>> {
-  return api.requestPromise(
-    `/organizations/${params.orgSlug}/events-trace/${params.traceId}/?${params.query}`
-  );
-}
+import type {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/traceTree';
+import {useIsEAPTraceEnabled} from 'sentry/views/performance/newTraceDetails/useIsEAPTraceEnabled';
 
 const DEFAULT_TIMESTAMP_LIMIT = 10_000;
 const DEFAULT_LIMIT = 1_000;
 
 export function getTraceQueryParams(
   query: Location['query'],
-  filters: Partial<PageFilters> = {},
-  options: {limit?: number} = {}
+  filters?: Partial<PageFilters>,
+  options: {limit?: number; timestamp?: number} = {}
 ): {
-  eventId: string | undefined;
   limit: number;
+  targetId: string | undefined;
   timestamp: string | undefined;
   useSpans: number;
-  demo?: string | undefined;
-  pageEnd?: string | undefined;
-  pageStart?: string | undefined;
-  statsPeriod?: string | undefined;
+  demo?: string;
+  pageEnd?: string;
+  pageStart?: string;
+  statsPeriod?: string;
 } {
   const normalizedParams = normalizeDateTimeParams(query, {
     allowAbsolutePageDatetime: true,
   });
   const statsPeriod = decodeScalar(normalizedParams.statsPeriod);
   const demo = decodeScalar(normalizedParams.demo);
-  const timestamp = decodeScalar(normalizedParams.timestamp);
-  let decodedLimit: string | number | undefined =
-    options.limit ?? decodeScalar(normalizedParams.limit);
-
-  if (typeof decodedLimit === 'string') {
-    decodedLimit = parseInt(decodedLimit, 10);
+  const timestamp = options.timestamp ?? decodeScalar(normalizedParams.timestamp);
+  let limit = options.limit ?? decodeScalar(normalizedParams.limit);
+  if (typeof limit === 'string') {
+    limit = parseInt(limit, 10);
   }
 
-  const eventId = decodeScalar(normalizedParams.eventId);
+  const targetId = decodeScalar(normalizedParams.targetId ?? normalizedParams.eventId);
 
   if (timestamp) {
-    decodedLimit = decodedLimit ?? DEFAULT_TIMESTAMP_LIMIT;
+    limit = limit ?? DEFAULT_TIMESTAMP_LIMIT;
   } else {
-    decodedLimit = decodedLimit ?? DEFAULT_LIMIT;
+    limit = limit ?? DEFAULT_LIMIT;
   }
-
-  const limit = decodedLimit;
 
   const otherParams: Record<string, string | string[] | undefined | null> = {
     end: normalizedParams.pageEnd,
     start: normalizedParams.pageStart,
-    statsPeriod: statsPeriod || filters.datetime?.period,
+    statsPeriod: statsPeriod || filters?.datetime?.period,
   };
 
   // We prioritize timestamp over statsPeriod as it makes the query more specific, faster
@@ -84,17 +69,17 @@ export function getTraceQueryParams(
     ...otherParams,
     demo,
     limit,
-    timestamp,
-    eventId,
+    timestamp: timestamp?.toString(),
+    targetId,
     useSpans: 1,
   };
   for (const key in queryParams) {
     if (
-      queryParams[key] === '' ||
-      queryParams[key] === null ||
-      queryParams[key] === undefined
+      queryParams[key as keyof typeof queryParams] === '' ||
+      queryParams[key as keyof typeof queryParams] === null ||
+      queryParams[key as keyof typeof queryParams] === undefined
     ) {
-      delete queryParams[key];
+      delete queryParams[key as keyof typeof queryParams];
     }
   }
 
@@ -109,7 +94,7 @@ function parseDemoEventSlug(
   }
 
   const [project_slug, event_id] = demoEventSlug.split(':');
-  return {project_slug, event_id};
+  return {project_slug: project_slug!, event_id: event_id!};
 }
 
 function makeTraceFromTransaction(
@@ -134,6 +119,7 @@ function makeTraceFromTransaction(
     transaction: event.title,
     'transaction.duration': (event.endTimestamp - event.startTimestamp) * 1000,
     errors: [],
+    sdk_name: event.sdk?.name ?? '',
     children: [],
     start_timestamp: event.startTimestamp,
     'transaction.op': traceContext?.op ?? '',
@@ -148,7 +134,7 @@ function makeTraceFromTransaction(
 function useDemoTrace(
   demo: string | undefined,
   organization: {slug: string}
-): UseApiQueryResult<TraceSplitResults<TraceFullDetailed> | undefined, any> {
+): UseApiQueryResult<TraceSplitResults<TraceTree.Transaction>, RequestError> {
   const demoEventSlug = parseDemoEventSlug(demo);
 
   // When projects don't have performance set up, we allow them to view a demo transaction.
@@ -179,40 +165,63 @@ function useDemoTrace(
 
   // Casting here since the 'select' option is not available in the useApiQuery hook to transform the data
   // from EventTransaction to TraceSplitResults<TraceFullDetailed>
-  return {...demoEventQuery, data} as UseApiQueryResult<
-    TraceSplitResults<TraceFullDetailed> | undefined,
+  return {...demoEventQuery, data} as unknown as UseApiQueryResult<
+    TraceSplitResults<TraceTree.Transaction>,
     any
   >;
 }
 
 type UseTraceParams = {
   limit?: number;
+  timestamp?: number;
+  traceSlug?: string;
 };
 
-const DEFAULT_OPTIONS = {};
 export function useTrace(
-  options: Partial<UseTraceParams> = DEFAULT_OPTIONS
-): UseApiQueryResult<TraceSplitResults<TraceFullDetailed> | undefined, any> {
+  options: UseTraceParams
+): UseApiQueryResult<TraceTree.Trace, RequestError> {
   const filters = usePageFilters();
   const organization = useOrganization();
-  const params = useParams<{traceSlug?: string}>();
+  const query = qs.parse(location.search);
   const queryParams = useMemo(() => {
-    const query = qs.parse(location.search);
-    return getTraceQueryParams(query, filters.selection, options);
+    return getTraceQueryParams(query, filters.selection, {
+      limit: options.limit,
+      timestamp: options.timestamp,
+    });
+
+    // Only re-run this if the view query param changes, otherwise if we pass location.search
+    // as a dependency, the query will re-run every time we perform actions on the trace view; like
+    // clicking on a span, that updates the url.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options]);
-  const mode = queryParams.demo ? 'demo' : undefined;
+  }, [options.limit, options.timestamp, query.trace_format]);
+
+  const isDemoMode = Boolean(queryParams.demo);
+  const isEAPEnabled = useIsEAPTraceEnabled();
+  const hasValidTrace = Boolean(options.traceSlug && organization.slug);
+
   const demoTrace = useDemoTrace(queryParams.demo, organization);
-  const traceQuery = useApiQuery<TraceSplitResults<TraceFullDetailed>>(
+
+  const traceQuery = useApiQuery<TraceSplitResults<TraceTree.Transaction>>(
     [
-      `/organizations/${organization.slug}/events-trace/${params.traceSlug ?? ''}/`,
+      `/organizations/${organization.slug}/events-trace/${options.traceSlug ?? ''}/`,
       {query: queryParams},
     ],
     {
       staleTime: Infinity,
-      enabled: !!params.traceSlug && !!organization.slug && mode !== 'demo',
+      enabled: hasValidTrace && !isDemoMode && !isEAPEnabled,
     }
   );
 
-  return mode === 'demo' ? demoTrace : traceQuery;
+  const eapTraceQuery = useApiQuery<TraceTree.EAPTrace>(
+    [
+      `/organizations/${organization.slug}/trace/${options.traceSlug ?? ''}/`,
+      {query: {...queryParams, project: -1}},
+    ],
+    {
+      staleTime: Infinity,
+      enabled: hasValidTrace && !isDemoMode && isEAPEnabled,
+    }
+  );
+
+  return isDemoMode ? demoTrace : isEAPEnabled ? eapTraceQuery : traceQuery;
 }

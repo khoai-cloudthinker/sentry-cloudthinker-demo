@@ -11,7 +11,6 @@ from django.db import router, transaction
 from django.urls import reverse
 from django.utils import timezone as django_timezone
 
-from sentry import features
 from sentry.constants import ObjectStatus
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
@@ -24,9 +23,11 @@ from sentry.monitors.models import (
     MonitorEnvBrokenDetection,
     MonitorIncident,
 )
+from sentry.notifications.services import notifications_service
 from sentry.notifications.types import NotificationSettingEnum
-from sentry.services.hybrid_cloud.notifications import notifications_service
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.config import TaskworkerConfig
+from sentry.taskworker.namespaces import crons_tasks
 from sentry.types.actor import Actor
 from sentry.utils.email import MessageBuilder
 from sentry.utils.email.manager import get_email_addresses
@@ -67,12 +68,12 @@ def generate_monitor_detail_url(
 
 
 def update_user_monitor_dictionary(
-    user_monitor_entries: dict[str, dict[str, Any]],
+    user_monitor_entries: dict[str, dict[int, Any]],
     user_email: str,
     open_incident: MonitorIncident,
     project: Project,
     environment_name: str,
-):
+) -> None:
     user_monitor_entry = user_monitor_entries[user_email][open_incident.monitor.id]
     user_monitor_entry.update(
         {
@@ -116,7 +117,7 @@ def get_user_emails_from_monitor(monitor: Monitor, project: Project):
     user_ids = get_user_ids_to_notify_from_monitor(monitor, project)
     actors = [Actor.from_id(user_id=id) for id in user_ids]
     recipients = notifications_service.get_notification_recipients(
-        type=NotificationSettingEnum.APPROVAL,
+        type=NotificationSettingEnum.BROKEN_MONITORS,
         recipients=actors,
         organization_id=project.organization_id,
         project_ids=[project.id],
@@ -163,6 +164,7 @@ def build_open_incidents_queryset():
     time_limit=15 * 60,
     soft_time_limit=10 * 60,
     record_timing=True,
+    taskworker_config=TaskworkerConfig(namespace=crons_tasks, processing_deadline_duration=15 * 60),
 )
 def detect_broken_monitor_envs():
     open_incidents_qs = build_open_incidents_queryset()
@@ -180,26 +182,23 @@ def detect_broken_monitor_envs():
     time_limit=15 * 60,
     soft_time_limit=10 * 60,
     record_timing=True,
+    taskworker_config=TaskworkerConfig(namespace=crons_tasks, processing_deadline_duration=15 * 60),
 )
 def detect_broken_monitor_envs_for_org(org_id: int):
     current_time = django_timezone.now()
     try:
         organization = Organization.objects.get_from_cache(id=org_id)
-        if not features.has(
-            "organizations:crons-broken-monitor-detection", organization=organization
-        ):
-            return
     except Organization.DoesNotExist:
         return
 
     # Map user email to a dictionary of monitors and their earliest incident start date amongst its broken environments
-    user_broken_envs: dict[str, dict[str, Any]] = defaultdict(
+    user_broken_envs: dict[str, dict[int, Any]] = defaultdict(
         lambda: defaultdict(
             lambda: {"environment_names": [], "earliest_start": django_timezone.now()}
         )
     )
     # Same as above but for monitors that will be automatically muted by us
-    user_muted_envs: dict[str, dict[str, Any]] = defaultdict(
+    user_muted_envs: dict[str, dict[int, Any]] = defaultdict(
         lambda: defaultdict(
             lambda: {"environment_names": [], "earliest_start": django_timezone.now()}
         )

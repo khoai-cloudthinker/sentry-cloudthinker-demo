@@ -6,26 +6,29 @@ const BROWSER_EXTENSION_REGEXP = /^(\@moz-extension\:\/\/|chrome-extension\:\/\/
 export class Frame {
   readonly key: string | number;
   readonly name: string;
-  readonly file?: string;
-  readonly line?: number;
+
   readonly column?: number;
-  readonly is_application: boolean;
-  readonly is_browser_extension?: boolean;
-  readonly path?: string;
-  readonly package?: string;
-  readonly module?: string;
-  readonly resource?: string;
-  readonly threadId?: number;
+  readonly file?: string;
   readonly inline?: boolean;
   readonly instructionAddr?: string;
+  readonly is_application: boolean;
+  readonly is_browser_extension?: boolean;
+  readonly line?: number;
+  readonly module?: string;
+  readonly package?: string;
+  readonly path?: string;
+  readonly platform?: string;
+  readonly resource?: string;
   readonly symbol?: string;
   readonly symbolAddr?: string;
   readonly symbolicatorStatus?: SymbolicatorStatus;
+  readonly threadId?: number;
+
   readonly isRoot: boolean;
 
-  totalWeight: number = 0;
-  selfWeight: number = 0;
-  aggregateDuration: number = 0;
+  totalWeight = 0;
+  selfWeight = 0;
+  aggregateDuration = 0;
 
   static Root = new Frame({
     key: ROOT_KEY,
@@ -51,6 +54,7 @@ export class Frame {
     this.module = frameInfo.module ?? frameInfo.image;
     this.threadId = frameInfo.threadId;
     this.path = frameInfo.path;
+    this.platform = frameInfo.platform;
     this.instructionAddr = frameInfo.instructionAddr;
     this.symbol = frameInfo.symbol;
     this.symbolAddr = frameInfo.symbolAddr;
@@ -114,7 +118,7 @@ export class Frame {
           if (match?.groups) {
             const {maybeScopeOrPackage, maybePackage} = match.groups;
 
-            if (maybeScopeOrPackage.startsWith('@')) {
+            if (maybeScopeOrPackage!.startsWith('@')) {
               this.module = `${maybeScopeOrPackage}/${maybePackage}`;
             } else {
               this.module = match.groups.maybeScopeOrPackage;
@@ -152,5 +156,14 @@ export class Frame {
     if (!this.name) {
       this.name = t('<unknown>');
     }
+  }
+
+  getSourceLocation(): string {
+    const packageFileOrPath: string =
+      this.file ?? this.module ?? this.package ?? this.path ?? '<unknown>';
+
+    const line = typeof this.line === 'number' ? this.line : '<unknown line>';
+    const column = typeof this.column === 'number' ? this.column : '<unknown column>';
+    return `${packageFileOrPath}:${line}:${column}`;
   }
 }

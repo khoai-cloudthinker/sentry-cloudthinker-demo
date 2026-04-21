@@ -20,7 +20,7 @@ from tests.symbolicator import insta_snapshot_native_stacktrace_data, redact_loc
 # IMPORTANT:
 #
 # This test suite requires Symbolicator in order to run correctly.
-# Set `symbolicator.enabled: true` in your `~/.sentry/config.yml` and run `sentry devservices up`
+# Set `symbolicator.enabled: true` in your `~/.sentry/config.yml` and run `devservices up --mode=symbolicator`
 #
 # If you are using a local instance of Symbolicator, you need to
 # either change `system.url-prefix` option override inside `initialize` fixture to `system.internal-url-prefix`,
@@ -178,7 +178,7 @@ class SymbolicatorMinidumpIntegrationTest(RelayStoreHelper, TransactionTestCase)
             with BurstTaskRunner() as burst:
                 reprocess_group.delay(project_id=self.project.id, group_id=event.group_id)
 
-            burst(max_jobs=100)
+                burst(max_jobs=100)
 
             new_event = eventstore.backend.get_event_by_id(self.project.id, event.event_id)
             assert new_event is not None

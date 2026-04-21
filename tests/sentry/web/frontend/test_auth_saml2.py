@@ -10,9 +10,10 @@ from django.urls import reverse
 
 from sentry import audit_log
 from sentry.auth.authenticators.totp import TotpInterface
-from sentry.auth.helper import AuthHelperSessionStore
 from sentry.auth.providers.saml2.generic.provider import GenericSAML2Provider
 from sentry.auth.providers.saml2.provider import Attributes
+from sentry.auth.store import AuthHelperSessionStore
+from sentry.auth.view import AuthView
 from sentry.models.auditlogentry import AuditLogEntry
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
@@ -41,8 +42,9 @@ dummy_provider_config = {
 
 class DummySAML2Provider(GenericSAML2Provider):
     name = "dummy"
+    key = "saml2_dummy"
 
-    def get_saml_setup_pipeline(self):
+    def get_saml_setup_pipeline(self) -> list[AuthView]:
         return []
 
     def build_config(self, state):
@@ -152,7 +154,7 @@ class AuthSAML2Test(AuthProviderTestCase):
             ("http://saml2-org.testserver/issues/", 302),
         ]
 
-    @with_feature("organizations:customer-domains")
+    @with_feature("system:multi-region")
     def test_auth_sp_initiated_login_customer_domain_feature(self):
         # setup an existing identity so we can complete login
         AuthIdentity.objects.create(
@@ -247,7 +249,7 @@ class AuthSAML2Test(AuthProviderTestCase):
         # require 2FA disabled when saml is enabled
         with assume_test_silo_mode(SiloMode.REGION):
             org = Organization.objects.get(id=self.organization.id)
-            assert not org.flags.require_2fa.is_set
+            assert not org.flags.require_2fa
 
         event = AuditLogEntry.objects.get(
             target_object=org.id, event=audit_log.get_event_id("ORG_EDIT"), actor=self.user
@@ -295,3 +297,14 @@ class AuthSAML2Test(AuthProviderTestCase):
 
         updated = type(self.user).objects.get(pk=self.user.id)
         assert updated.session_nonce != self.user.session_nonce
+
+    def test_verify_email(self, follow=False, **kwargs):
+        assert AuthIdentity.objects.filter(user_id=self.user.id).count() == 0
+
+        response = self.accept_auth()
+        assert response.status_code == 200
+
+        response = self.client.post(self.acs_path, {"op": "confirm"})
+
+        # expect no linking before verification
+        assert AuthIdentity.objects.filter(user_id=self.user.id).count() == 0

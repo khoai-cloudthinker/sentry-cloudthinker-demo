@@ -1,8 +1,8 @@
 import dataclasses
 import logging
+from collections.abc import Iterable
 from datetime import datetime
 from enum import Enum
-from typing import cast
 
 import urllib3
 from arroyo import Topic as ArroyoTopic
@@ -14,7 +14,6 @@ from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from sentry_kafka_schemas.schema_types.group_attributes_v1 import GroupAttributesSnapshot
 
-from sentry import options
 from sentry.conf.types.kafka_definition import Topic
 from sentry.models.group import Group
 from sentry.models.groupassignee import GroupAssignee
@@ -42,6 +41,8 @@ class GroupValues:
     substatus: int | None
     first_seen: datetime
     num_comments: int
+    priority: int | None
+    first_release_id: int | None
 
 
 def _get_attribute_snapshot_producer() -> KafkaProducer:
@@ -89,13 +90,10 @@ def send_snapshot_values(
 def bulk_send_snapshot_values(
     group_ids: list[int] | None, groups: list[Group] | None, group_deleted: bool = False
 ) -> None:
-    if not (options.get("issues.group_attributes.send_kafka") or False):
-        return
-
     if group_ids is None and groups is None:
         raise ValueError("cannot send snapshot values when group_ids and groups are None")
 
-    group_list: list[Group | GroupValues] = cast(list[Group | GroupValues], groups) or []
+    group_list: list[Group | GroupValues] = [*(groups or [])]
     if group_ids:
         group_list.extend(_bulk_retrieve_group_values(group_ids))
 
@@ -130,15 +128,18 @@ def produce_snapshot_to_kafka(snapshot: GroupAttributesSnapshot) -> None:
         )
 
 
-def _retrieve_group_values(group_id: int) -> GroupValues:
-    return _bulk_retrieve_group_values([group_id])[0]
-
-
 def _bulk_retrieve_group_values(group_ids: list[int]) -> list[GroupValues]:
     group_values_map = {
         group["id"]: group
         for group in Group.objects.filter(id__in=group_ids).values(
-            "id", "project_id", "status", "substatus", "first_seen", "num_comments"
+            "id",
+            "project_id",
+            "status",
+            "substatus",
+            "first_seen",
+            "num_comments",
+            "priority",
+            "first_release",
         )
     }
     assert len(group_values_map) == len(group_ids)
@@ -153,14 +154,16 @@ def _bulk_retrieve_group_values(group_ids: list[int]) -> list[GroupValues]:
                 status=group_values["status"],
                 substatus=group_values["substatus"],
                 first_seen=group_values["first_seen"],
-                num_comments=group_values["num_comments"],
+                num_comments=group_values["num_comments"] or 0,
+                priority=group_values["priority"],
+                first_release_id=(group_values["first_release"] or None),
             )
         )
     return results
 
 
 def _bulk_retrieve_snapshot_values(
-    group_values_list: list[Group | GroupValues], group_deleted: bool = False
+    group_values_list: Iterable[Group | GroupValues], group_deleted: bool = False
 ) -> list[GroupAttributesSnapshot]:
     group_assignee_map = {
         ga["group_id"]: ga
@@ -192,6 +195,8 @@ def _bulk_retrieve_snapshot_values(
             "group_id": group_value.id,
             "status": group_value.status,
             "substatus": group_value.substatus,
+            "priority": group_value.priority,
+            "first_release": group_value.first_release_id,
             "first_seen": group_value.first_seen.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "num_comments": group_value.num_comments,
             "timestamp": datetime.now().isoformat(),
@@ -239,7 +244,7 @@ def process_update_fields(updated_fields) -> set[str]:
         # we'll need to assume any of the attributes are updated in that case
         updated_fields = {"all"}
     else:
-        VALID_FIELDS = {"status", "substatus", "num_comments"}
+        VALID_FIELDS = {"status", "substatus", "num_comments", "priority", "first_release"}
         updated_fields = VALID_FIELDS.intersection(updated_fields or ())
     if updated_fields:
         _log_group_attributes_changed(Operation.UPDATED, "group", "-".join(sorted(updated_fields)))

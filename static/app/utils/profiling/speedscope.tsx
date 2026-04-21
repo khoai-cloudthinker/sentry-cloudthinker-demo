@@ -94,7 +94,7 @@ export class Rect {
     return [this.centerX, this.centerY];
   }
 
-  static decode(query: string | ReadonlyArray<string> | null | undefined): Rect | null {
+  static decode(query: string | readonly string[] | null | undefined): Rect | null {
     let maybeEncodedRect = query;
 
     if (typeof query === 'string') {
@@ -305,7 +305,6 @@ export function findRangeBinarySearch(
   target: number,
   precision = 1
 ): [number, number] {
-  // eslint-disable-next-line
   while (true) {
     if (high - low <= precision) {
       return [low, high];
@@ -320,9 +319,9 @@ export function findRangeBinarySearch(
   }
 }
 
-export const fract = (x: number): number => x - Math.floor(x);
-export const triangle = (x: number): number => 2.0 * Math.abs(fract(x) - 0.5) - 1.0;
-export function fromLumaChromaHue(L: number, C: number, H: number): ColorChannels {
+const fract = (x: number): number => x - Math.floor(x);
+const triangle = (x: number): number => 2.0 * Math.abs(fract(x) - 0.5) - 1.0;
+function fromLumaChromaHue(L: number, C: number, H: number): ColorChannels {
   const hPrime = H / 60;
   const X = C * (1 - Math.abs((hPrime % 2) - 1));
   const [R1, G1, B1] =
@@ -382,18 +381,6 @@ export function trimTextCenter(text: string, low: number): TrimTextCenter {
     end,
     length: end - start,
   };
-}
-
-// @TODO drop when we move to sampled profile
-export interface SpeedscopeSchema {
-  profiles: ReadonlyArray<
-    Readonly<Profiling.EventedProfile | Profiling.SampledProfile | JSSelfProfiling.Trace>
-  >;
-  shared: {
-    frames: ReadonlyArray<Omit<Profiling.FrameInfo, 'key'>>;
-    profile_ids?: ReadonlyArray<string>;
-  };
-  activeProfileIndex?: number;
 }
 
 // This differs, but the underlying logic is similar, we just support a mat3 as the transform

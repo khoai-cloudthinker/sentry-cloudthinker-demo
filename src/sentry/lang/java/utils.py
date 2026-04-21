@@ -6,9 +6,7 @@ from typing import Any
 import orjson
 import sentry_sdk
 
-from sentry import options
 from sentry.attachments import CachedAttachment, attachment_cache
-from sentry.features.rollout import in_random_rollout, in_rollout_group
 from sentry.ingest.consumer.processors import CACHE_TIMEOUT
 from sentry.lang.java.proguard import open_proguard_mapper
 from sentry.models.debugfile import ProjectDebugFile
@@ -16,6 +14,14 @@ from sentry.models.project import Project
 from sentry.stacktraces.processing import StacktraceInfo
 from sentry.utils.cache import cache_key_for_event
 from sentry.utils.safe import get_path
+
+# Platform values that should mark an event
+# or frame as being Java for the purposes
+# of symbolication.
+#
+# Strictly speaking, this should probably include
+# "android" too—at least we use it in profiling.
+JAVA_PLATFORMS = ("java",)
 
 
 def is_valid_proguard_image(image):
@@ -72,31 +78,6 @@ def get_proguard_mapper(uuid: str, project: Project):
     return mapper
 
 
-def _deobfuscate_view_hierarchy(event_data: dict[str, Any], project: Project, view_hierarchy):
-    """
-    Deobfuscates a view hierarchy in-place.
-
-    If we're unable to fetch a ProGuard uuid or unable to init the mapper,
-    then the view hierarchy remains unmodified.
-    """
-    proguard_uuids = get_proguard_images(event_data)
-    if len(proguard_uuids) == 0:
-        return
-
-    with sentry_sdk.start_span(op="proguard.deobfuscate_view_hierarchy_data"):
-        for proguard_uuid in proguard_uuids:
-            mapper = get_proguard_mapper(proguard_uuid, project)
-            if mapper is None:
-                return
-
-            windows_to_deobfuscate = [*view_hierarchy.get("windows")]
-            while windows_to_deobfuscate:
-                window = windows_to_deobfuscate.pop()
-                window["type"] = mapper.remap_class(window.get("type")) or window.get("type")
-                if children := window.get("children"):
-                    windows_to_deobfuscate.extend(children)
-
-
 @sentry_sdk.trace
 def deobfuscation_template(data, map_type, deobfuscation_fn):
     """
@@ -135,27 +116,24 @@ def deobfuscation_template(data, map_type, deobfuscation_fn):
     attachment_cache.set(cache_key, attachments=new_attachments, timeout=CACHE_TIMEOUT)
 
 
-def deobfuscate_view_hierarchy(data):
-    deobfuscation_template(data, "proguard", _deobfuscate_view_hierarchy)
+def is_jvm_event(data: Any, stacktraces: list[StacktraceInfo]) -> bool:
+    """Returns whether `data` is a JVM event, based on its platform,
+    the supplied stacktraces, and its images."""
 
+    platform = data.get("platform")
 
-SYMBOLICATOR_PROGUARD_PROJECTS_OPTION = "symbolicator.proguard-processing-projects"
-SYMBOLICATOR_PROGUARD_SAMPLE_RATE_OPTION = "symbolicator.proguard-processing-sample-rate"
-SYMBOLICATOR_PROGUARD_AB_TEST_OPTION = "symbolicator.proguard-processing-ab-test"
-
-
-def should_use_symbolicator_for_proguard(project_id: int) -> bool:
-    if project_id in options.get(SYMBOLICATOR_PROGUARD_PROJECTS_OPTION, []):
+    if platform in JAVA_PLATFORMS:
         return True
 
-    return in_rollout_group(SYMBOLICATOR_PROGUARD_SAMPLE_RATE_OPTION, project_id)
-
-
-def is_jvm_event(data: Any, stacktraces: list[StacktraceInfo]) -> bool:
-    """Returns whether `data` is a JVM event, based on its platform, images, and
-    the supplied stacktraces."""
+    for stacktrace in stacktraces:
+        # The platforms of a stacktrace are exactly the platforms of its frames
+        # so this is tantamount to checking if any frame has a Java platform.
+        if any(x in JAVA_PLATFORMS for x in stacktrace.platforms):
+            return True
 
     # check if there are any JVM or Proguard images
+    # we *do* hit this code path, likely for events that don't have platform
+    # `"java"` but contain Java view hierarchies.
     images = get_path(
         data,
         "debug_meta",
@@ -163,18 +141,8 @@ def is_jvm_event(data: Any, stacktraces: list[StacktraceInfo]) -> bool:
         filter=lambda x: is_valid_jvm_image(x) or is_valid_proguard_image(x),
         default=(),
     )
-    if not images:
-        return False
 
-    if data.get("platform") == "java":
+    if images:
         return True
 
-    for stacktrace in stacktraces:
-        if any(x == "java" for x in stacktrace.platforms):
-            return True
-
     return False
-
-
-def do_proguard_processing_ab_test() -> bool:
-    return in_random_rollout(SYMBOLICATOR_PROGUARD_AB_TEST_OPTION)

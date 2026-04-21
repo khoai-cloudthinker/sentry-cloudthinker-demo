@@ -7,21 +7,20 @@ import requests
 from django.conf import settings
 from rest_framework.response import Response
 
-from sentry import features
+from sentry import quotas
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
-from sentry.api.bases.group import GroupEndpoint
-from sentry.api.helpers.autofix import (
-    AutofixCodebaseIndexingStatus,
-    get_project_codebase_indexing_status,
-)
-from sentry.api.helpers.repos import get_repos_from_project_code_mappings
-from sentry.integrations.utils.code_mapping import get_sorted_code_mapping_configs
+from sentry.api.bases.group import GroupAiEndpoint
+from sentry.autofix.utils import get_autofix_repos_from_project_code_mappings
+from sentry.constants import DataCategory, ObjectStatus
+from sentry.integrations.services.integration import integration_service
 from sentry.models.group import Group
 from sentry.models.organization import Organization
 from sentry.models.project import Project
-from sentry.services.hybrid_cloud.integration import integration_service
+from sentry.seer.seer_setup import get_seer_org_acknowledgement, get_seer_user_acknowledgement
+from sentry.seer.signed_seer_api import sign_with_seer_secret
+from sentry.types.ratelimit import RateLimit, RateLimitCategory
 
 logger = logging.getLogger(__name__)
 
@@ -38,24 +37,20 @@ def get_autofix_integration_setup_problems(
     If there is an issue, returns the reason.
     """
     organization_integrations = integration_service.get_organization_integrations(
-        organization_id=organization.id, providers=["github"], limit=1
+        organization_id=organization.id, providers=["github"]
     )
 
-    organization_integration = organization_integrations[0] if organization_integrations else None
-    integration = organization_integration and integration_service.get_integration(
-        organization_integration_id=organization_integration.id
-    )
-    installation = integration and integration.get_installation(organization_id=organization.id)
+    # Iterate through all organization integrations to find one with an active integration
+    for organization_integration in organization_integrations:
+        integration = integration_service.get_integration(
+            organization_integration_id=organization_integration.id, status=ObjectStatus.ACTIVE
+        )
+        if integration:
+            installation = integration.get_installation(organization_id=organization.id)
+            if installation:
+                return None
 
-    if not installation:
-        return "integration_missing"
-
-    code_mappings = get_sorted_code_mapping_configs(project)
-
-    if not code_mappings:
-        return "integration_no_code_mappings"
-
-    return None
+    return "integration_missing"
 
 
 def get_repos_and_access(project: Project) -> list[dict]:
@@ -64,18 +59,29 @@ def get_repos_and_access(project: Project) -> list[dict]:
 
     Returns a list of repos with the "ok" key set to True if we have write access, False otherwise.
     """
-    repos = get_repos_from_project_code_mappings(project)
+    repos = get_autofix_repos_from_project_code_mappings(project)
 
     repos_and_access: list[dict] = []
+    path = "/v1/automation/codebase/repo/check-access"
     for repo in repos:
+        # We only support github for now.
+        provider = repo.get("provider")
+        if provider != "integrations:github" and provider != "github":
+            continue
+
+        body = orjson.dumps(
+            {
+                "repo": repo,
+            }
+        )
+
         response = requests.post(
-            f"{settings.SEER_AUTOFIX_URL}/v1/automation/codebase/repo/check-access",
-            data=orjson.dumps(
-                {
-                    "repo": repo,
-                }
-            ),
-            headers={"content-type": "application/json;charset=utf-8"},
+            f"{settings.SEER_AUTOFIX_URL}{path}",
+            data=body,
+            headers={
+                "content-type": "application/json;charset=utf-8",
+                **sign_with_seer_secret(body),
+            },
         )
 
         response.raise_for_status()
@@ -86,49 +92,69 @@ def get_repos_and_access(project: Project) -> list[dict]:
 
 
 @region_silo_endpoint
-class GroupAutofixSetupCheck(GroupEndpoint):
+class GroupAutofixSetupCheck(GroupAiEndpoint):
     publish_status = {
         "GET": ApiPublishStatus.EXPERIMENTAL,
     }
     owner = ApiOwner.ML_AI
-    private = True
+    enforce_rate_limit = True
+    rate_limits = {
+        "GET": {
+            RateLimitCategory.IP: RateLimit(limit=200, window=60, concurrent_limit=20),
+            RateLimitCategory.USER: RateLimit(limit=100, window=60, concurrent_limit=10),
+            RateLimitCategory.ORGANIZATION: RateLimit(limit=1000, window=60, concurrent_limit=100),
+        }
+    }
 
     def get(self, request: Request, group: Group) -> Response:
         """
         Checks if we are able to run Autofix on the given group.
         """
-        if not features.has("projects:ai-autofix", group.project):
-            return Response({"detail": "Feature not enabled for project"}, status=403)
+        if not request.user.is_authenticated:
+            return Response(status=400)
 
         org: Organization = request.organization
-        has_gen_ai_consent = org.get_option("sentry:gen_ai_consent", False)
 
-        integration_check = get_autofix_integration_setup_problems(
-            organization=org, project=group.project
+        integration_check = None
+        # This check is to skip using the GitHub integration for Autofix in s4s.
+        # As we only use the github integration to get the code mappings, we can skip this check if the repos are hardcoded.
+        if not settings.SEER_AUTOFIX_FORCE_USE_REPOS:
+            integration_check = get_autofix_integration_setup_problems(
+                organization=org, project=group.project
+            )
+
+        write_integration_check = None
+        if request.query_params.get("check_write_access", False):
+            repos = get_repos_and_access(group.project)
+            write_access_ok = len(repos) > 0 and all(repo["ok"] for repo in repos)
+            write_integration_check = {
+                "ok": write_access_ok,
+                "repos": repos,
+            }
+
+        user_acknowledgement = get_seer_user_acknowledgement(user_id=request.user.id, org_id=org.id)
+        org_acknowledgement = True
+        if not user_acknowledgement:  # If the user has acknowledged, the org must have too.
+            org_acknowledgement = get_seer_org_acknowledgement(org_id=org.id)
+
+        # TODO return BOTH trial status and autofix quota
+        has_autofix_quota: bool = quotas.backend.has_available_reserved_budget(
+            org_id=org.id, data_category=DataCategory.SEER_AUTOFIX
         )
-
-        repos = get_repos_and_access(group.project)
-        write_access_ok = len(repos) > 0 and all(repo["ok"] for repo in repos)
-
-        codebase_indexing_status = get_project_codebase_indexing_status(group.project)
 
         return Response(
             {
-                "genAIConsent": {
-                    "ok": has_gen_ai_consent,
-                    "reason": None,
-                },
                 "integration": {
                     "ok": integration_check is None,
                     "reason": integration_check,
                 },
-                "githubWriteIntegration": {
-                    "ok": write_access_ok,
-                    "repos": repos,
+                "githubWriteIntegration": write_integration_check,
+                "setupAcknowledgement": {
+                    "orgHasAcknowledged": org_acknowledgement,
+                    "userHasAcknowledged": user_acknowledgement,
                 },
-                "codebaseIndexing": {
-                    "ok": codebase_indexing_status == AutofixCodebaseIndexingStatus.UP_TO_DATE
-                    or codebase_indexing_status == AutofixCodebaseIndexingStatus.INDEXING,
+                "billing": {
+                    "hasAutofixQuota": has_autofix_quota,
                 },
             }
         )

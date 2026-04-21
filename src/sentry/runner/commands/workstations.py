@@ -188,7 +188,7 @@ def _sync_gcloud_workstation_cmd(
 
     def capture_stderr(pipe: TextIO) -> None:
         for line in iter(pipe.readline, ""):
-            nonlocal stderr, proc, silence_stderr
+            nonlocal stderr
             stderr += line
             if not silence_stderr:
                 sys.stdout.write(line)
@@ -321,7 +321,7 @@ def _get_open_port() -> int:
 
 
 @contextmanager
-def gcloud_manager(ctx: click.Context, project: str) -> Generator[None, None, None]:
+def gcloud_manager(ctx: click.Context, project: str) -> Generator[None]:
     """
     Handles call(s) into the `gcloud` binary gracefully.
     """

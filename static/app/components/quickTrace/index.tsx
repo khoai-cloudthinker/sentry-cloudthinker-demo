@@ -1,7 +1,7 @@
 import {Component, Fragment} from 'react';
-import type {Theme} from '@emotion/react';
 import type {Location, LocationDescriptor} from 'history';
 
+import {Tooltip} from 'sentry/components/core/tooltip';
 import DropdownLink from 'sentry/components/dropdownLink';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
 import type {
@@ -13,11 +13,9 @@ import {
   generateTraceTarget,
   isQuickTraceEvent,
 } from 'sentry/components/quickTrace/utils';
-import {Tooltip} from 'sentry/components/tooltip';
 import {backend, frontend, mobile, serverless} from 'sentry/data/platformCategories';
 import {IconFire} from 'sentry/icons';
 import {t, tct, tn} from 'sentry/locale';
-import type {OrganizationSummary} from 'sentry/types';
 import type {Event} from 'sentry/types/event';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {getDocsPlatform} from 'sentry/utils/docs';
@@ -35,6 +33,8 @@ import Projects from 'sentry/utils/projects';
 const FRONTEND_PLATFORMS: string[] = [...frontend, ...mobile];
 const BACKEND_PLATFORMS: string[] = [...backend, ...serverless];
 
+import Link from 'sentry/components/links/link';
+import type {Organization} from 'sentry/types/organization';
 import {generateLinkToEventInTraceView} from 'sentry/utils/discover/urls';
 
 import {
@@ -45,6 +45,7 @@ import {
   ErrorNodeContent,
   EventNode,
   ExternalDropdownLink,
+  type NodeType,
   QuickTraceContainer,
   QuickTraceValue,
   SectionSubtext,
@@ -67,7 +68,7 @@ type QuickTraceProps = Pick<
 > & {
   event: Event;
   location: Location;
-  organization: OrganizationSummary;
+  organization: Organization;
   quickTrace: QuickTraceType;
 };
 
@@ -80,7 +81,7 @@ export default function QuickTrace({
   errorDest,
   transactionDest,
 }: QuickTraceProps) {
-  let parsedQuickTrace;
+  let parsedQuickTrace: any;
   const traceSlug = event.contexts?.trace?.trace_id ?? '';
   const noTrace = <Fragment>{'\u2014'}</Fragment>;
   try {
@@ -288,18 +289,14 @@ export default function QuickTrace({
   return <QuickTraceContainer>{nodes}</QuickTraceContainer>;
 }
 
-function handleNode(key: string, organization: OrganizationSummary) {
+function handleNode(key: string, organization: Organization) {
   trackAnalytics('quick_trace.node.clicked', {
     organization: organization.id,
     node_key: key,
   });
 }
 
-function handleDropdownItem(
-  key: string,
-  organization: OrganizationSummary,
-  extra: boolean
-) {
+function handleDropdownItem(key: string, organization: Organization, extra: boolean) {
   const eventKey = extra
     ? 'quick_trace.dropdown.clicked_extra'
     : 'quick_trace.dropdown.clicked';
@@ -316,7 +313,7 @@ type EventNodeSelectorProps = {
   events: QuickTraceEvent[];
   location: Location;
   nodeKey: keyof typeof TOOLTIP_PREFIX;
-  organization: OrganizationSummary;
+  organization: Organization;
   text: React.ReactNode;
   traceSlug: string;
   transactionDest: TransactionDestination;
@@ -343,7 +340,7 @@ function EventNodeSelector({
     event => event.performance_issues ?? []
   );
 
-  let type: keyof Theme['tag'] = nodeKey === 'current' ? 'black' : 'white';
+  let type: NodeType = nodeKey === 'current' ? 'black' : 'white';
 
   const hasErrors = errors.length > 0 || perfIssues.length > 0;
 
@@ -398,23 +395,20 @@ function EventNodeSelector({
     const hoverText = totalErrors ? (
       t('View the error for this Transaction')
     ) : (
-      <SingleEventHoverText event={events[0]} />
+      <SingleEventHoverText event={events[0]!} />
     );
     const target = errors.length
-      ? generateSingleErrorTarget(errors[0], organization, location, errorDest)
+      ? generateSingleErrorTarget(errors[0]!, organization, location, errorDest)
       : perfIssues.length
-        ? generateSingleErrorTarget(perfIssues[0], organization, location, errorDest)
+        ? generateSingleErrorTarget(perfIssues[0]!, organization, location, errorDest)
         : generateLinkToEventInTraceView({
             traceSlug,
-            eventId: events[0].event_id,
-            projectSlug: events[0].project_slug,
-            timestamp: events[0].timestamp,
+            eventId: events[0]!.event_id,
+            projectSlug: events[0]!.project_slug,
+            timestamp: events[0]!.timestamp,
             location,
-            organization: {
-              slug: organization.slug,
-              features: organization.features,
-            },
-            transactionName: events[0].transaction,
+            organization,
+            transactionName: events[0]!.transaction,
             type: transactionDest,
           });
     return (
@@ -448,7 +442,7 @@ function EventNodeSelector({
         anchorRight={anchor === 'right'}
       >
         {totalErrors > 0 && (
-          <DropdownMenuHeader first>
+          <DropdownMenuHeader first header>
             {tn('Related Issue', 'Related Issues', totalErrors)}
           </DropdownMenuHeader>
         )}
@@ -473,7 +467,7 @@ function EventNodeSelector({
           );
         })}
         {events.length > 0 && (
-          <DropdownMenuHeader first={errors.length === 0}>
+          <DropdownMenuHeader first={errors.length === 0} header>
             {tn('Transaction', 'Transactions', events.length)}
           </DropdownMenuHeader>
         )}
@@ -484,10 +478,7 @@ function EventNodeSelector({
             projectSlug: event.project_slug,
             eventId: event.event_id,
             location,
-            organization: {
-              slug: organization.slug,
-              features: organization.features,
-            },
+            organization,
             type: transactionDest,
             transactionName: event.transaction,
           });
@@ -510,7 +501,7 @@ function EventNodeSelector({
         })}
         {(errors.length > numEvents || events.length > numEvents) && (
           <DropdownItem
-            to={generateTraceTarget(currentEvent, organization)}
+            to={generateTraceTarget(currentEvent, organization, location)}
             allowDefaultEvent
             onSelect={() => handleDropdownItem(nodeKey, organization, true)}
           >
@@ -525,7 +516,7 @@ function EventNodeSelector({
 type DropdownNodeProps = {
   anchor: 'left' | 'right';
   event: TraceError | QuickTraceEvent | TracePerformanceIssue;
-  organization: OrganizationSummary;
+  organization: Organization;
   allowDefaultEvent?: boolean;
   onSelect?: (eventKey: any) => void;
   subtext?: string;
@@ -585,21 +576,28 @@ type EventNodeProps = {
   text: React.ReactNode;
   onClick?: (eventKey: any) => void;
   to?: LocationDescriptor;
-  type?: keyof Theme['tag'];
+  type?: NodeType;
 };
 
-function StyledEventNode({text, hoverText, to, onClick, type = 'white'}: EventNodeProps) {
+function StyledEventNode(props: EventNodeProps) {
+  const eventNodeProps = {
+    type: props.type ?? 'white',
+    onClick: props.onClick,
+  };
+
   return (
-    <Tooltip position="top" containerDisplayMode="inline-flex" title={hoverText}>
-      <EventNode
-        data-test-id="event-node"
-        type={type}
-        icon={null}
-        to={to}
-        onClick={onClick}
-      >
-        {text}
-      </EventNode>
+    <Tooltip position="top" containerDisplayMode="inline-flex" title={props.hoverText}>
+      {props.to ? (
+        <Link to={props.to}>
+          <EventNode data-test-id="event-node" {...eventNodeProps}>
+            {props.text}
+          </EventNode>
+        </Link>
+      ) : (
+        <EventNode data-test-id="event-node" {...eventNodeProps}>
+          {props.text}
+        </EventNode>
+      )}
     </Tooltip>
   );
 }
@@ -622,7 +620,7 @@ function readHideMissingServiceState() {
     return false;
   }
   const expires = parseInt(value, 10);
-  const now = new Date().getTime();
+  const now = Date.now();
   return expires > now;
 }
 
@@ -633,7 +631,7 @@ class MissingServiceNode extends Component<MissingServiceProps, MissingServiceSt
 
   dismissMissingService = () => {
     const {organization, platform} = this.props;
-    const now = new Date().getTime();
+    const now = Date.now();
     localStorage.setItem(
       HIDE_MISSING_SERVICE_KEY,
       (now + HIDE_MISSING_EXPIRES).toString()
@@ -663,8 +661,8 @@ class MissingServiceNode extends Component<MissingServiceProps, MissingServiceSt
     const docPlatform = getDocsPlatform(platform, true);
     const docsHref =
       docPlatform === null || docPlatform === 'javascript'
-        ? 'https://docs.sentry.io/platforms/javascript/performance/connect-services/'
-        : `https://docs.sentry.io/platforms/${docPlatform}/performance/connect-services`;
+        ? 'https://docs.sentry.io/platforms/javascript/tracing/trace-propagation/'
+        : `https://docs.sentry.io/platforms/${docPlatform}/tracing/trace-propagation/`;
     return (
       <Fragment>
         {connectorSide === 'left' && <TraceConnector dashed />}

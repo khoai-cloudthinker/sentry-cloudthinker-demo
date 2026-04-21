@@ -1,34 +1,29 @@
 import {useCallback, useEffect, useState} from 'react';
-import type {RouteComponentProps} from 'react-router';
 import styled from '@emotion/styled';
 
 import {addErrorMessage} from 'sentry/actionCreators/indicator';
 import {fetchOrganizations} from 'sentry/actionCreators/organizations';
 import {installSentryApp} from 'sentry/actionCreators/sentryAppInstallations';
-import {Alert} from 'sentry/components/alert';
-import OrganizationAvatar from 'sentry/components/avatar/organizationAvatar';
-import SelectControl from 'sentry/components/forms/controls/selectControl';
+import {Alert} from 'sentry/components/core/alert';
+import {OrganizationAvatar} from 'sentry/components/core/avatar/organizationAvatar';
+import {Select} from 'sentry/components/core/select';
 import FieldGroup from 'sentry/components/forms/fieldGroup';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
 import SentryAppDetailsModal from 'sentry/components/modals/sentryAppDetailsModal';
 import NarrowLayout from 'sentry/components/narrowLayout';
 import {t, tct} from 'sentry/locale';
 import ConfigStore from 'sentry/stores/configStore';
-import type {
-  Organization,
-  OrganizationSummary,
-  SentryApp,
-  SentryAppInstallation,
-} from 'sentry/types';
+import type {SentryApp, SentryAppInstallation} from 'sentry/types/integrations';
+import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import type {Organization, OrganizationSummary} from 'sentry/types/organization';
 import {generateOrgSlugUrl} from 'sentry/utils';
 import {trackIntegrationAnalytics} from 'sentry/utils/integrationUtil';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import {addQueryParamsToExistingUrl} from 'sentry/utils/queryString';
 import useApi from 'sentry/utils/useApi';
+import {OrganizationContext} from 'sentry/views/organizationContext';
 
-import {OrganizationContext} from '../organizationContext';
-
-type Props = RouteComponentProps<{sentryAppSlug: string}, {}>;
+type Props = RouteComponentProps<{sentryAppSlug: string}>;
 
 // Page Layout
 export default function SentryAppExternalInstallation(props: Props) {
@@ -50,12 +45,12 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
   // The selected organization's slug. Should be removed as we have the selected organization as well.
   const [selectedOrgSlug, setSelectedOrgSlug] = useState<string>();
 
-  const [organizations, setOrganizations] = useState<Array<OrganizationSummary>>([]);
+  const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
   const [orgsLoading, setOrgsLoading] = useState<boolean>(true);
   const [isInstalled, setIsInstalled] = useState<boolean>();
 
   // Load data on mount.
-  const {data: sentryApp, isLoading: sentryAppLoading} = useApiQuery<SentryApp>(
+  const {data: sentryApp, isPending: sentryAppLoading} = useApiQuery<SentryApp>(
     [`/sentry-apps/${params.sentryAppSlug}/`],
     {
       staleTime: 0,
@@ -94,7 +89,11 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
       try {
         const [org, installations]: [Organization, SentryAppInstallation[]] =
           await Promise.all([
-            api.requestPromise(`/organizations/${orgSlug}/`),
+            api.requestPromise(`/organizations/${orgSlug}/`, {
+              query: {
+                include_feature_flags: 1,
+              },
+            }),
             api.requestPromise(`/organizations/${orgSlug}/sentry-app-installations/`),
           ]);
         const installed = installations
@@ -125,7 +124,7 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
     }
     if (organizations.length === 1) {
       // auto select the org if there is only one
-      onSelectOrg(organizations[0].slug);
+      onSelectOrg(organizations[0]!.slug);
     }
 
     // now check the subomdain and use that org slug if it exists
@@ -151,7 +150,7 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
     [isInstalled, selectedOrgSlug, sentryApp]
   );
 
-  const onInstall = useCallback(async (): Promise<any | undefined> => {
+  const onInstall = useCallback(async (): Promise<undefined | void> => {
     if (!organization || !sentryApp) {
       return undefined;
     }
@@ -176,16 +175,20 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
     }
 
     if (sentryApp.redirectUrl) {
-      const queryParams = {
+      const queryParams: Record<string, string | undefined> = {
         installationId: install.uuid,
         code: install.code,
         orgSlug: organization.slug,
       };
+      const state = props.location.query.state;
+      if (state) {
+        queryParams.state = state;
+      }
       const redirectUrl = addQueryParamsToExistingUrl(sentryApp.redirectUrl, queryParams);
       return window.location.assign(redirectUrl);
     }
     return onClose();
-  }, [api, organization, sentryApp, onClose]);
+  }, [api, organization, sentryApp, onClose, props.location.query.state]);
 
   if (sentryAppLoading || orgsLoading || !sentryApp) {
     return <LoadingIndicator />;
@@ -212,7 +215,7 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
         sentryApp={sentryApp}
       />
       {organization && (
-        <OrganizationContext.Provider value={organization}>
+        <OrganizationContext value={organization}>
           <SentryAppDetailsModal
             sentryApp={sentryApp}
             organization={organization}
@@ -220,7 +223,7 @@ function SentryAppExternalInstallationContent({params, ...props}: Props) {
             closeModal={onClose}
             isInstalled={disableInstall()}
           />
-        </OrganizationContext.Provider>
+        </OrganizationContext>
       )}
     </div>
   );
@@ -241,28 +244,32 @@ function CheckAndRenderError({
 }: CheckAndRenderProps) {
   if (selectedOrgSlug && organization && !hasAccess(organization)) {
     return (
-      <Alert type="error" showIcon>
-        <p>
-          {tct(
-            `You do not have permission to install integrations in
+      <Alert.Container>
+        <Alert type="error" showIcon>
+          <p>
+            {tct(
+              `You do not have permission to install integrations in
         [organization]. Ask an organization owner or manager to
         visit this page to finish installing this integration.`,
-            {organization: <strong>{organization.slug}</strong>}
-          )}
-        </p>
-        <InstallLink>{generateOrgSlugUrl(selectedOrgSlug)}</InstallLink>
-      </Alert>
+              {organization: <strong>{organization.slug}</strong>}
+            )}
+          </p>
+          <InstallLink>{generateOrgSlugUrl(selectedOrgSlug)}</InstallLink>
+        </Alert>
+      </Alert.Container>
     );
   }
 
   if (isInstalled && organization && sentryApp) {
     return (
-      <Alert type="error" showIcon>
-        {tct('Integration [sentryAppName] already installed for [organization]', {
-          organization: <strong>{organization.name}</strong>,
-          sentryAppName: <strong>{sentryApp.name}</strong>,
-        })}
-      </Alert>
+      <Alert.Container>
+        <Alert type="error" showIcon>
+          {tct('Integration [sentryAppName] already installed for [organization]', {
+            organization: <strong>{organization.name}</strong>,
+            sentryAppName: <strong>{sentryApp.name}</strong>,
+          })}
+        </Alert>
+      </Alert.Container>
     );
   }
 
@@ -270,15 +277,17 @@ function CheckAndRenderError({
     // use the slug of the owner if we have it, otherwise use 'another organization'
     const ownerSlug = sentryApp?.owner?.slug ?? 'another organization';
     return (
-      <Alert type="error" showIcon>
-        {tct(
-          'Integration [sentryAppName] is an unpublished integration for [otherOrg]. An unpublished integration can only be installed on the organization which created it.',
-          {
-            sentryAppName: <strong>{sentryApp.name}</strong>,
-            otherOrg: <strong>{ownerSlug}</strong>,
-          }
-        )}
-      </Alert>
+      <Alert.Container>
+        <Alert type="error" showIcon>
+          {tct(
+            'Integration [sentryAppName] is an unpublished integration for [otherOrg]. An unpublished integration can only be installed on the organization which created it.',
+            {
+              sentryAppName: <strong>{sentryApp.name}</strong>,
+              otherOrg: <strong>{ownerSlug}</strong>,
+            }
+          )}
+        </Alert>
+      </Alert.Container>
     );
   }
 
@@ -286,11 +295,11 @@ function CheckAndRenderError({
 }
 
 type SingleOrgProps = {
-  organizations: Array<OrganizationSummary>;
+  organizations: OrganizationSummary[];
   sentryApp: SentryApp;
 };
 function SingleOrgView({organizations, sentryApp}: SingleOrgProps) {
-  const organizationName = organizations[0].name;
+  const organizationName = organizations[0]!.name;
   return (
     <div>
       <p>
@@ -307,7 +316,7 @@ type SelectOrgCallback = (slug: string) => void;
 
 type MultiOrgProps = {
   onSelectOrg: SelectOrgCallback;
-  organizations: Array<OrganizationSummary>;
+  organizations: OrganizationSummary[];
   selectedOrgSlug: string | undefined;
   sentryApp: SentryApp;
 };
@@ -329,15 +338,13 @@ function MultiOrgView({
         )}
       </p>
       <FieldGroup label={t('Organization')} inline={false} stacked required>
-        {() => (
-          <SelectControl
-            onChange={({value}) => onSelectOrg(value)}
-            value={selectedOrgSlug}
-            placeholder={t('Select an organization')}
-            options={getOrganizationOptions(organizations)}
-            data-test-id="org-select"
-          />
-        )}
+        <Select
+          onChange={({value}: any) => onSelectOrg(value)}
+          value={selectedOrgSlug}
+          placeholder={t('Select an organization')}
+          options={getOrganizationOptions(organizations)}
+          data-test-id="org-select"
+        />
       </FieldGroup>
     </div>
   );
@@ -345,11 +352,11 @@ function MultiOrgView({
 
 const hasAccess = (org: Organization) => org.access.includes('org:integrations');
 
-function isSingleOrg(organizations: Array<OrganizationSummary>): boolean {
+function isSingleOrg(organizations: OrganizationSummary[]): boolean {
   return organizations.length === 1;
 }
 
-function getOrganizationOptions(organizations: Array<OrganizationSummary>) {
+function getOrganizationOptions(organizations: OrganizationSummary[]) {
   return organizations.map(org => ({
     value: org.slug,
     label: (

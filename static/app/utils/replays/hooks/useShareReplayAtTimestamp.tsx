@@ -2,17 +2,18 @@ import {useCallback, useState} from 'react';
 import styled from '@emotion/styled';
 
 import {openModal} from 'sentry/actionCreators/modal';
+import {Input} from 'sentry/components/core/input';
 import RadioGroup from 'sentry/components/forms/controls/radioGroup';
-import Input from 'sentry/components/input';
 import {useReplayContext} from 'sentry/components/replays/replayContext';
 import TextCopyInput from 'sentry/components/textCopyInput';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import {formatSecondsToClock, parseClockToSeconds} from 'sentry/utils/formatters';
+import {formatSecondsToClock} from 'sentry/utils/duration/formatSecondsToClock';
+import {parseClockToSeconds} from 'sentry/utils/duration/parseClockToSeconds';
 import getRouteStringFromRoutes from 'sentry/utils/getRouteStringFromRoutes';
 import {useRoutes} from 'sentry/utils/useRoutes';
 
-function ShareModal({currentTimeSec, Header, Body}) {
+function ShareModal({currentTimeSec, Header, Body}: any) {
   const routes = useRoutes();
   const [customSeconds, setSeconds] = useState(currentTimeSec);
   const [shareMode, setShareMode] = useState<'current' | 'user'>('current');
@@ -34,8 +35,8 @@ function ShareModal({currentTimeSec, Header, Body}) {
 
   return (
     <div>
-      <Header>
-        <h3>Share Replay</h3>
+      <Header closeButton>
+        <h3>{t('Share Replay')}</h3>
       </Header>
       <Body>
         <StyledTextCopyInput aria-label={t('Deeplink to current timestamp')} size="sm">
@@ -46,7 +47,7 @@ function ShareModal({currentTimeSec, Header, Body}) {
           <RadioGroup
             value={shareMode}
             choices={[
-              ['current', 'Share at current timestamp'],
+              ['current', t('Share at current timestamp')],
               [
                 'user',
                 <InputRow key="user">

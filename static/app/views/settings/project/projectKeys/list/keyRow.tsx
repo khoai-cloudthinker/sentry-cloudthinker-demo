@@ -1,9 +1,9 @@
-import type {RouteComponentProps} from 'react-router';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
 import ClippedBox from 'sentry/components/clippedBox';
 import Confirm from 'sentry/components/confirm';
+import {Button} from 'sentry/components/core/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import Link from 'sentry/components/links/link';
 import Panel from 'sentry/components/panels/panel';
 import PanelBody from 'sentry/components/panels/panelBody';
@@ -11,6 +11,7 @@ import PanelHeader from 'sentry/components/panels/panelHeader';
 import {IconDelete} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
+import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
 import type {Project, ProjectKey} from 'sentry/types/project';
 import recreateRoute from 'sentry/utils/recreateRoute';
 import {LoaderScript} from 'sentry/views/settings/project/projectKeys/list/loaderScript';
@@ -24,7 +25,7 @@ type Props = {
   orgId: string;
   project: Project;
   projectId: string;
-} & Pick<RouteComponentProps<{}, {}>, 'routes' | 'location' | 'params'>;
+} & Pick<RouteComponentProps, 'routes' | 'location' | 'params'>;
 
 function KeyRow({
   data,
@@ -57,9 +58,9 @@ function KeyRow({
           )}
         </Title>
         <Controls>
-          <Button to={editUrl} size="xs">
+          <LinkButton to={editUrl} size="xs">
             {t('Configure')}
-          </Button>
+          </LinkButton>
           <Confirm
             disabled={!hasWriteAccess}
             onConfirm={data.isActive ? handleDisable : handleEnable}

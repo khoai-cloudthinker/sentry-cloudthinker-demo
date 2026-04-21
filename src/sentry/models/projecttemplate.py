@@ -1,11 +1,18 @@
 from django.db import models
 
 from sentry.backup.scopes import RelocationScope
-from sentry.db.models import DefaultFieldsModel, FlexibleForeignKey, region_silo_model, sane_repr
+from sentry.db.models import (
+    DefaultFieldsModelExisting,
+    FlexibleForeignKey,
+    region_silo_model,
+    sane_repr,
+)
+
+__all__ = ("ProjectTemplate",)
 
 
 @region_silo_model
-class ProjectTemplate(DefaultFieldsModel):
+class ProjectTemplate(DefaultFieldsModelExisting):
     """
     Identifies a project template that can be used to create new projects.
 
@@ -28,3 +35,6 @@ class ProjectTemplate(DefaultFieldsModel):
         ]
 
     __repr__ = sane_repr("name", "organization_id")
+
+    def get_audit_log_data(self):
+        return {"name": self.name, "organization_id": self.organization_id}

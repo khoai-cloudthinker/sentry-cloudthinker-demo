@@ -4,7 +4,7 @@ import type {Client} from 'sentry/api';
 import EmptyStateWarning from 'sentry/components/emptyStateWarning';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
 import Placeholder from 'sentry/components/placeholder';
-import {DEFAULT_QUERY, NEW_DEFAULT_QUERY} from 'sentry/constants';
+import {DEFAULT_QUERY} from 'sentry/constants';
 import {t} from 'sentry/locale';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
@@ -13,12 +13,9 @@ import {FOR_REVIEW_QUERIES} from 'sentry/views/issueList/utils';
 
 import NoUnresolvedIssues from './noUnresolvedIssues';
 
-const updatedEmptyStatePlatforms = [
-  'python-django',
-  'node',
-  'javascript-nextjs',
-  'android',
-];
+const WaitingForEvents = lazy(() => import('sentry/components/waitingForEvents'));
+const UpdatedEmptyState = lazy(() => import('sentry/components/updatedEmptyState'));
+
 type Props = {
   api: Client;
   groupIds: string[];
@@ -68,7 +65,7 @@ class NoGroupsHandler extends Component<Props, State> {
    *
    * This is something to revisit if we refactor API client
    */
-  private _isMounted: boolean = false;
+  private _isMounted = false;
 
   async fetchSentFirstEvent() {
     this.setState({
@@ -133,13 +130,37 @@ class NoGroupsHandler extends Component<Props, State> {
     const project = projects && projects.length > 0 ? projects[0] : undefined;
     const sampleIssueId = groupIds.length > 0 ? groupIds[0] : undefined;
 
-    const hasUpdatedEmptyState =
-      organization.features.includes('issue-stream-empty-state') &&
-      project?.platform &&
-      updatedEmptyStatePlatforms.includes(project.platform);
+    const updatedEmptyStatePlatforms = [
+      'python-django',
+      'node',
+      'javascript-nextjs',
+      'android',
+      'apple-ios',
+      'dotnet',
+      'dotnet-aspnetcore',
+      'flutter',
+      'go',
+      'java',
+      'java-spring-boot',
+      'javascript',
+      'javascript-angular',
+      'javascript-react',
+      'javascript-vue',
+      'node-express',
+      'node-nestjs',
+      'php',
+      'php-laravel',
+      'python',
+      'python-fastapi',
+      'python-flask',
+      'react-native',
+      'ruby',
+      'ruby-rails',
+      'unity',
+    ];
 
-    const WaitingForEvents = lazy(() => import('sentry/components/waitingForEvents'));
-    const UpdatedEmptyState = lazy(() => import('sentry/components/updatedEmptyState'));
+    const hasUpdatedEmptyState =
+      project?.platform && updatedEmptyStatePlatforms.includes(project.platform);
 
     return (
       <Suspense fallback={<Placeholder height="260px" />}>
@@ -177,7 +198,7 @@ class NoGroupsHandler extends Component<Props, State> {
     if (!sentFirstEvent) {
       return this.renderAwaitingEvents(firstEventProjects);
     }
-    if (query === DEFAULT_QUERY || query === NEW_DEFAULT_QUERY) {
+    if (query === DEFAULT_QUERY) {
       return (
         <NoUnresolvedIssues
           title={t("We couldn't find any issues that matched your filters.")}

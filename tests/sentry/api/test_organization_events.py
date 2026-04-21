@@ -3,6 +3,7 @@ from unittest import mock
 from django.http import HttpRequest
 from django.test import override_settings
 from django.urls import reverse
+from rest_framework.exceptions import ErrorDetail
 from rest_framework.request import Request
 
 from sentry.api.endpoints.organization_events import (
@@ -14,7 +15,7 @@ from sentry.api.endpoints.organization_events import (
 from sentry.search.events import constants
 from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers import Feature, override_options, with_feature
-from sentry.testutils.helpers.datetime import before_now, freeze_time, iso_format
+from sentry.testutils.helpers.datetime import before_now, freeze_time
 from sentry.types.ratelimit import RateLimit, RateLimitCategory
 from sentry.utils.snuba import QueryExecutionError, QueryIllegalTypeOfArgument, RateLimitExceeded
 
@@ -28,7 +29,7 @@ class OrganizationEventsEndpointTest(APITestCase):
     def setUp(self):
         super().setUp()
         self.ten_mins_ago = before_now(minutes=10)
-        self.ten_mins_ago_iso = iso_format(self.ten_mins_ago)
+        self.ten_mins_ago_iso = self.ten_mins_ago.isoformat()
         self.features = {}
 
     def client_get(self, *args, **kwargs):
@@ -74,6 +75,44 @@ class OrganizationEventsEndpointTest(APITestCase):
         assert response.status_code == 200, response.content
         assert len(response.data["data"]) == 1
         assert response.data["data"][0]["project.name"] == self.project.slug
+
+    def test_multiple_projects_open_membership(self):
+        assert bool(self.organization.flags.allow_joinleave)
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+            },
+            project_id=self.project.id,
+        )
+        project2 = self.create_project()
+        self.store_event(
+            data={
+                "event_id": "b" * 32,
+                "timestamp": self.ten_mins_ago_iso,
+            },
+            project_id=project2.id,
+        )
+        response = self.do_request(
+            {"field": ["project"], "project": -1, "referrer": "api.issues.issue_events"}
+        )
+        assert response.status_code == 200, response.content
+        assert len(response.data["data"]) == 2
+
+        # The test will now not work since the membership is closed
+        self.organization.flags.allow_joinleave = False
+        self.organization.save()
+        assert bool(self.organization.flags.allow_joinleave) is False
+        response = self.do_request(
+            {"field": ["project"], "project": -1, "referrer": "api.issues.issue_events"}
+        )
+
+        assert response.status_code == 400, response.content
+        assert response.data == {
+            "detail": ErrorDetail(
+                string="You cannot view events from multiple projects.", code="parse_error"
+            )
+        }
 
     @mock.patch("sentry.snuba.discover.query")
     def test_api_token_referrer(self, mock):
@@ -127,7 +166,7 @@ class OrganizationEventsEndpointTest(APITestCase):
         _, kwargs = mock.call_args
         self.assertEqual(kwargs["referrer"], self.referrer)
 
-    @mock.patch("sentry.search.events.builder.discover.raw_snql_query")
+    @mock.patch("sentry.search.events.builder.base.raw_snql_query")
     def test_handling_snuba_errors(self, mock_snql_query):
         self.create_project()
 
@@ -135,8 +174,8 @@ class OrganizationEventsEndpointTest(APITestCase):
 
         query = {"field": ["id", "timestamp"], "orderby": ["-timestamp", "-id"]}
         response = self.do_request(query)
-        assert response.status_code == 400, response.content
-        assert response.data["detail"] == constants.TIMEOUT_ERROR_MESSAGE
+        assert response.status_code == 429, response.content
+        assert response.data["detail"] == constants.RATE_LIMIT_ERROR_MESSAGE
 
         mock_snql_query.side_effect = QueryExecutionError("test")
 

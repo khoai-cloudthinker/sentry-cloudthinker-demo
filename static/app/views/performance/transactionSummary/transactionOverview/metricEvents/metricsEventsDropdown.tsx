@@ -1,7 +1,7 @@
 import type {ReactNode} from 'react';
 
 import Feature from 'sentry/components/acl/feature';
-import {CompactSelect} from 'sentry/components/compactSelect';
+import {CompactSelect} from 'sentry/components/core/compactSelect';
 import {t} from 'sentry/locale';
 import type {MetricsEnhancedSettingContext} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import {
@@ -60,7 +60,7 @@ function InnerDropdown() {
   const options = getOptions(mepSetting);
 
   const currentOption =
-    options.find(({value}) => value === mepSetting.metricSettingState) || options[0];
+    options.find(({value}) => value === mepSetting.metricSettingState) || options[0]!;
 
   return (
     <CompactSelect

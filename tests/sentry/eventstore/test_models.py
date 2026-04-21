@@ -8,23 +8,21 @@ from sentry.db.models.fields.node import NodeData, NodeIntegrityFailure
 from sentry.eventstore.models import Event, GroupEvent
 from sentry.grouping.api import GroupingConfig, get_grouping_variants_for_event
 from sentry.grouping.enhancer import Enhancements
-from sentry.grouping.result import CalculatedHashes
 from sentry.grouping.utils import hash_from_values
 from sentry.grouping.variants import ComponentVariant
 from sentry.interfaces.user import User
 from sentry.issues.issue_occurrence import IssueOccurrence
 from sentry.models.environment import Environment
+from sentry.projectoptions.defaults import DEFAULT_GROUPING_CONFIG
 from sentry.snuba.dataset import Dataset
 from sentry.testutils.cases import PerformanceIssueTestCase, TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.pytest.fixtures import django_db_all
 from sentry.testutils.skips import requires_snuba
 from sentry.utils import snuba
 from tests.sentry.issues.test_utils import OccurrenceTestMixin
 
 pytestmark = [requires_snuba]
-
-NEWSTYLE_GROUPING_CONFIG = "newstyle:2023-01-11"
 
 
 class EventTest(TestCase, PerformanceIssueTestCase):
@@ -188,7 +186,7 @@ class EventTest(TestCase, PerformanceIssueTestCase):
         assert event.ip_address is None
 
     def test_issueless_event(self):
-        min_ago = iso_format(before_now(minutes=1))
+        min_ago = before_now(minutes=1).isoformat()
 
         event = self.store_event(
             data={
@@ -213,7 +211,8 @@ class EventTest(TestCase, PerformanceIssueTestCase):
                 "message": "Hello World!",
                 "tags": {"logger": "foobar", "site": "foo", "server_name": "bar"},
                 "user": {"id": "test", "email": "test@test.com"},
-                "timestamp": iso_format(before_now(seconds=1)),
+                # snuba does not store subsecond data
+                "timestamp": before_now(seconds=1).replace(microsecond=0).isoformat(),
             },
             project_id=self.project.id,
         )
@@ -287,8 +286,9 @@ class EventTest(TestCase, PerformanceIssueTestCase):
                 "message": "Foo bar",
                 "culprit": "app/components/events/eventEntries in map",
                 "type": "transaction",
-                "timestamp": iso_format(before_now(minutes=1)),
-                "start_timestamp": iso_format(before_now(minutes=1, seconds=5)),
+                # snuba does not store sub-second data
+                "timestamp": before_now(minutes=1).replace(microsecond=0).isoformat(),
+                "start_timestamp": before_now(minutes=1, seconds=5).isoformat(),
                 "contexts": {"trace": {"trace_id": "b" * 32, "span_id": "c" * 16, "op": ""}},
             },
             project_id=self.project.id,
@@ -369,15 +369,15 @@ class EventTest(TestCase, PerformanceIssueTestCase):
             },
         }
 
-        enhancement = Enhancements.from_config_string(
+        enhancements = Enhancements.from_rules_text(
             """
             function:foo category=foo_like
             category:foo_like -group
             """,
         )
         grouping_config: GroupingConfig = {
-            "enhancements": enhancement.dumps(),
-            "id": "mobile:2021-02-12",
+            "enhancements": enhancements.base64_string,
+            "id": DEFAULT_GROUPING_CONFIG,
         }
 
         event1 = Event(
@@ -395,9 +395,9 @@ class EventTest(TestCase, PerformanceIssueTestCase):
         event2.interfaces  # Populate cache
         variants2 = event2.get_grouping_variants(grouping_config, normalize_stacktraces=True)
 
-        assert sorted(v.as_dict()["hash"] for v in variants1.values()) == sorted(
-            v.as_dict()["hash"] for v in variants2.values()
-        )
+        assert variants1["app"].as_dict()["hash"] is None
+        assert variants2["app"].as_dict()["hash"] is None
+        assert variants1["system"].as_dict()["hash"] == variants2["system"].as_dict()["hash"]
 
     def test_get_hashes_pulls_existing_hashes(self):
         hashes = ["04e89719410791836f0a0bbf03bf0d2e"]
@@ -410,29 +410,31 @@ class EventTest(TestCase, PerformanceIssueTestCase):
             project_id=self.project.id,
         )
 
-        assert event.get_hashes() == CalculatedHashes(hashes, [], [], None)
+        assert event.get_hashes() == hashes
 
     def test_get_hashes_gets_hashes_and_variants_if_none_on_event(self):
-        self.project.update_option("sentry:grouping_config", NEWSTYLE_GROUPING_CONFIG)
+        self.project.update_option("sentry:grouping_config", DEFAULT_GROUPING_CONFIG)
         event = Event(
             event_id="11212012123120120415201309082013",
             data={"message": "Dogs are great!"},
             project_id=self.project.id,
         )
 
-        calculated_hashes = event.get_hashes()
+        hashes = event.get_hashes()
         expected_hash_values = [hash_from_values(["Dogs are great!"])]
         expected_variants = get_grouping_variants_for_event(event)
 
-        assert calculated_hashes.hashes == expected_hash_values
-        assert calculated_hashes.variants == expected_variants
+        variants = event.get_grouping_variants()
+
+        assert hashes == expected_hash_values
+        assert variants == expected_variants
 
         # Since the `variants` dictionaries are equal, it suffices to only check the values in one
-        assert "default" in calculated_hashes.variants
-        default_variant = calculated_hashes.variants["default"]
+        assert "default" in variants
+        default_variant = variants["default"]
 
         assert isinstance(default_variant, ComponentVariant)
-        assert default_variant.config.id == NEWSTYLE_GROUPING_CONFIG
+        assert default_variant.config.id == DEFAULT_GROUPING_CONFIG
         assert default_variant.component.id == "default"
         assert len(default_variant.component.values) == 1
         assert default_variant.component.values[0].id == "message"
@@ -596,7 +598,7 @@ class GroupEventOccurrenceTest(TestCase, OccurrenceTestMixin):
             group_event.occurrence
             assert fetch_mock.call_count == 1
             # Call count should increase if we do it a second time
-            group_event.occurrence = None
+            group_event._occurrence = None
             assert group_event.occurrence == occurrence
             assert fetch_mock.call_count == 2
 
@@ -644,7 +646,7 @@ class EventNodeStoreTest(TestCase):
         e2 = Event(project_id=1, event_id="mno", data=None)
         e2_node_id = e2.data.id
         assert e2.data.data == {}  # NodeData returns {} by default
-        eventstore.backend.bind_nodes([e2], "data")
+        eventstore.backend.bind_nodes([e2])
         assert e2.data.data == {}
         e2_body = nodestore.backend.get(e2_node_id)
         assert e2_body is None
@@ -655,7 +657,7 @@ class EventNodeStoreTest(TestCase):
         invalid_event = self.store_event(
             data={
                 "event_id": "a" * 32,
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
                 "fingerprint": ["group-1"],
             },
             project_id=project1.id,
@@ -663,7 +665,7 @@ class EventNodeStoreTest(TestCase):
         event = self.store_event(
             data={
                 "event_id": "b" * 32,
-                "timestamp": iso_format(before_now(minutes=1)),
+                "timestamp": before_now(minutes=1).isoformat(),
                 "fingerprint": ["group-2"],
             },
             project_id=project2.id,

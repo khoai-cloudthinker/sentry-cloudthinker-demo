@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from functools import cached_property
 from time import time
 from typing import Any
 from unittest.mock import patch
@@ -8,7 +7,7 @@ from unittest.mock import patch
 import orjson
 import pytest
 import responses
-from django.test import RequestFactory, override_settings
+from django.test import override_settings
 from responses import matchers
 
 from fixtures.vsts import (
@@ -18,19 +17,24 @@ from fixtures.vsts import (
     WORK_ITEM_STATES,
 )
 from sentry.integrations.mixins import ResolveSyncAction
+from sentry.integrations.models.external_issue import ExternalIssue
+from sentry.integrations.models.integration_external_project import IntegrationExternalProject
+from sentry.integrations.services.integration import integration_service
 from sentry.integrations.vsts.integration import VstsIntegration
-from sentry.models.identity import Identity
-from sentry.models.integrations.external_issue import ExternalIssue
-from sentry.models.integrations.integration_external_project import IntegrationExternalProject
-from sentry.services.hybrid_cloud.integration import integration_service
-from sentry.services.hybrid_cloud.user.service import user_service
-from sentry.shared_integrations.exceptions import IntegrationError
+from sentry.shared_integrations.exceptions import (
+    ApiError,
+    ApiUnauthorized,
+    IntegrationError,
+    IntegrationFormError,
+)
 from sentry.silo.base import SiloMode
 from sentry.silo.util import PROXY_PATH
 from sentry.testutils.cases import TestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.silo import assume_test_silo_mode, region_silo_test
 from sentry.testutils.skips import requires_snuba
+from sentry.users.models.identity import Identity
+from sentry.users.services.user.service import user_service
 
 pytestmark = [requires_snuba]
 
@@ -71,10 +75,6 @@ def assert_response_calls(expected_region_response, expected_non_region_response
 
 
 class VstsIssueBase(TestCase):
-    @cached_property
-    def request(self):
-        return RequestFactory()
-
     def setUp(self):
         with assume_test_silo_mode(SiloMode.CONTROL):
             model = self.create_provider_integration(
@@ -197,6 +197,68 @@ class VstsIssueSyncTest(VstsIssueBase):
             {"op": "add", "path": "/fields/System.Description", "value": "<p>Fix this.</p>\n"},
             {"op": "add", "path": "/fields/System.History", "value": "<p>Fix this.</p>\n"},
         ]
+
+    @patch(
+        "sentry.integrations.vsts.client.VstsApiClient.create_work_item",
+        side_effect=ApiError(
+            "Error Communicating with Azure DevOps (HTTP 400): TF401320: Rule Error for field xxx. Error code: Required, HasValues, LimitedToValues, AllowsOldValue, InvalidEmpty."
+        ),
+    )
+    @responses.activate
+    def test_create_issue_integration_form_error(self, create_work_item):
+        form_data = {
+            "title": "Hello",
+            "description": "Fix this.",
+            "project": "0987654321",
+            "work_item_type": "Microsoft.VSTS.WorkItemTypes.Task",
+        }
+        with pytest.raises(IntegrationFormError):
+            self.integration.create_issue(form_data)
+
+    @responses.activate
+    def test_create_issue_title_too_long(self):
+        responses.add(
+            responses.PATCH,
+            "https://fabrikam-fiber-inc.visualstudio.com/0987654321/_apis/wit/workitems/$Microsoft.VSTS.WorkItemTypes.Task",
+            body=WORK_ITEM_RESPONSE,
+            content_type="application/json",
+        )
+
+        long_title = "A" * 200  # Title longer than VSTS's 128 character limit
+        expected_title = "A" * 125 + "..."
+
+        form_data = {
+            "title": long_title,
+            "description": "Fix this.",
+            "project": "0987654321",
+            "work_item_type": "Microsoft.VSTS.WorkItemTypes.Task",
+        }
+        assert self.integration.create_issue(form_data) == {
+            "key": self.issue_id,
+            "description": "Fix this.",
+            "title": expected_title,
+            "metadata": {"display_name": "Fabrikam-Fiber-Git#309"},
+        }
+        request = responses.calls[-1].request
+        assert request.headers["Content-Type"] == "application/json-patch+json"
+        payload = orjson.loads(request.body)
+        assert payload == [
+            {"op": "add", "path": "/fields/System.Title", "value": expected_title},
+            # Adds both a comment and a description.
+            # See method for details.
+            {"op": "add", "path": "/fields/System.Description", "value": "<p>Fix this.</p>\n"},
+            {"op": "add", "path": "/fields/System.History", "value": "<p>Fix this.</p>\n"},
+        ]
+
+    @responses.activate
+    def test_create_issue_failure(self):
+        form_data = {
+            "title": "rip",
+            "description": "Goodnight, sweet prince",
+        }
+
+        with pytest.raises(IntegrationFormError):
+            self.integration.create_issue(form_data)
 
     @responses.activate
     def test_get_issue(self):
@@ -381,6 +443,34 @@ class VstsIssueSyncTest(VstsIssueBase):
         ]
         assert responses.calls[2].response.status_code == 200
 
+    @responses.activate
+    @patch(
+        "sentry.integrations.vsts.client.VstsApiClient.get_work_item",
+        side_effect=ApiError(
+            "According to Microsoft Entra, your Identity xxx is currently Deleted within the following Microsoft Entra tenant: xxx Please contact your Microsoft Entra administrator to resolve this."
+        ),
+    )
+    def test_sync_status_outbound_invalid_identity(self, get_work_item):
+        vsts_work_item_id = 5
+        external_issue = ExternalIssue.objects.create(
+            organization_id=self.organization.id,
+            integration_id=self.integration.model.id,
+            key=vsts_work_item_id,
+            title="I'm a title!",
+            description="I'm a description.",
+        )
+
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            IntegrationExternalProject.objects.create(
+                external_id="ac7c05bb-7f8e-4880-85a6-e08f37fd4a10",
+                organization_integration_id=self.integration.org_integration.id,
+                resolved_status="Resolved",
+                unresolved_status="New",
+            )
+
+        with pytest.raises(ApiUnauthorized):
+            self.integration.sync_status_outbound(external_issue, True, self.project.id)
+
     def test_get_issue_url(self):
         work_id = 345
         url = self.integration.get_issue_url(work_id)
@@ -474,7 +564,7 @@ class VstsIssueFormTest(VstsIssueBase):
                 "count": 2,
             },
         )
-        min_ago = iso_format(before_now(minutes=1))
+        min_ago = before_now(minutes=1).isoformat()
         event = self.store_event(
             data={"fingerprint": ["group1"], "timestamp": min_ago}, project_id=self.project.id
         )
@@ -586,3 +676,13 @@ class VstsIssueFormTest(VstsIssueBase):
         fields = self.integration.get_create_issue_config(self.group, self.user)
 
         self.assert_project_field(fields, None, [])
+
+
+@region_silo_test
+class VstsIssueRaiseErrorTest(VstsIssueBase):
+    @responses.activate
+    def test_raise_error_api_unauthorized(self):
+        error_message = "According to Microsoft Entra, your Identity xxx is currently Deleted within the following Microsoft Entra tenant: xxx Please contact your Microsoft Entra administrator to resolve this."
+        api_error = ApiError(error_message)
+        with pytest.raises(ApiUnauthorized):
+            self.integration.raise_error(api_error)

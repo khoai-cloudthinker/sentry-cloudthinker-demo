@@ -7,13 +7,11 @@ This is similar to existing featureflagging systems we have, but with less
 features and more performant.
 """
 
-import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Union
 
 import click
-import sentry_sdk
 
 from sentry import options
 from sentry.utils import metrics
@@ -41,7 +39,7 @@ def _update_project_configs(
     changed_project_ids = old_project_ids ^ new_project_ids
 
     if None in changed_project_ids:
-        with click.progressbar(length=Organization.objects.count()) as bar:  # type: ignore[var-annotated]  # pallets/click#2630
+        with click.progressbar(length=Organization.objects.count()) as bar:
             # Since all other invalidations, which would happen anyway, will de-duplicate
             # with these ones the extra load of this is reasonable.  A temporary backlog in
             # the relay_config_bulk queue is just fine.  We have server-side cursors
@@ -132,28 +130,6 @@ ALL_KILLSWITCH_OPTIONS = {
             "platform": "The event platform as defined in the event payload's platform field, or 'none'",
         },
     ),
-    "store.symbolicate-event-lpq-never": KillswitchInfo(
-        description="""
-        Never allow a project's symbolication events to be demoted to symbolicator's low priority queue.
-
-        If a project is in both store.symbolicate-event-lpq-never and store.symbolicate-event-lpq-always,
-        store.symbolicate-event-lpq-never will always take precedence.
-        """,
-        fields={
-            "project_id": "A project ID to filter events by.",
-        },
-    ),
-    "store.symbolicate-event-lpq-always": KillswitchInfo(
-        description="""
-        Always push a project's symbolication events to symbolicator's low priority queue.
-
-        If a project is in both store.symbolicate-event-lpq-never and store.symbolicate-event-lpq-always,
-        store.symbolicate-event-lpq-never will always take precedence.
-        """,
-        fields={
-            "project_id": "A project ID to filter events by.",
-        },
-    ),
     "post_process.get-autoassign-owners": KillswitchInfo(
         description="""
         Prevent project from running ProjectOwnership._matching_ownership_rules.
@@ -219,7 +195,7 @@ ALL_KILLSWITCH_OPTIONS = {
         """,
         fields={"organization_id": "An organization ID to disable check-ins for."},
     ),
-    "embeddings-grouping.use-embeddings": KillswitchInfo(
+    "seer.similarity.grouping_killswitch_projects": KillswitchInfo(
         description="""
         Prevent project from using LLM embeddings for grouping new hashes.
         In case project has too many new events, spike of events from that
@@ -229,7 +205,7 @@ ALL_KILLSWITCH_OPTIONS = {
             "project_id": "A project ID to filter events by.",
         },
     ),
-    "issues.skip-seer-requests": KillswitchInfo(
+    "issues.severity.skip-seer-requests": KillswitchInfo(
         description="""
         Do not make requests to Seer.
 
@@ -239,6 +215,17 @@ ALL_KILLSWITCH_OPTIONS = {
         """,
         fields={
             "project_id": "A project ID to filter events by.",
+        },
+    ),
+    "spans.drop-in-buffer": KillswitchInfo(
+        description="""
+        Drop spans.
+        """,
+        fields={
+            "org_id": "An org ID to filter spans by.",
+            "project_id": "A project ID.",
+            "trace_id": "A trace ID.",
+            "partition_id": "A kafka partition index.",
         },
     ),
 }
@@ -274,7 +261,6 @@ def normalize_value(
     return rv
 
 
-@sentry_sdk.tracing.trace
 def killswitch_matches_context(killswitch_name: str, context: Context, emit_metrics=True) -> bool:
     assert killswitch_name in ALL_KILLSWITCH_OPTIONS
     assert set(ALL_KILLSWITCH_OPTIONS[killswitch_name].fields) == set(context)
@@ -328,19 +314,3 @@ def print_conditions(killswitch_name: str, raw_option_value: LegacyKillswitchCon
         + ")"
         for condition in option_value
     )
-
-
-def add_condition(
-    killswitch_name: str, raw_option_value: LegacyKillswitchConfig, condition: Condition
-) -> KillswitchConfig:
-    option_value = copy.deepcopy(normalize_value(killswitch_name, raw_option_value))
-    option_value.append(condition)
-    return normalize_value(killswitch_name, option_value)
-
-
-def remove_condition(
-    killswitch_name: str, raw_option_value: LegacyKillswitchConfig, condition: Condition
-) -> KillswitchConfig:
-    option_value = copy.deepcopy(normalize_value(killswitch_name, raw_option_value))
-    option_value = [m for m in option_value if m != condition]
-    return normalize_value(killswitch_name, option_value)

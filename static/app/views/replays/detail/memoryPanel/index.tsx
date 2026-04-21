@@ -1,4 +1,4 @@
-import {Fragment, useMemo} from 'react';
+import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
 import EmptyMessage from 'sentry/components/emptyMessage';
@@ -6,42 +6,14 @@ import Placeholder from 'sentry/components/placeholder';
 import {useReplayContext} from 'sentry/components/replays/replayContext';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import {useQuery} from 'sentry/utils/queryClient';
-import countDomNodes from 'sentry/utils/replays/countDomNodes';
-import type ReplayReader from 'sentry/utils/replays/replayReader';
-import DomNodesChart from 'sentry/views/replays/detail/memoryPanel/domNodesChart';
+import useCurrentHoverTime from 'sentry/utils/replays/playback/providers/useCurrentHoverTime';
 import MemoryChart from 'sentry/views/replays/detail/memoryPanel/memoryChart';
 
-function useCountDomNodes({replay}: {replay: null | ReplayReader}) {
-  return useQuery(
-    ['countDomNodes', replay],
-    () =>
-      countDomNodes({
-        frames: replay?.getRRWebMutations(),
-        rrwebEvents: replay?.getRRWebFrames(),
-        startTimestampMs: replay?.getStartTimestampMs() ?? 0,
-      }),
-    {enabled: Boolean(replay), cacheTime: Infinity}
-  );
-}
-
 export default function MemoryPanel() {
-  const {
-    currentTime,
-    currentHoverTime,
-    isFetching,
-    replay,
-    setCurrentHoverTime,
-    setCurrentTime,
-  } = useReplayContext();
+  const {currentTime, isFetching, replay, setCurrentTime} = useReplayContext();
+  const [currentHoverTime, setCurrentHoverTime] = useCurrentHoverTime();
 
   const memoryFrames = replay?.getMemoryFrames();
-
-  const {data: frameToCount} = useCountDomNodes({replay});
-  const domNodeData = useMemo(
-    () => Array.from(frameToCount?.values() || []),
-    [frameToCount]
-  );
 
   const memoryChart =
     !replay || isFetching ? (
@@ -69,33 +41,15 @@ export default function MemoryPanel() {
       </Fragment>
     );
 
-  const domNodesChart =
-    !replay || isFetching ? (
-      <Placeholder height="100%" />
-    ) : (
-      <Fragment>
-        <ChartTitle>{t('DOM Nodes')}</ChartTitle>
-        <DomNodesChart
-          currentHoverTime={currentHoverTime}
-          currentTime={currentTime}
-          durationMs={replay.getDurationMs()}
-          datapoints={domNodeData}
-          setCurrentHoverTime={setCurrentHoverTime}
-          setCurrentTime={setCurrentTime}
-          startTimestampMs={replay.getStartTimestampMs()}
-        />
-      </Fragment>
-    );
-
   return (
     <Grid>
       <ChartWrapper>{memoryChart}</ChartWrapper>
-      <ChartWrapper>{domNodesChart}</ChartWrapper>
     </Grid>
   );
 }
 
 const Grid = styled('div')`
+  padding-top: ${space(1)};
   display: grid;
   grid-template-rows: 1fr 1fr;
   grid-template-columns: 1fr;
@@ -118,8 +72,7 @@ const ChartWrapper = styled('div')`
 
 const ChartTitle = styled('h5')`
   font-size: ${p => p.theme.fontSizeLarge};
-  font-weight: ${p => p.theme.text.cardTitle.fontWeight};
-  line-height: ${p => p.theme.text.cardTitle.lineHeight};
+  font-weight: ${p => p.theme.fontWeightBold};
   color: ${p => p.theme.subText};
   flex: 0 1 auto;
   margin: 0;

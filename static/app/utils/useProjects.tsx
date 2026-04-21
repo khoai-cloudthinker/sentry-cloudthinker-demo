@@ -58,6 +58,10 @@ type Result = {
    * The loaded projects list
    */
   projects: Project[];
+  /**
+   * Allows consumers to force refetch project data.
+   */
+  reloadProjects: () => Promise<void>;
 } & Pick<State, 'fetching' | 'hasMore' | 'fetchError' | 'initiallyLoaded'>;
 
 type Options = {
@@ -131,8 +135,9 @@ async function fetchProjects(
   const pageLinks = resp?.getResponseHeader('Link');
   if (pageLinks) {
     const paginationObject = parseLinkHeader(pageLinks);
-    hasMore = paginationObject?.next?.results || paginationObject?.previous?.results;
-    nextCursor = paginationObject?.next?.cursor;
+    hasMore =
+      (paginationObject?.next?.results || paginationObject?.previous?.results) ?? null;
+    nextCursor = paginationObject?.next?.cursor ?? null;
   }
 
   return {results: data, hasMore, nextCursor};
@@ -153,7 +158,7 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
   const organization = useOrganization({allowNull: true});
   const store = useLegacyStore(ProjectsStore);
 
-  const orgId = propOrgId ?? organization?.slug ?? organization?.slug;
+  const orgId = propOrgId ?? organization?.slug;
 
   const storeSlugs = new Set(store.projects.map(t => t.slug));
   const slugsToLoad = slugs?.filter(slug => !storeSlugs.has(slug)) ?? [];
@@ -199,7 +204,8 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
         limit,
       });
 
-      const fetchedProjects = uniqBy([...store.projects, ...results], ({slug}) => slug);
+      // Note the order of uniqBy: we prioritize project data recently fetched over previously cached data
+      const fetchedProjects = uniqBy([...results, ...store.projects], ({slug}) => slug);
       ProjectsStore.loadInitialData(fetchedProjects);
 
       setState(prev => ({
@@ -308,6 +314,7 @@ function useProjects({limit, slugs, orgId: propOrgId}: Options = {}) {
     fetchError,
     hasMore,
     onSearch: handleSearch,
+    reloadProjects: loadProjectsBySlug,
   };
 
   return result;

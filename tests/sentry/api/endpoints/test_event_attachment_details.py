@@ -4,8 +4,8 @@ from django.test import override_settings
 from sentry.attachments.base import CachedAttachment
 from sentry.models.activity import Activity
 from sentry.models.eventattachment import EventAttachment
-from sentry.testutils.cases import APITestCase, PermissionTestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.cases import APITestCase, PermissionTestCase, TestCase
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.helpers.options import override_options
 from sentry.testutils.helpers.response import close_streaming_response
@@ -17,11 +17,11 @@ pytestmark = [requires_snuba]
 ATTACHMENT_CONTENT = b"File contents here" * 10_000
 
 
-class CreateAttachmentMixin:
+class CreateAttachmentMixin(TestCase):
     def create_attachment(self, content: bytes | None = None, group_id: int | None = None):
         self.project = self.create_project()
         self.release = self.create_release(self.project, self.user)
-        min_ago = iso_format(before_now(minutes=1))
+        min_ago = before_now(minutes=1).isoformat()
         self.event = self.store_event(
             data={
                 "fingerprint": ["group1"],
@@ -35,10 +35,7 @@ class CreateAttachmentMixin:
         attachment = CachedAttachment(
             name="hello.png", content_type="image/png; foo=bar", data=data
         )
-        file = EventAttachment.putfile(
-            self.project.id,
-            attachment,
-        )
+        file = EventAttachment.putfile(self.project.id, attachment)
 
         self.attachment = EventAttachment.objects.create(
             event_id=self.event.event_id,
@@ -50,7 +47,6 @@ class CreateAttachmentMixin:
             size=file.size,
             sha1=file.sha1,
             # storage:
-            file_id=file.file_id,
             blob_path=file.blob_path,
         )
 
@@ -80,24 +76,6 @@ class EventAttachmentDetailsTest(APITestCase, CreateAttachmentMixin):
         path1 = f"/api/0/projects/{self.organization.slug}/{self.project.slug}/events/{self.event.event_id}/attachments/{self.attachment.id}/?download"
 
         response = self.client.get(path1)
-
-        assert response.status_code == 200, response.content
-        assert response.get("Content-Disposition") == 'attachment; filename="hello.png"'
-        assert response.get("Content-Length") == str(self.attachment.size)
-        assert response.get("Content-Type") == "image/png"
-        assert close_streaming_response(response) == ATTACHMENT_CONTENT
-
-        with self.options(
-            {
-                "eventattachments.store-blobs.sample-rate": 1,
-            }
-        ):
-            self.create_attachment()
-
-        path2 = f"/api/0/projects/{self.organization.slug}/{self.project.slug}/events/{self.event.event_id}/attachments/{self.attachment.id}/?download"
-        assert path1 is not path2
-
-        response = self.client.get(path2)
 
         assert response.status_code == 200, response.content
         assert response.get("Content-Disposition") == 'attachment; filename="hello.png"'
@@ -169,6 +147,7 @@ class EventAttachmentDetailsTest(APITestCase, CreateAttachmentMixin):
         delete_activity = Activity.objects.get(type=ActivityType.DELETED_ATTACHMENT.value)
         assert delete_activity.project == self.project
         assert delete_activity.group_id == group_id
+        assert delete_activity.group is not None
         assert delete_activity.group.id == group_id
 
 

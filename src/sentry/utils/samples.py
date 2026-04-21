@@ -12,7 +12,6 @@ from sentry.event_manager import EventManager, set_tag
 from sentry.interfaces.user import User as UserInterface
 from sentry.spans.grouping.utils import hash_values
 from sentry.utils import json
-from sentry.utils.canonical import CanonicalKeyDict
 
 logger = logging.getLogger(__name__)
 epoch = datetime.fromtimestamp(0)
@@ -115,7 +114,6 @@ def load_data(
     trace_context=None,
     fingerprint=None,
     event_id=None,
-    metrics_summary=None,
 ):
     # NOTE: Before editing this data, make sure you understand the context
     # in which its being used. It is NOT only used for local development and
@@ -177,7 +175,6 @@ def load_data(
     if data is None:
         return
 
-    data = CanonicalKeyDict(data)
     if platform in ("csp", "hkpk", "expectct", "expectstaple"):
         return data
 
@@ -187,6 +184,9 @@ def load_data(
         timestamp = timestamp - timedelta(microseconds=timestamp.microsecond % 1000)
     timestamp = timestamp.replace(tzinfo=timezone.utc)
     data.setdefault("timestamp", timestamp.timestamp())
+    if start_timestamp:
+        start_timestamp = start_timestamp.replace(tzinfo=timezone.utc)
+        data.setdefault("start_timestamp", start_timestamp.timestamp())
 
     if data.get("type") == "transaction":
         if start_timestamp is None:
@@ -194,9 +194,6 @@ def load_data(
         else:
             start_timestamp = start_timestamp.replace(tzinfo=timezone.utc)
         data["start_timestamp"] = start_timestamp.timestamp()
-
-        if metrics_summary is not None:
-            data["_metrics_summary"] = metrics_summary
 
         if trace is None:
             trace = uuid4().hex
@@ -212,7 +209,7 @@ def load_data(
         data["contexts"]["trace"]["span_id"] = span_id
         if trace_context is not None:
             data["contexts"]["trace"].update(trace_context)
-        if spans:
+        if spans is not None:
             data["spans"] = spans
 
         for span in data.get("spans", []):
@@ -413,15 +410,6 @@ def create_sample_event(
         spans,
     )
 
-    if not data:
-        logger.info(
-            "create_sample_event: no data loaded",
-            extra={
-                "project_id": project.id,
-                "sample_event": True,
-            },
-        )
-        return
     for key in ["parent_span_id", "hash", "exclusive_time"]:
         if key in kwargs:
             data["contexts"]["trace"][key] = kwargs.pop(key)

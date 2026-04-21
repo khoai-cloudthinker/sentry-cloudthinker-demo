@@ -15,7 +15,9 @@ type Props = {
   tag: EventTag;
   meta?: Record<any, any>;
 };
-
+/**
+ * @deprecated Legacy design, use EventTagsTreeRow instead
+ */
 function EventTagsPill({
   tag,
   query,
@@ -26,8 +28,8 @@ function EventTagsPill({
   meta,
 }: Props) {
   const {key, value} = tag;
-  const name = !key ? <AnnotatedText value={key} meta={meta?.key?.['']} /> : key;
-  const type = !key ? 'error' : undefined;
+  const name = key ? key : <AnnotatedText value={key} meta={meta?.key?.['']} />;
+  const type = key ? undefined : 'error';
 
   return (
     <Pill name={name} value={value} type={type}>

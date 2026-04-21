@@ -44,8 +44,9 @@ class SystemToken:
 
     id = "<system>"
     token = "<system.secret-key>"
-    application = None
-    organization_id = None
+    application: None = None
+    organization_id: None = None
+    scoping_organization_id: None = None
 
     @classmethod
     def from_request(cls, request: HttpRequest, token: str) -> SystemToken | None:
@@ -78,9 +79,7 @@ class SystemToken:
 
     @cached_property
     def user(self) -> AnonymousUser:
-        user = AnonymousUser()
-        user.is_active = True
-        return user
+        return AnonymousUser()
 
     def get_allowed_origins(self) -> list[str]:
         return []
@@ -100,7 +99,7 @@ class SystemToken:
 
 def is_system_auth(auth: object) -> bool:
     """:returns True when Sentry itself is hitting the API."""
-    from sentry.services.hybrid_cloud.auth import AuthenticatedToken
+    from sentry.auth.services.auth import AuthenticatedToken
 
     if isinstance(auth, AuthenticatedToken):
         return auth.kind == "system"

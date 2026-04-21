@@ -29,7 +29,6 @@ from sentry.snuba.metrics_layer.query import (
     bulk_run_query,
     fetch_metric_mris,
     fetch_metric_tag_keys,
-    fetch_metric_tag_values,
     run_query,
 )
 from sentry.testutils.cases import BaseMetricsTestCase, TestCase
@@ -73,18 +72,17 @@ class MQLTest(TestCase, BaseMetricsTestCase):
                 else:
                     value = i
                 self.store_metric(
-                    self.org_id,
-                    self.project.id,
-                    metric_type,
-                    mri,
-                    {
+                    org_id=self.org_id,
+                    project_id=self.project.id,
+                    mri=mri,
+                    tags={
                         "transaction": f"transaction_{i % 2}",
                         "status_code": "500" if i % 3 == 0 else "200",
                         "device": "BlackBerry" if i % 2 == 0 else "Nokia",
                     },
-                    self.ts(self.hour_ago + timedelta(minutes=1 * i)),
-                    value,
-                    UseCaseID.TRANSACTIONS,
+                    timestamp=self.ts(self.hour_ago + timedelta(minutes=1 * i)),
+                    value=value,
+                    sampling_weight=10,
                 )
         for mri, metric_type in self.metrics.items():
             assert metric_type in {"counter", "distribution", "set"}
@@ -93,14 +91,12 @@ class MQLTest(TestCase, BaseMetricsTestCase):
                 self.store_metric(
                     self.org_id,
                     self.project.id,
-                    metric_type,
                     mri,
                     {
                         "release": "release_even" if i % 2 == 0 else "release_odd",
                     },
                     self.ts(self.hour_ago + timedelta(minutes=1 * i)),
                     value,
-                    UseCaseID.SESSIONS,
                 )
 
     def test_basic_generic_metrics(self) -> None:
@@ -800,13 +796,12 @@ class MQLTest(TestCase, BaseMetricsTestCase):
 
     def test_resolve_all_mris(self) -> None:
         for mri in [
-            "d:custom/sentry.event_manager.save@second",
-            "d:custom/sentry.event_manager.save_generic_events@second",
+            "d:transactions/sentry.event_manager.save@second",
+            "d:transactions/sentry.event_manager.save_generic_events@second",
         ]:
             self.store_metric(
                 self.org_id,
                 self.project.id,
-                "distribution",
                 mri,
                 {
                     "transaction": "transaction_1",
@@ -815,7 +810,6 @@ class MQLTest(TestCase, BaseMetricsTestCase):
                 },
                 self.ts(self.hour_ago + timedelta(minutes=5)),
                 1,
-                UseCaseID.CUSTOM,
             )
 
         query = MetricsQuery(
@@ -824,13 +818,13 @@ class MQLTest(TestCase, BaseMetricsTestCase):
                 parameters=[
                     Timeseries(
                         metric=Metric(
-                            mri="d:custom/sentry.event_manager.save@second",
+                            mri="d:transactions/sentry.event_manager.save@second",
                         ),
                         aggregate="avg",
                     ),
                     Timeseries(
                         metric=Metric(
-                            mri="d:custom/sentry.event_manager.save_generic_events@second",
+                            mri="d:transactions/sentry.event_manager.save_generic_events@second",
                         ),
                         aggregate="avg",
                     ),
@@ -840,7 +834,7 @@ class MQLTest(TestCase, BaseMetricsTestCase):
             end=self.now,
             rollup=Rollup(interval=None, totals=True, orderby=None, granularity=10),
             scope=MetricsScope(
-                org_ids=[self.org_id], project_ids=[self.project.id], use_case_id="custom"
+                org_ids=[self.org_id], project_ids=[self.project.id], use_case_id="transactions"
             ),
             limit=Limit(20),
             offset=None,
@@ -879,6 +873,59 @@ class MQLTest(TestCase, BaseMetricsTestCase):
         for row in result["data"]:
             assert row["aggregate_value"] >= 86400
 
+    def test_extrapolated_generic_metrics(self) -> None:
+        query = MetricsQuery(
+            query=Timeseries(
+                metric=Metric(
+                    "transaction.duration",
+                    TransactionMRI.DURATION.value,
+                ),
+                aggregate="sum",
+                filters=[
+                    Condition(Column("status_code"), Op.EQ, "500"),
+                    Condition(Column("device"), Op.EQ, "BlackBerry"),
+                ],
+                groupby=[Column("transaction")],
+            ),
+            start=self.hour_ago,
+            end=self.now,
+            rollup=Rollup(interval=60, granularity=60),
+            scope=MetricsScope(
+                org_ids=[self.org_id],
+                project_ids=[self.project.id],
+                use_case_id=UseCaseID.TRANSACTIONS.value,
+            ),
+        )
+        request = Request(
+            dataset="generic_metrics",
+            app_id="tests",
+            query=query,
+            tenant_ids={"referrer": "metrics.testing.test", "organization_id": self.org_id},
+        )
+        result = run_query(request)
+        assert len(result["data"]) == 2
+        rows = result["data"]
+        assert rows[0]["aggregate_value"] in ([0], 0)
+        assert rows[0]["transaction"] == "transaction_0"
+        assert rows[1]["aggregate_value"] in ([6.00], 6)
+        assert rows[1]["transaction"] == "transaction_0"
+
+        # Set extrapolate flag to True. Since the sampling weight is set to 10, the extrapolated value should be 6*10
+        query = query.set_extrapolate(True)
+        request = Request(
+            dataset="generic_metrics",
+            app_id="tests",
+            query=query,
+            tenant_ids={"referrer": "metrics.testing.test", "organization_id": self.org_id},
+        )
+        result = run_query(request)
+        assert len(result["data"]) == 2
+        rows = result["data"]
+        assert rows[0]["aggregate_value"] in ([0], 0)
+        assert rows[0]["transaction"] == "transaction_0"
+        assert rows[1]["aggregate_value"] in ([60.00], 60)
+        assert rows[1]["transaction"] == "transaction_0"
+
 
 class MQLMetaTest(TestCase, BaseMetricsTestCase):
     def ts(self, dt: datetime) -> int:
@@ -913,7 +960,6 @@ class MQLMetaTest(TestCase, BaseMetricsTestCase):
                 self.store_metric(
                     self.org_id,
                     self.project.id,
-                    metric_type,
                     mri,
                     {
                         "transaction": f"transaction_{i % 2}",
@@ -922,7 +968,6 @@ class MQLMetaTest(TestCase, BaseMetricsTestCase):
                     },
                     self.ts(self.hour_ago + timedelta(minutes=1 * i)),
                     value,
-                    UseCaseID.TRANSACTIONS,
                 )
 
     def test_fetch_metric_mris(self) -> None:
@@ -943,50 +988,3 @@ class MQLMetaTest(TestCase, BaseMetricsTestCase):
         assert len(tag_keys) == 1
         assert len(tag_keys[self.project.id]) == 3
         assert tag_keys[self.project.id] == ["status_code", "device", "transaction"]
-
-    def test_fetch_metric_tag_values(self) -> None:
-        tag_values = fetch_metric_tag_values(
-            self.org_id,
-            [self.project.id],
-            UseCaseID.TRANSACTIONS,
-            "g:transactions/test_gauge@none",
-            "transaction",
-        )
-        assert len(tag_values) == 2
-        assert tag_values == ["transaction_0", "transaction_1"]
-
-    def test_fetch_metric_tag_values_with_prefix(self) -> None:
-        tag_values = fetch_metric_tag_values(
-            self.org_id,
-            [self.project.id],
-            UseCaseID.TRANSACTIONS,
-            "g:transactions/test_gauge@none",
-            "status_code",
-            "5",
-        )
-        assert len(tag_values) == 1
-        assert tag_values == ["500"]
-
-    def test_fetch_metric_tag_values_for_multiple_projects(self) -> None:
-        new_project = self.create_project(name="New Project")
-        self.store_metric(
-            self.org_id,
-            new_project.id,
-            "gauge",
-            "g:transactions/test_gauge@none",
-            {"status_code": "524"},
-            self.ts(self.hour_ago + timedelta(minutes=10)),
-            10,
-            UseCaseID.TRANSACTIONS,
-        )
-
-        tag_values = fetch_metric_tag_values(
-            self.org_id,
-            [self.project.id, new_project.id],
-            UseCaseID.TRANSACTIONS,
-            "g:transactions/test_gauge@none",
-            "status_code",
-            "5",
-        )
-        assert len(tag_values) == 2
-        assert tag_values == ["500", "524"]

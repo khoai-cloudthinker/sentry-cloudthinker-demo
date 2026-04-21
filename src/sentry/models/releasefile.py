@@ -18,7 +18,6 @@ from django.db import models, router
 from sentry import options
 from sentry.backup.scopes import RelocationScope
 from sentry.db.models import (
-    BaseManager,
     BoundedBigIntegerField,
     BoundedPositiveIntegerField,
     FlexibleForeignKey,
@@ -26,6 +25,7 @@ from sentry.db.models import (
     region_silo_model,
     sane_repr,
 )
+from sentry.db.models.manager.base import BaseManager
 from sentry.models.distribution import Distribution
 from sentry.models.files.file import File
 from sentry.models.files.utils import clear_cached_files
@@ -43,7 +43,7 @@ ARTIFACT_INDEX_FILENAME = "artifact-index.json"
 ARTIFACT_INDEX_TYPE = "release.artifact-index"
 
 
-class PublicReleaseFileManager(models.Manager):
+class PublicReleaseFileManager(models.Manager["ReleaseFile"]):
     """Manager for all release files that are not internal.
 
     Internal release files include:
@@ -67,16 +67,17 @@ class ReleaseFile(Model):
     The ident of the file should be sha1(name) or
     sha1(name '\x00\x00' dist.name) and must be unique per release.
     """
+
     __relocation_scope__ = RelocationScope.Excluded
 
-    organization_id = BoundedBigIntegerField()
+    organization_id = BoundedBigIntegerField(db_index=True)
     # DEPRECATED
     project_id = BoundedBigIntegerField(null=True)
-    release_id = BoundedBigIntegerField()
+    release_id = BoundedBigIntegerField(db_index=True)
     file = FlexibleForeignKey("sentry.File")
     ident = models.CharField(max_length=40)
     name = models.TextField()
-    dist_id = BoundedBigIntegerField(null=True)
+    dist_id = BoundedBigIntegerField(null=True, db_index=True)
 
     #: For classic file uploads, this field is 1.
     #: For release archives, this field is 0.
@@ -411,7 +412,7 @@ def update_artifact_index(
         name=archive_file.name,
         release_id=release.id,
         organization_id=release.organization_id,
-        dist_id=dist.id if dist else dist,
+        dist_id=dist.id if dist is not None else dist,
         file=archive_file,
         artifact_count=0,  # Artifacts will be counted with artifact index
     )

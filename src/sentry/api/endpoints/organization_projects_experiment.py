@@ -2,7 +2,9 @@ import logging
 import random
 import string
 from email.headerregistry import Address
+from typing import TypedDict, TypeIs
 
+from django.contrib.auth.models import AnonymousUser
 from django.db import IntegrityError, router, transaction
 from django.utils.text import slugify
 from rest_framework.exceptions import NotAuthenticated, PermissionDenied
@@ -15,19 +17,22 @@ from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
 from sentry.api.bases.organization import OrganizationEndpoint, OrganizationPermission
-from sentry.api.endpoints.team_projects import ProjectPostSerializer
+from sentry.api.endpoints.team_projects import ProjectPostSerializer, apply_default_project_settings
 from sentry.api.exceptions import ConflictError, ResourceDoesNotExist
 from sentry.api.serializers import serialize
+from sentry.api.serializers.models.project import ProjectSummarySerializer
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
 from sentry.models.organizationmemberteam import OrganizationMemberTeam
 from sentry.models.project import Project
 from sentry.models.team import Team
 from sentry.signals import project_created, team_created
+from sentry.users.models.user import User
 from sentry.utils.snowflake import MaxSnowflakeRetryError
 
 CONFLICTING_TEAM_SLUG_ERROR = "A team with this slug already exists."
 MISSING_PERMISSION_ERROR_STRING = "You do not have permission to join a new team as a Team Admin."
+DISABLED_FEATURE_ERROR_STRING = "Your organization has disabled this feature for members."
 
 
 def _generate_suffix() -> str:
@@ -49,6 +54,12 @@ class OrgProjectPermission(OrganizationPermission):
     }
 
 
+class AuditData(TypedDict):
+    request: Request
+    organization: Organization
+    target_object: int
+
+
 @region_silo_endpoint
 class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
     publish_status = {
@@ -58,8 +69,8 @@ class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
     logger = logging.getLogger("team-project.create")
     owner = ApiOwner.ENTERPRISE
 
-    def should_add_creator_to_team(self, request: Request):
-        return request.user.is_authenticated
+    def should_add_creator_to_team(self, user: User | AnonymousUser) -> TypeIs[User]:
+        return user.is_authenticated
 
     def post(self, request: Request, organization: Organization) -> Response:
         """
@@ -82,13 +93,17 @@ class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
 
         if not serializer.is_valid():
             raise ValidationError(serializer.errors)
-        if not self.should_add_creator_to_team(request):
+        if not self.should_add_creator_to_team(request.user):
             raise NotAuthenticated("User is not authenticated")
 
         result = serializer.validated_data
 
         if not features.has("organizations:team-roles", organization):
             raise ResourceDoesNotExist(detail=MISSING_PERMISSION_ERROR_STRING)
+        if organization.flags.disable_member_project_creation and not request.access.has_scope(
+            "org:write"
+        ):
+            raise PermissionDenied(detail=DISABLED_FEATURE_ERROR_STRING)
 
         # parse the email to retrieve the username before the "@"
         parsed_email = fetch_slugifed_email_username(request.user.email)
@@ -128,8 +143,7 @@ class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
                 )
                 project = Project.objects.create(
                     name=project_name,
-                    # slug is set to None to avoid a duplicate slug error
-                    slug=None,
+                    # slug is *not* set so we get an automatic one
                     organization=organization,
                     platform=result.get("platform"),
                 )
@@ -164,17 +178,36 @@ class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
             event=audit_log.get_event_id("TEAM_ADD"),
             data=team.get_audit_log_data(),
         )
-        self.create_audit_entry(
-            request=request,
-            organization=team.organization,
-            target_object=project.id,
-            event=audit_log.get_event_id("PROJECT_ADD"),
-            data=project.get_audit_log_data(),
-        )
-        project_created.send(
+
+        common_audit_data: AuditData = {
+            "request": request,
+            "organization": team.organization,
+            "target_object": project.id,
+        }
+        origin = request.data.get("origin")
+        if origin:
+            self.create_audit_entry(
+                **common_audit_data,
+                event=audit_log.get_event_id("PROJECT_ADD_WITH_ORIGIN"),
+                data={
+                    **project.get_audit_log_data(),
+                    "origin": origin,
+                },
+            )
+        else:
+            self.create_audit_entry(
+                **common_audit_data,
+                event=audit_log.get_event_id("PROJECT_ADD"),
+                data={**project.get_audit_log_data()},
+            )
+
+        apply_default_project_settings(organization, project)
+
+        project_created.send_robust(
             project=project,
             user=request.user,
             default_rules=result.get("default_rules", True),
+            origin=origin,
             sender=self,
         )
         self.create_audit_entry(
@@ -187,7 +220,9 @@ class OrganizationProjectsExperimentEndpoint(OrganizationEndpoint):
             "created team through project creation flow",
             extra={"team_slug": default_team_slug, "project_slug": project_name},
         )
-        serialized_response = serialize(project, request.user)
+        serialized_response = serialize(
+            project, request.user, ProjectSummarySerializer(collapse=["unusedFeatures"])
+        )
         serialized_response["team_slug"] = team.slug
 
         return Response(serialized_response, status=201)

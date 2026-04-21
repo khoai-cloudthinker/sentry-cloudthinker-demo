@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import logging
 import platform
 from datetime import timedelta
 from hashlib import sha1
+from typing import Any
 from uuid import uuid4
 
 import psutil
@@ -21,6 +24,8 @@ from sentry.snuba.outcomes import (
     run_outcomes_query_totals,
 )
 from sentry.tasks.base import instrumented_task
+from sentry.taskworker.config import TaskworkerConfig
+from sentry.taskworker.namespaces import selfhosted_tasks
 from sentry.tsdb.base import TSDBModel
 from sentry.utils import json
 
@@ -29,7 +34,7 @@ BEACON_URL = "https://sentry.io/remote/beacon/"
 logger = logging.getLogger(__name__)
 
 
-def get_install_id():
+def get_install_id() -> str:
     from sentry import options
 
     install_id = options.get("sentry:install-id")
@@ -41,7 +46,7 @@ def get_install_id():
     return install_id
 
 
-def should_skip_beacon(install_id):
+def should_skip_beacon(install_id: str) -> bool:
     if not settings.SENTRY_BEACON:
         logger.info("beacon.skipped", extra={"install_id": install_id, "reason": "disabled"})
         return True
@@ -63,7 +68,7 @@ def get_events_24h() -> int:
     end = timezone.now()
     sum_events = 0
     for organization_id in organization_ids:
-        events_per_org_24h = tsdb.backend.get_sums(
+        events_per_org_24h = tsdb.backend.get_timeseries_sums(
             model=TSDBModel.organization_total_received,
             keys=[organization_id],
             start=end - timedelta(hours=24),
@@ -99,8 +104,12 @@ def get_category_event_count_24h() -> dict[str, int]:
     return event_categories_count
 
 
-@instrumented_task(name="sentry.tasks.send_beacon", queue="update")
-def send_beacon():
+@instrumented_task(
+    name="sentry.tasks.send_beacon",
+    queue="update",
+    taskworker_config=TaskworkerConfig(namespace=selfhosted_tasks),
+)
+def send_beacon() -> None:
     """
     Send a Beacon to a remote server operated by the Sentry team.
 
@@ -111,7 +120,7 @@ def send_beacon():
     from sentry.models.organization import Organization
     from sentry.models.project import Project
     from sentry.models.team import Team
-    from sentry.models.user import User
+    from sentry.users.models.user import User
 
     install_id = get_install_id()
 
@@ -200,8 +209,12 @@ def send_beacon():
         ).update(is_active=False)
 
 
-@instrumented_task(name="sentry.tasks.send_beacon_metric", queue="update")
-def send_beacon_metric(metrics, **kwargs):
+@instrumented_task(
+    name="sentry.tasks.send_beacon_metric",
+    queue="update",
+    taskworker_config=TaskworkerConfig(namespace=selfhosted_tasks),
+)
+def send_beacon_metric(metrics: list[dict[str, Any]], **kwargs: Any) -> None:
     install_id = get_install_id()
 
     if should_skip_beacon(install_id):

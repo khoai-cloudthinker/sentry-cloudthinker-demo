@@ -1,12 +1,35 @@
-import {forwardRef} from 'react';
-import {Link as RouterLink} from 'react-router';
+import {
+  Link as RouterLink,
+  type LinkProps as ReactRouterLinkProps,
+} from 'react-router-dom';
+import isPropValid from '@emotion/is-prop-valid';
+import {css, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {LocationDescriptor} from 'history';
 
+import {locationDescriptorToTo} from 'sentry/utils/reactRouter6Compat/location';
+import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 import {useLocation} from 'sentry/utils/useLocation';
-import {normalizeUrl} from 'sentry/utils/withDomainRequired';
 
-import {linkStyles} from './styles';
+export const linkStyles = ({disabled, theme}: {theme: Theme; disabled?: boolean}) => css`
+  /* @TODO(jonasbadalic) This was defined on theme and only used here */
+  border-radius: 2px;
+
+  &:focus-visible {
+    box-shadow: ${theme.linkFocus} 0 0 0 2px;
+    text-decoration: none;
+    outline: none;
+  }
+
+  ${disabled &&
+  css`
+    color: ${theme.disabled};
+    pointer-events: none;
+    :hover {
+      color: ${theme.disabled};
+    }
+  `}
+`;
 
 export interface LinkProps
   extends Omit<
@@ -31,33 +54,32 @@ export interface LinkProps
    * Indicator if the link should be disabled
    */
   disabled?: boolean;
-  /**
-   * Forwarded ref
-   */
-  forwardedRef?: React.Ref<HTMLAnchorElement>;
+  preventScrollReset?: ReactRouterLinkProps['preventScrollReset'];
+  replace?: ReactRouterLinkProps['replace'];
+  state?: ReactRouterLinkProps['state'];
 }
 
 /**
  * A context-aware version of Link (from react-router) that falls
  * back to <a> if there is no router present
  */
-function BaseLink({disabled, to, forwardedRef, ...props}: LinkProps): React.ReactElement {
+const Link = styled(({disabled, to, ...props}: LinkProps) => {
   const location = useLocation();
   to = normalizeUrl(to, location);
 
   if (!disabled && location) {
-    return <RouterLink to={to} ref={forwardedRef as any} {...props} />;
+    return <RouterLink to={locationDescriptorToTo(to)} {...props} />;
   }
 
-  return <a href={typeof to === 'string' ? to : ''} ref={forwardedRef} {...props} />;
-}
+  return <Anchor href={typeof to === 'string' ? to : ''} {...props} />;
+})`
+  ${linkStyles}
+`;
 
-// Re-assign to Link to make auto-importing smarter
-const Link = styled(
-  forwardRef<HTMLAnchorElement, Omit<LinkProps, 'forwardedRef'>>((props, ref) => (
-    <BaseLink forwardedRef={ref} {...props} />
-  ))
-)`
+export const Anchor = styled('a', {
+  shouldForwardProp: prop =>
+    typeof prop === 'string' && isPropValid(prop) && prop !== 'disabled',
+})<{disabled?: boolean}>`
   ${linkStyles}
 `;
 

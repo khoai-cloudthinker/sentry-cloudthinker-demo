@@ -1,13 +1,102 @@
+import type {ListState} from '@react-stately/list';
+import type {Key} from '@react-types/shared';
+
+import type {FieldDefinitionGetter} from 'sentry/components/searchQueryBuilder/types';
 import {
-  filterTypeConfig,
-  interchangeableFilterOperators,
+  BooleanOperator,
+  FilterType,
   type ParseResult,
   type ParseResultToken,
-  type TermOperator,
+  parseSearch,
+  type SearchConfig,
   Token,
   type TokenResult,
 } from 'sentry/components/searchSyntax/parser';
-import {escapeDoubleQuotes} from 'sentry/utils';
+import {SavedSearchType, type TagCollection} from 'sentry/types/group';
+import {FieldValueType} from 'sentry/utils/fields';
+
+export const INTERFACE_TYPE_LOCALSTORAGE_KEY = 'search-query-builder-interface';
+
+function getSearchConfigFromKeys(
+  keys: TagCollection,
+  getFieldDefinition: FieldDefinitionGetter
+): Partial<SearchConfig> {
+  const config = {
+    textOperatorKeys: new Set<string>(),
+    booleanKeys: new Set<string>(),
+    numericKeys: new Set<string>(),
+    dateKeys: new Set<string>(),
+    durationKeys: new Set<string>(),
+    percentageKeys: new Set<string>(),
+    sizeKeys: new Set<string>(),
+  } satisfies Partial<SearchConfig>;
+
+  for (const key in keys) {
+    const fieldDef = getFieldDefinition(key);
+    if (!fieldDef) {
+      continue;
+    }
+
+    if (fieldDef.allowComparisonOperators) {
+      config.textOperatorKeys.add(key);
+    }
+
+    switch (fieldDef.valueType) {
+      case FieldValueType.BOOLEAN:
+        config.booleanKeys.add(key);
+        break;
+      case FieldValueType.NUMBER:
+      case FieldValueType.INTEGER:
+      case FieldValueType.PERCENTAGE:
+        config.numericKeys.add(key);
+        break;
+      case FieldValueType.DATE:
+        config.dateKeys.add(key);
+        break;
+      case FieldValueType.DURATION:
+        config.durationKeys.add(key);
+        break;
+      case FieldValueType.SIZE:
+        config.sizeKeys.add(key);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return config;
+}
+
+export function parseQueryBuilderValue(
+  value: string,
+  getFieldDefinition: FieldDefinitionGetter,
+  options?: {
+    filterKeys: TagCollection;
+    disallowFreeText?: boolean;
+    disallowLogicalOperators?: boolean;
+    disallowUnsupportedFilters?: boolean;
+    disallowWildcard?: boolean;
+    getFilterTokenWarning?: (key: string) => React.ReactNode;
+    invalidMessages?: SearchConfig['invalidMessages'];
+  }
+): ParseResult | null {
+  return collapseTextTokens(
+    parseSearch(value || ' ', {
+      flattenParenGroups: true,
+      disallowFreeText: options?.disallowFreeText,
+      getFilterTokenWarning: options?.getFilterTokenWarning,
+      validateKeys: options?.disallowUnsupportedFilters,
+      disallowWildcard: options?.disallowWildcard,
+      disallowedLogicalOperators: options?.disallowLogicalOperators
+        ? new Set([BooleanOperator.AND, BooleanOperator.OR])
+        : undefined,
+      disallowParens: options?.disallowLogicalOperators,
+      ...getSearchConfigFromKeys(options?.filterKeys ?? {}, getFieldDefinition),
+      invalidMessages: options?.invalidMessages,
+      supportedTags: options?.filterKeys,
+    })
+  );
+}
 
 /**
  * Generates a unique key for the given token.
@@ -21,9 +110,15 @@ import {escapeDoubleQuotes} from 'sentry/utils';
  */
 export function makeTokenKey(token: ParseResultToken, allTokens: ParseResult | null) {
   const tokenTypeIndex =
-    allTokens?.filter(t => t.type === token.type).indexOf(token) ?? 0;
+    allTokens?.filter(tk => tk.type === token.type).indexOf(token) ?? 0;
 
   return `${token.type}:${tokenTypeIndex}`;
+}
+
+export function parseTokenKey(key: string) {
+  const [tokenType, indexStr] = key.split(':');
+  const index = parseInt(indexStr!, 10);
+  return {tokenType, index};
 }
 
 const isSimpleTextToken = (
@@ -53,12 +148,19 @@ export function collapseTextTokens(tokens: ParseResult | null) {
       return [token];
     }
 
-    const lastToken = acc[acc.length - 1];
+    const lastToken = acc[acc.length - 1]!;
 
     if (isSimpleTextToken(token) && isSimpleTextToken(lastToken)) {
-      lastToken.value += token.value;
-      lastToken.text += token.text;
-      lastToken.location.end = token.location.end;
+      const freeTextToken = lastToken as TokenResult<Token.FREE_TEXT>;
+      freeTextToken.value += token.value;
+      freeTextToken.text += token.text;
+      freeTextToken.location.end = token.location.end;
+
+      if (token.type === Token.FREE_TEXT) {
+        freeTextToken.quoted = freeTextToken.quoted || token.quoted;
+        freeTextToken.invalid = freeTextToken.invalid ?? token.invalid;
+      }
+
       return acc;
     }
 
@@ -66,44 +168,75 @@ export function collapseTextTokens(tokens: ParseResult | null) {
   }, []);
 }
 
-export function getValidOpsForFilter(
-  filterToken: TokenResult<Token.FILTER>
-): readonly TermOperator[] {
-  // If the token is invalid we want to use the possible expected types as our filter type
-  const validTypes = filterToken.invalid?.expectedType ?? [filterToken.filter];
-
-  // Determine any interchangeable filter types for our valid types
-  const interchangeableTypes = validTypes.map(
-    type => interchangeableFilterOperators[type] ?? []
-  );
-
-  // Combine all types
-  const allValidTypes = [...new Set([...validTypes, ...interchangeableTypes.flat()])];
-
-  // Find all valid operations
-  const validOps = new Set<TermOperator>(
-    allValidTypes.flatMap(type => filterTypeConfig[type].validOps)
-  );
-
-  return [...validOps];
-}
-
-export function escapeTagValue(value: string): string {
-  // Wrap in quotes if there is a space
-  return value.includes(' ') || value.includes('"')
-    ? `"${escapeDoubleQuotes(value)}"`
-    : value;
-}
-
-export function unescapeTagValue(value: string): string {
-  return value.replace(/\\"/g, '"');
-}
-
-export function formatFilterValue(token: TokenResult<Token.FILTER>): string {
-  switch (token.value.type) {
-    case Token.VALUE_TEXT:
-      return unescapeTagValue(token.value.value);
-    default:
-      return token.value.text;
+export function tokenIsInvalid(token: TokenResult<Token>) {
+  if (
+    token.type !== Token.FILTER &&
+    token.type !== Token.FREE_TEXT &&
+    token.type !== Token.LOGIC_BOOLEAN
+  ) {
+    return false;
   }
+
+  return Boolean(token.invalid);
+}
+
+export function queryIsValid(parsedQuery: ParseResult | null) {
+  if (!parsedQuery) {
+    return false;
+  }
+
+  return !parsedQuery.some(tokenIsInvalid);
+}
+
+export function isDateToken(token: TokenResult<Token.FILTER>) {
+  return [FilterType.DATE, FilterType.RELATIVE_DATE, FilterType.SPECIFIC_DATE].includes(
+    token.filter
+  );
+}
+
+export function recentSearchTypeToLabel(type: SavedSearchType | undefined) {
+  switch (type) {
+    case SavedSearchType.ISSUE:
+      return 'issues';
+    case SavedSearchType.EVENT:
+      return 'events';
+    case SavedSearchType.METRIC:
+      return 'metrics';
+    case SavedSearchType.REPLAY:
+      return 'replays';
+    case SavedSearchType.SESSION:
+      return 'sessions';
+    case SavedSearchType.SPAN:
+      return 'spans';
+    case SavedSearchType.LOG:
+      return 'logs';
+    default:
+      return 'none';
+  }
+}
+
+export function findNearestFreeTextKey(
+  state: ListState<ParseResultToken>,
+  startKey: Key | null,
+  direction: 'right' | 'left'
+): Key | null {
+  let key: Key | null = startKey;
+  while (key) {
+    const item = state.collection.getItem(key);
+    if (!item) {
+      break;
+    }
+    if (item.value?.type === Token.FREE_TEXT) {
+      return key;
+    }
+    key = (direction === 'right' ? item.nextKey : item.prevKey) ?? null;
+  }
+
+  if (key) {
+    return key;
+  }
+
+  return direction === 'right'
+    ? state.collection.getLastKey()
+    : state.collection.getFirstKey();
 }

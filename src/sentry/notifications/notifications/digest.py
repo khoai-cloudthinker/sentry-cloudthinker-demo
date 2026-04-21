@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from sentry import analytics, features
 from sentry.db.models import Model
-from sentry.digests import Digest
+from sentry.digests.notifications import DigestInfo
 from sentry.digests.utils import (
     get_digest_as_context,
     get_participants_by_event,
@@ -16,23 +16,23 @@ from sentry.digests.utils import (
     should_get_personalized_digests,
 )
 from sentry.eventstore.models import Event
+from sentry.integrations.types import ExternalProviders
 from sentry.notifications.notifications.base import ProjectNotification
 from sentry.notifications.notify import notify
 from sentry.notifications.types import ActionTargetType, FallthroughChoiceType, UnsubscribeContext
-from sentry.notifications.utils import (
-    NotificationRuleDetails,
-    get_email_link_extra_params,
-    get_integration_link,
-    get_rules,
-    has_alert_integration,
-)
+from sentry.notifications.utils import has_alert_integration
 from sentry.notifications.utils.digest import (
     get_digest_subject,
     send_as_alert_notification,
     should_send_as_alert_notification,
 )
+from sentry.notifications.utils.links import (
+    get_email_link_extra_params,
+    get_integration_link,
+    get_rules,
+)
 from sentry.types.actor import Actor
-from sentry.types.integrations import ExternalProviders
+from sentry.types.rules import NotificationRuleDetails
 
 if TYPE_CHECKING:
     from sentry.models.organization import Organization
@@ -49,7 +49,7 @@ class DigestNotification(ProjectNotification):
     def __init__(
         self,
         project: Project,
-        digest: Digest,
+        digest: DigestInfo,
         target_type: ActionTargetType,
         target_identifier: int | None = None,
         fallthrough_choice: FallthroughChoiceType | None = None,
@@ -106,7 +106,7 @@ class DigestNotification(ProjectNotification):
         return self.project
 
     def get_context(self) -> MutableMapping[str, Any]:
-        rule_details = get_rules(list(self.digest.keys()), self.project.organization, self.project)
+        rule_details = get_rules(list(self.digest.digest), self.project.organization, self.project)
         context = DigestNotification.build_context(
             self.digest,
             self.project,
@@ -117,20 +117,26 @@ class DigestNotification(ProjectNotification):
 
         sentry_query_params = self.get_sentry_query_params(ExternalProviders.EMAIL)
 
-        snooze_alert = len(rule_details) > 0
-        snooze_alert_urls = {
-            rule.id: f"{rule.status_url}{sentry_query_params}&{urlencode({'mute': '1'})}"
-            for rule in rule_details
-        }
+        if not features.has("organizations:workflow-engine-ui-links", self.project.organization):
+            # TODO(iamrajjoshi): This actually mutes a rule for a user, something we have not ported over in the new system
+            # By not including this context, the template will not show the mute button
+            snooze_alert = len(rule_details) > 0
+            snooze_alert_urls = {
+                rule.id: f"{rule.status_url}{sentry_query_params}&{urlencode({'mute': '1'})}"
+                for rule in rule_details
+            }
 
-        context["snooze_alert"] = snooze_alert
-        context["snooze_alert_urls"] = snooze_alert_urls
+            context["snooze_alert"] = snooze_alert
+            context["snooze_alert_urls"] = snooze_alert_urls
+        else:
+            context["snooze_alert"] = False
+            context["snooze_alert_urls"] = None
 
         return context
 
     @staticmethod
     def build_context(
-        digest: Digest,
+        digest: DigestInfo,
         project: Project,
         organization: Organization,
         rule_details: Sequence[NotificationRuleDetails],
@@ -140,7 +146,9 @@ class DigestNotification(ProjectNotification):
         has_session_replay = features.has("organizations:session-replay", organization)
         show_replay_link = features.has("organizations:session-replay-issue-emails", organization)
         return {
-            **get_digest_as_context(digest),
+            **get_digest_as_context(digest.digest),
+            "event_counts": digest.event_counts,
+            "user_counts": digest.user_counts,
             "has_alert_integration": has_alert_integration(project),
             "project": project,
             "slack_link": get_integration_link(organization, "slack"),
@@ -160,7 +168,7 @@ class DigestNotification(ProjectNotification):
         participants_by_provider_by_event: Mapping[Event, Mapping[ExternalProviders, set[Actor]]],
     ) -> Mapping[Actor, Mapping[str, Any]]:
         personalized_digests = get_personalized_digests(
-            self.digest, participants_by_provider_by_event
+            self.digest.digest, participants_by_provider_by_event
         )
         return {
             actor: get_digest_as_context(digest) for actor, digest in personalized_digests.items()
@@ -176,7 +184,7 @@ class DigestNotification(ProjectNotification):
             )
 
         participants_by_provider_by_event = get_participants_by_event(
-            self.digest,
+            self.digest.digest,
             self.project,
             self.target_type,
             self.target_identifier,
@@ -208,6 +216,8 @@ class DigestNotification(ProjectNotification):
                 "team_ids": team_ids,
                 "user_ids": user_ids,
                 "notification_uuid": self.notification_uuid,
+                "number_of_rules": len(shared_context.get("rules_details", [])),
+                "group_count": len(shared_context.get("counts", [])),
             },
         )
 
@@ -230,7 +240,7 @@ class DigestNotification(ProjectNotification):
 
     def get_log_params(self, recipient: Actor) -> Mapping[str, Any]:
         try:
-            alert_id = list(self.digest.keys())[0].id
+            alert_id = list(self.digest.digest)[0].id
         except Exception:
             alert_id = None
 

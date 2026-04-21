@@ -9,11 +9,11 @@ from sentry import roles
 from sentry.backup.scopes import RelocationScope
 from sentry.db.models import BoundedBigIntegerField, sane_repr
 from sentry.db.models.base import Model, control_silo_model
+from sentry.hybridcloud.rpc import IDEMPOTENCY_KEY_LENGTH, REGION_NAME_LENGTH
 from sentry.models.organization import OrganizationStatus
-from sentry.services.hybrid_cloud import IDEMPOTENCY_KEY_LENGTH, REGION_NAME_LENGTH
 
 if TYPE_CHECKING:
-    from sentry.services.hybrid_cloud.organization import RpcOrganizationMappingFlags
+    from sentry.organizations.services.organization import RpcOrganizationMappingFlags
 
 
 @control_silo_model
@@ -41,14 +41,17 @@ class OrganizationMapping(Model):
     status = BoundedBigIntegerField(choices=OrganizationStatus.as_choices(), null=True)
 
     # Replicated from the Organization.flags attribute
-    allow_joinleave = models.BooleanField(default=False)
-    enhanced_privacy = models.BooleanField(default=False)
-    require_2fa = models.BooleanField(default=False)
-    early_adopter = models.BooleanField(default=False)
-    disable_shared_issues = models.BooleanField(default=False)
-    disable_new_visibility_features = models.BooleanField(default=False)
-    require_email_verification = models.BooleanField(default=False)
-    codecov_access = models.BooleanField(default=False)
+    allow_joinleave = models.BooleanField(default=False, db_default=False)
+    enhanced_privacy = models.BooleanField(default=False, db_default=False)
+    require_2fa = models.BooleanField(default=False, db_default=False)
+    early_adopter = models.BooleanField(default=False, db_default=False)
+    disable_shared_issues = models.BooleanField(default=False, db_default=False)
+    disable_new_visibility_features = models.BooleanField(default=False, db_default=False)
+    require_email_verification = models.BooleanField(default=False, db_default=False)
+    codecov_access = models.BooleanField(default=False, db_default=False)
+    disable_member_project_creation = models.BooleanField(default=False, db_default=False)
+    prevent_superuser_access = models.BooleanField(default=False, db_default=False)
+    disable_member_invite = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         app_label = "sentry"
@@ -86,7 +89,7 @@ class OrganizationMapping(Model):
 
     @property
     def flags(self) -> RpcOrganizationMappingFlags:
-        from sentry.services.hybrid_cloud.organization_mapping.serial import (
+        from sentry.hybridcloud.services.organization_mapping.serial import (
             serialize_organization_mapping_flags,
         )
 

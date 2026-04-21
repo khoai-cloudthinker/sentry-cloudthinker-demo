@@ -14,13 +14,11 @@ import {openModal} from 'sentry/actionCreators/modal';
 import EditHighlightsModal, {
   type EditHighlightsModalProps,
 } from 'sentry/components/events/highlights/editHighlightsModal';
-import {
-  TEST_EVENT_CONTEXTS,
-  TEST_EVENT_TAGS,
-} from 'sentry/components/events/highlights/util.spec';
 import ModalStore from 'sentry/stores/modalStore';
-import type {Project} from 'sentry/types';
+import type {Project} from 'sentry/types/project';
 import * as analytics from 'sentry/utils/analytics';
+
+import {TEST_EVENT_CONTEXTS, TEST_EVENT_TAGS} from './testUtils';
 
 describe('EditHighlightsModal', function () {
   const organization = OrganizationFixture();
@@ -80,11 +78,11 @@ describe('EditHighlightsModal', function () {
     MockApiClient.clearMockResponses();
     jest.resetAllMocks();
     ModalStore.reset();
-    renderGlobalModal();
   });
 
   it('should renders with basic functions', async function () {
     renderModal({highlightContext: {}, highlightTags: []});
+    renderGlobalModal();
     expect(screen.getByText('Edit Event Highlights')).toBeInTheDocument();
     expect(screen.getByTestId('highlights-preview-section')).toBeInTheDocument();
     expect(screen.getByTestId('highlights-empty-preview')).toBeInTheDocument();
@@ -134,6 +132,7 @@ describe('EditHighlightsModal', function () {
       body: project,
     });
     renderModal();
+    renderGlobalModal();
 
     // Existing Tags and Context Keys should be highlighted
     const previewSection = screen.getByTestId('highlights-preview-section');
@@ -153,7 +152,7 @@ describe('EditHighlightsModal', function () {
     const previewCtxButtons = screen.queryAllByTestId('highlights-remove-ctx');
     expect(previewCtxButtons).toHaveLength(highlightContextTitles.length);
 
-    await userEvent.click(previewTagButtons[0]);
+    await userEvent.click(previewTagButtons[0]!);
     expect(analyticsSpy).toHaveBeenCalledWith(
       'highlights.edit_modal.remove_tag',
       expect.anything()
@@ -162,7 +161,7 @@ describe('EditHighlightsModal', function () {
       previewTagButtons.length - 1
     );
 
-    await userEvent.click(previewCtxButtons[0]);
+    await userEvent.click(previewCtxButtons[0]!);
     expect(analyticsSpy).toHaveBeenCalledWith(
       'highlights.edit_modal.remove_context_key',
       expect.anything()
@@ -203,6 +202,7 @@ describe('EditHighlightsModal', function () {
       body: project,
     });
     renderModal({highlightContext: {}});
+    renderGlobalModal();
 
     const tagSection = screen.getByTestId('highlights-tag-section');
     const previewSection = screen.getByTestId('highlights-preview-section');
@@ -263,6 +263,7 @@ describe('EditHighlightsModal', function () {
       body: project,
     });
     renderModal({highlightTags: []});
+    renderGlobalModal();
 
     const ctxSection = screen.getByTestId('highlights-context-section');
     const previewSection = screen.getByTestId('highlights-preview-section');
@@ -315,7 +316,7 @@ describe('EditHighlightsModal', function () {
       'Runtime: Name',
     ]);
     allHighlightCtxTitles.forEach(title => {
-      const previewCtxItem = within(previewSection).getByText(title) as HTMLElement;
+      const previewCtxItem = within(previewSection).getByText(title);
       const removeButton = previewCtxItem?.closest(
         "div[data-test-id='highlights-preview-ctx']"
       )?.previousSibling;
@@ -344,6 +345,7 @@ describe('EditHighlightsModal', function () {
 
   it('should update sections from search input', async function () {
     renderModal();
+    renderGlobalModal();
     const tagCount = TEST_EVENT_TAGS.length;
     expect(screen.getAllByTestId('highlight-tag-option')).toHaveLength(tagCount);
     const tagInput = screen.getByTestId('highlights-tag-search');

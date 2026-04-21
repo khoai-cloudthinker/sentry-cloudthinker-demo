@@ -2,7 +2,7 @@ import type {ReactNode} from 'react';
 import {useCallback, useState} from 'react';
 import type {Location} from 'history';
 
-import SwitchButton from 'sentry/components/switchButton';
+import {Switch} from 'sentry/components/core/switch';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
@@ -75,7 +75,12 @@ export function OnDemandControlProvider({
  *    can't be on-demand because they are part of errors. (eg. error.type, message, stack, etc.)
  */
 export function isOnDemandMetricWidget(widget: Widget): boolean {
-  if (widget.widgetType !== WidgetType.DISCOVER) {
+  if (
+    !(
+      widget.widgetType === WidgetType.DISCOVER ||
+      widget.widgetType === WidgetType.TRANSACTIONS
+    )
+  ) {
     return false;
   }
 
@@ -93,6 +98,18 @@ export function isOnDemandMetricWidget(widget: Widget): boolean {
   return true;
 }
 
+/**
+ * On-demand doesn't include 'release'
+ */
+const doesWidgetHaveReleaseConditions = (widget: Widget) =>
+  widget.queries.some(q => q.conditions.includes('release:'));
+
+/**
+ * Check the extraction state for any widgets exceeding spec limit / cardinality limit etc.
+ */
+const doesWidgetHaveDisabledOnDemand = (widget: Widget) =>
+  widget.queries.some(q => q.onDemand?.some(d => !d.enabled));
+
 export const shouldUseOnDemandMetrics = (
   organization: Organization,
   widget: Widget,
@@ -104,6 +121,14 @@ export const shouldUseOnDemandMetrics = (
 
   if (onDemandControlContext?.isControlEnabled) {
     return onDemandControlContext.forceOnDemand;
+  }
+
+  if (doesWidgetHaveReleaseConditions(widget)) {
+    return false;
+  }
+
+  if (doesWidgetHaveDisabledOnDemand(widget)) {
+    return false;
   }
 
   return isOnDemandMetricWidget(widget);
@@ -133,7 +158,7 @@ export function ToggleOnDemand() {
       }}
     >
       {t('On-demand metrics')}
-      <SwitchButton isActive={onDemand.forceOnDemand} size="sm" toggle={toggle} />
+      <Switch checked={onDemand.forceOnDemand} size="sm" onChange={toggle} />
     </FlexContainer>
   );
 }

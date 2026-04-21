@@ -1,4 +1,4 @@
-import Alert from 'sentry/components/alert';
+import {Alert} from 'sentry/components/core/alert';
 import ExternalLink from 'sentry/components/links/externalLink';
 import {IconInfo} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
@@ -11,17 +11,12 @@ export default function ReplayUnsupportedAlert({projectSlug}: Props) {
   const docsLink = (
     <ExternalLink href="https://docs.sentry.io/product/session-replay/getting-started/#supported-sdks" />
   );
-  const waitlistLink = <ExternalLink href="https://sentry.io/lp/mobile-replay-beta/" />;
   return (
-    <Alert icon={<IconInfo />}>
+    <Alert type="info" icon={<IconInfo />}>
       <strong>{t(`Session Replay isn't available for %s.`, projectSlug)}</strong>{' '}
-      {tct(
-        `Currently, [docsLink:Web is supported], and Mobile is being developed. Join our [waitlistLink:waitlist].`,
-        {
-          docsLink,
-          waitlistLink,
-        }
-      )}
+      {tct(`[docsLink: See our docs] to find out which platforms are supported.`, {
+        docsLink,
+      })}
     </Alert>
   );
 }

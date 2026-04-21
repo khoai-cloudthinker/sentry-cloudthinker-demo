@@ -6,7 +6,7 @@ export type FineTuneField = {
   title: string;
   type: 'select';
   defaultValue?: string;
-  options?: SelectValue<string>[];
+  options?: Array<SelectValue<string>>;
 };
 
 // TODO: clean up unused fields
@@ -83,6 +83,17 @@ export const ACCOUNT_NOTIFICATION_FIELDS: Record<string, FineTuneField> = {
     ),
     type: 'select',
     defaultValue: '1',
+    options: [
+      {value: '1', label: t('On')},
+      {value: '0', label: t('Off')},
+    ],
+  },
+  brokenMonitors: {
+    title: t('Broken Cron Monitors'),
+    description: t(
+      'Notifications for Cron Monitors that have been in a failing state for a prolonged period of time'
+    ),
+    type: 'select',
     options: [
       {value: '1', label: t('On')},
       {value: '0', label: t('Off')},

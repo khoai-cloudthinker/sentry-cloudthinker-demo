@@ -37,31 +37,30 @@ type TestCase = {
 /**
  * Normalize results to match the json test cases
  */
-const normalizeResult = (tokens: TokenResult<Token>[]) =>
+const normalizeResult = (tokens: Array<TokenResult<Token>>) =>
   treeTransformer({
     tree: tokens,
     transform: token => {
       // XXX: This attempts to keep the test data simple, only including keys
       // that are really needed to validate functionality.
 
-      // @ts-expect-error
+      // @ts-expect-error keep test data simple
       delete token.location;
-      // @ts-expect-error
+      // @ts-expect-error keep test data simple
       delete token.text;
-      // @ts-expect-error
+      // @ts-expect-error keep test data simple
       delete token.config;
 
       if (!parse) {
-        // @ts-expect-error
+        // @ts-expect-error keep test data simple
         delete token.parsed;
       }
 
-      // token warnings only exist in the FE atm
-      // @ts-expect-error
+      // @ts-expect-error token warnings only exist in the FE atm
       delete token.warning;
 
       if (token.type === Token.FILTER && token.invalid === null) {
-        // @ts-expect-error
+        // @ts-expect-error keep test data simple
         delete token.invalid;
       }
 
@@ -127,9 +126,9 @@ describe('searchSyntax/parser', function () {
     const barTag = result[7] as TokenResult<Token.FILTER>;
 
     expect(foo.warning).toBe('foo warning');
-    expect(bar.warning).toBe(null);
+    expect(bar.warning).toBeNull();
     expect(fooTag.warning).toBe('foo warning');
-    expect(barTag.warning).toBe(null);
+    expect(barTag.warning).toBeNull();
   });
 
   it('applies disallowFreeText', () => {
@@ -149,7 +148,7 @@ describe('searchSyntax/parser', function () {
     const foo = result[1] as TokenResult<Token.FILTER>;
     const test = result[3] as TokenResult<Token.FREE_TEXT>;
 
-    expect(foo.invalid).toBe(null);
+    expect(foo.invalid).toBeNull();
     expect(test.invalid).toEqual({
       type: InvalidReason.FREE_TEXT_NOT_ALLOWED,
       reason: 'Custom message',
@@ -174,12 +173,12 @@ describe('searchSyntax/parser', function () {
     const or = result[3] as TokenResult<Token.LOGIC_BOOLEAN>;
     const and = result[5] as TokenResult<Token.LOGIC_BOOLEAN>;
 
-    expect(foo.invalid).toBe(null);
+    expect(foo.invalid).toBeNull();
     expect(or.invalid).toEqual({
       type: InvalidReason.LOGICAL_OR_NOT_ALLOWED,
       reason: 'Custom message',
     });
-    expect(and.invalid).toBe(null);
+    expect(and.invalid).toBeNull();
   });
 
   it('applies disallowLogicalOperators (AND)', () => {
@@ -200,11 +199,165 @@ describe('searchSyntax/parser', function () {
     const or = result[3] as TokenResult<Token.LOGIC_BOOLEAN>;
     const and = result[5] as TokenResult<Token.LOGIC_BOOLEAN>;
 
-    expect(foo.invalid).toBe(null);
-    expect(or.invalid).toBe(null);
+    expect(foo.invalid).toBeNull();
+    expect(or.invalid).toBeNull();
     expect(and.invalid).toEqual({
       type: InvalidReason.LOGICAL_AND_NOT_ALLOWED,
       reason: 'Custom message',
+    });
+  });
+
+  it('applies disallowNegation', () => {
+    const result = parseSearch('!foo:bar', {
+      disallowNegation: true,
+      invalidMessages: {
+        [InvalidReason.NEGATION_NOT_ALLOWED]: 'Custom message',
+      },
+    });
+
+    // check with error to satisfy type checker
+    if (result === null) {
+      throw new Error('Parsed result as null');
+    }
+    expect(result).toHaveLength(3);
+
+    const foo = result[1] as TokenResult<Token.FILTER>;
+
+    expect(foo.negated).toBe(true);
+    expect(foo.invalid).toEqual({
+      type: InvalidReason.NEGATION_NOT_ALLOWED,
+      reason: 'Custom message',
+    });
+  });
+
+  describe('flattenParenGroups', () => {
+    it('tokenizes mismatched parens with flattenParenGroups=true', () => {
+      const result = parseSearch('foo(', {
+        flattenParenGroups: true,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      // foo( is parsed as free text a single paren
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({type: Token.FREE_TEXT}),
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.L_PAREN,
+          value: '(',
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
+    });
+
+    it('tokenizes matching parens with flattenParenGroups=true', () => {
+      const result = parseSearch('(foo)', {
+        flattenParenGroups: true,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      // (foo) is parsed as free text and two parens
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.L_PAREN,
+          value: '(',
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({type: Token.FREE_TEXT}),
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.R_PAREN,
+          value: ')',
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
+    });
+
+    it('tokenizes mismatched left paren with flattenParenGroups=false', () => {
+      const result = parseSearch('foo(', {
+        flattenParenGroups: false,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      // foo( is parsed as free text and a paren
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({type: Token.FREE_TEXT}),
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.L_PAREN,
+          value: '(',
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
+    });
+
+    it('tokenizes mismatched right paren with flattenParenGroups=false', () => {
+      const result = parseSearch('foo)', {
+        flattenParenGroups: false,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      // foo( is parsed as free text and a paren
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({type: Token.FREE_TEXT}),
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.R_PAREN,
+          value: ')',
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
+    });
+
+    it('parses matching parens as logic group with flattenParenGroups=false', () => {
+      const result = parseSearch('(foo)', {
+        flattenParenGroups: false,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      // (foo) is parsed as a logic group
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({type: Token.LOGIC_GROUP}),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
+    });
+
+    it('tokenizes empty matched parens and flattenParenGroups=false', () => {
+      const result = parseSearch('()', {
+        flattenParenGroups: false,
+      });
+
+      if (result === null) {
+        throw new Error('Parsed result as null');
+      }
+
+      expect(result).toEqual([
+        expect.objectContaining({type: Token.SPACES}),
+        expect.objectContaining({
+          type: Token.LOGIC_GROUP,
+          inner: [expect.objectContaining({type: Token.SPACES})],
+        }),
+        expect.objectContaining({type: Token.SPACES}),
+      ]);
     });
   });
 });

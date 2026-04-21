@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import functools
 import uuid
 import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from typing import Any
 
 import sentry_sdk
 from django.conf import settings
 from django.db.models import Prefetch
-from sentry_sdk.tracing import Span
 from snuba_sdk import (
     Column,
     Condition,
@@ -35,11 +34,13 @@ from sentry.replays.lib.storage import (
     storage_kv,
 )
 from sentry.replays.models import ReplayRecordingSegment
+from sentry.replays.usecases.pack import unpack
 from sentry.utils.snuba import raw_snql_query
 
 # METADATA QUERY BEHAVIOR.
 
 
+@sentry_sdk.trace
 def fetch_segments_metadata(
     project_id: int,
     replay_id: str,
@@ -73,6 +74,7 @@ def fetch_segment_metadata(
     return fetch_direct_storage_segment_meta(project_id, replay_id, segment_id)
 
 
+@sentry_sdk.trace
 def fetch_filestore_segments_meta(
     project_id: int,
     replay_id: str,
@@ -80,7 +82,7 @@ def fetch_filestore_segments_meta(
     limit: int,
 ) -> list[RecordingSegmentStorageMeta]:
     """Return filestore metadata derived from our Postgres table."""
-    segments: list[ReplayRecordingSegment] = (
+    segments = (
         ReplayRecordingSegment.objects.filter(project_id=project_id, replay_id=replay_id)
         .order_by("segment_id")
         .all()[offset : limit + offset]
@@ -135,6 +137,7 @@ def fetch_filestore_segment_meta(
     )
 
 
+@sentry_sdk.trace
 def fetch_direct_storage_segments_meta(
     project_id: int,
     replay_id: str,
@@ -169,6 +172,7 @@ def fetch_direct_storage_segment_meta(
         return results[0]
 
 
+@sentry_sdk.trace
 def has_archived_segment(project_id: int, replay_id: str) -> bool:
     """Return true if an archive row exists for this replay."""
     snuba_request = Request(
@@ -251,63 +255,66 @@ def segment_row_to_storage_meta(
 # BLOB DOWNLOAD BEHAVIOR.
 
 
-def download_video(segment: RecordingSegmentStorageMeta) -> bytes | None:
-    return storage_kv.get(make_video_filename(segment))
-
-
+@sentry_sdk.trace
 def download_segments(segments: list[RecordingSegmentStorageMeta]) -> Iterator[bytes]:
     """Download segment data from remote storage."""
+    yield b"["
 
-    # start a sentry transaction to pass to the thread pool workers
-    with sentry_sdk.start_span(op="download_segments", description="thread_pool") as span:
-        download_segment_with_fixed_args = functools.partial(
-            download_segment,
-            span=span,
-        )
-        current_hub = sentry_sdk.Hub.current
+    for i, segment in iter_segment_data(segments):
+        yield segment
+        if i < len(segments) - 1:
+            yield b","
 
-        yield b"["
-        # Map all of the segments to a worker process for download.
-        with ThreadPoolExecutor(max_workers=10) as exe:
-            with sentry_sdk.Hub(current_hub):
-                results = exe.map(download_segment_with_fixed_args, segments)
-
-            for i, result in enumerate(results):
-                if result is None:
-                    yield b"[]"
-                else:
-                    yield result
-
-                if i < len(segments) - 1:
-                    yield b","
-        yield b"]"
+    yield b"]"
 
 
-def download_segment(
-    segment: RecordingSegmentStorageMeta,
-    span: Span,
-) -> bytes | None:
-    """Return the segment blob data."""
-    with span.start_child(
-        op="download_segment",
-        description="thread_task",
-    ):
-        driver = filestore if segment.file_id else storage
-        with sentry_sdk.start_span(
-            op="download_segment",
-            description="download",
-        ):
-            result = driver.get(segment)
+def iter_segment_data(
+    segments: list[RecordingSegmentStorageMeta],
+) -> Iterator[tuple[int, memoryview]]:
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        segment_data = pool.map(_download_segment, segments)
+
+    for i, result in enumerate(segment_data):
         if result is None:
-            return None
-
-        with sentry_sdk.start_span(
-            op="download_segment",
-            description="decompress",
-        ):
-            return decompress(result)
+            yield i, memoryview(b"[]")
+        else:
+            yield i, result[1]
 
 
+def download_segment(segment: RecordingSegmentStorageMeta, span: Any) -> bytes:
+    results = _download_segment(segment)
+    return results[1] if results is not None else b"[]"
+
+
+def download_video(segment: RecordingSegmentStorageMeta) -> bytes | None:
+    result = _download_segment(segment)
+    if result is None:
+        return storage_kv.get(make_video_filename(segment))
+
+    video, _ = result
+    if video is None:
+        # Fallback -- video was saved separately. This could be removed
+        # post GA if we don't care about breaking beta customers old
+        # replays.
+        return storage_kv.get(make_video_filename(segment))
+    else:
+        return video
+
+
+def _download_segment(
+    segment: RecordingSegmentStorageMeta,
+) -> tuple[memoryview | None, memoryview] | None:
+    driver = filestore if segment.file_id else storage
+
+    result = driver.get(segment)
+    if result is None:
+        return None
+
+    decompressed = decompress(result)
+    return unpack(decompressed)
+
+
+@sentry_sdk.trace
 def decompress(buffer: bytes) -> bytes:
     """Return decompressed output."""
     # If the file starts with a valid JSON character we assume its uncompressed.

@@ -43,7 +43,7 @@ describe('releases/utils', () => {
       });
     });
 
-    it('adds 1 minute to end if start and end are within same minute', () => {
+    it('adds 1 second to end if start and end are within same minute', () => {
       expect(
         getReleaseBounds(
           ReleaseFixture({
@@ -53,7 +53,7 @@ describe('releases/utils', () => {
         )
       ).toEqual({
         releaseStart: '2020-03-23T01:02:00Z',
-        releaseEnd: '2020-03-23T01:03:59Z',
+        releaseEnd: '2020-03-23T01:03:00Z',
         type: 'normal',
       });
     });
@@ -105,12 +105,12 @@ describe('releases/utils', () => {
   });
 
   describe('getReleaseParams', () => {
-    const {routerContext} = initializeOrg();
+    const {router} = initializeOrg();
     const releaseBounds = getReleaseBounds(ReleaseFixture());
 
     it('returns params related to a release', () => {
       const location = {
-        ...routerContext.location,
+        ...router.location,
         query: {
           pageStatsPeriod: '30d',
           project: ['456'],
@@ -134,7 +134,7 @@ describe('releases/utils', () => {
     it('returns release start/end if no other datetime is present', () => {
       expect(
         getReleaseParams({
-          location: {...routerContext.location, query: {}},
+          location: {...router.location, query: {}},
           releaseBounds,
         })
       ).toEqual({
@@ -147,7 +147,7 @@ describe('releases/utils', () => {
       expect(
         getReleaseParams({
           location: {
-            ...routerContext.location,
+            ...router.location,
             query: {pageStart: '2021-03-23T01:02:30Z', pageEnd: '2022-03-23T01:02:30Z'},
           },
           releaseBounds,

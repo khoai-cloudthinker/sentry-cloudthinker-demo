@@ -1,7 +1,7 @@
 import {trimPackage} from 'sentry/components/events/interfaces/frame/utils';
-import type {ExceptionValue, Frame} from 'sentry/types';
+import type {ExceptionValue, Frame} from 'sentry/types/event';
 import type {StacktraceType} from 'sentry/types/stacktrace';
-import {defined, trim} from 'sentry/utils';
+import {defined} from 'sentry/utils';
 
 function getJavaScriptFrame(frame: Frame): string {
   let result = '';
@@ -46,12 +46,12 @@ function getRubyFrame(frame: Frame): string {
   return result;
 }
 
-export function getPHPFrame(frame: Frame, idx: number): string {
+function getPHPFrame(frame: Frame, idx: number): string {
   const funcName = frame.function === 'null' ? '{main}' : frame.function;
   return `#${idx} ${frame.filename || frame.module}(${frame.lineNo}): ${funcName}`;
 }
 
-export function getPythonFrame(frame: Frame): string {
+function getPythonFrame(frame: Frame): string {
   let result = '';
   if (defined(frame.filename)) {
     result += '  File "' + frame.filename + '"';
@@ -72,7 +72,7 @@ export function getPythonFrame(frame: Frame): string {
   if (defined(frame.context)) {
     frame.context.forEach(item => {
       if (item[0] === frame.lineNo) {
-        result += '\n    ' + trim(item[1]);
+        result += '\n    ' + item[1]?.trim();
       }
     });
   }
@@ -98,11 +98,38 @@ export function getJavaFrame(frame: Frame): string {
   return result;
 }
 
-function ljust(str: string, len: number) {
-  return str + Array(Math.max(0, len - str.length) + 1).join(' ');
+function getDartFrame(frame: Frame, frameIdxFromEnd: number): string {
+  let result = `  #${frameIdxFromEnd}`;
+
+  if (frame.function === '<asynchronous suspension>') {
+    return `${result}      ${frame.function}`;
+  }
+
+  if (defined(frame.function)) {
+    result += '      ' + frame.function;
+  }
+  if (defined(frame.absPath)) {
+    result += ' (';
+
+    result += frame.absPath;
+    if (defined(frame.lineNo) && frame.lineNo >= 0) {
+      result += ':' + frame.lineNo;
+    }
+    if (defined(frame.colNo) && frame.colNo >= 0) {
+      result += ':' + frame.colNo;
+    }
+
+    result += ')';
+  }
+
+  return result;
 }
 
-export function getNativeFrame(frame: Frame): string {
+function ljust(str: string, len: number) {
+  return str + new Array(Math.max(0, len - str.length) + 1).join(' ');
+}
+
+function getNativeFrame(frame: Frame): string {
   let result = '  ';
   if (defined(frame.package)) {
     result += ljust(trimPackage(frame.package), 20);
@@ -138,7 +165,12 @@ function getPreamble(exception: ExceptionValue, platform: string | undefined): s
   }
 }
 
-function getFrame(frame: Frame, frameIdx: number, platform: string | undefined): string {
+function getFrame(
+  frame: Frame,
+  frameIdx: number,
+  frameIdxFromEnd: number,
+  platform: string | undefined
+): string {
   if (frame.platform) {
     platform = frame.platform;
   }
@@ -153,6 +185,8 @@ function getFrame(frame: Frame, frameIdx: number, platform: string | undefined):
       return getPythonFrame(frame);
     case 'java':
       return getJavaFrame(frame);
+    case 'dart':
+      return getDartFrame(frame, frameIdxFromEnd);
     case 'objc':
     // fallthrough
     case 'cocoa':
@@ -165,21 +199,23 @@ function getFrame(frame: Frame, frameIdx: number, platform: string | undefined):
 }
 
 export default function displayRawContent(
-  data: StacktraceType,
+  data: StacktraceType | null,
   platform?: string,
   exception?: ExceptionValue,
-  hasSimilarityEmbeddingsFeature: boolean = false
+  hasSimilarityEmbeddingsFeature = false
 ) {
-  const frames: string[] = [];
+  const rawFrames = data?.frames || [];
 
-  (data?.frames ?? []).forEach((frame, frameIdx) => {
-    if (
-      !hasSimilarityEmbeddingsFeature ||
-      (frame.inApp && hasSimilarityEmbeddingsFeature)
-    ) {
-      frames.push(getFrame(frame, frameIdx, platform));
-    }
-  });
+  const hasInAppFrames = rawFrames.some(frame => frame.inApp);
+  const shouldFilterOutSystemFrames = hasSimilarityEmbeddingsFeature && hasInAppFrames;
+
+  const framesToUse = shouldFilterOutSystemFrames
+    ? rawFrames.filter(frame => frame.inApp)
+    : rawFrames;
+
+  const frames = framesToUse.map((frame, frameIdx) =>
+    getFrame(frame, frameIdx, framesToUse.length - frameIdx - 1, platform)
+  );
 
   if (platform !== 'python') {
     frames.reverse();

@@ -52,7 +52,6 @@ from sentry.models.releasefile import ReleaseFile
 from sentry.models.releaseprojectenvironment import ReleaseProjectEnvironment
 from sentry.models.repository import Repository
 from sentry.models.team import Team
-from sentry.models.user import User
 from sentry.models.userreport import UserReport
 from sentry.monitors.models import (
     CheckInStatus,
@@ -60,13 +59,13 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
 )
 from sentry.services.organization import organization_provisioning_service
 from sentry.signals import mocks_loaded
 from sentry.similarity import features
 from sentry.tsdb.base import TSDBModel
 from sentry.types.activity import ActivityType
+from sentry.users.models.user import User
 from sentry.utils import loremipsum
 from sentry.utils.hashlib import md5_text
 from sentry.utils.samples import create_sample_event as _create_sample_event
@@ -432,7 +431,6 @@ def create_monitor(project: Project, environment: Environment) -> None:
         name=next(MONITOR_NAMES),
         project_id=project.id,
         organization_id=project.organization_id,
-        type=MonitorType.CRON_JOB,
         defaults={
             "status": ObjectStatus.DISABLED,
             "config": {"schedule": next(MONITOR_SCHEDULES)},
@@ -649,12 +647,9 @@ def generate_events(
             project_id=project.id,
             event_id=event1.event_id,
             name="example-logfile.txt",
-            file_id=File.objects.get_or_create(
-                name="example-logfile.txt",
-                type="text/plain",
-                checksum="abcde" * 8,
-                size=13043,
-            )[0].id,
+            type="text/plain",
+            sha1="abcde" * 8,
+            size=13043,
         )
 
         event2 = create_sample_event(
@@ -758,7 +753,7 @@ def create_metric_alert_rule(organization: Organization, project: Project) -> No
     create_alert_rule_trigger(alert_rule, "critical", 10)
     create_incident(
         organization,
-        type_=IncidentType.DETECTED,
+        incident_type=IncidentType.ALERT_TRIGGERED,
         title="My Incident",
         date_started=datetime.now(timezone.utc),
         alert_rule=alert_rule,
@@ -938,7 +933,6 @@ def create_mock_transactions(
             }
 
             def make_repeating_span(duration):
-                nonlocal timestamp
                 nonlocal n_plus_one_db_current_offset
                 nonlocal n_plus_one_db_duration
                 n_plus_one_db_duration += timedelta(milliseconds=duration) + timedelta(
@@ -1185,8 +1179,6 @@ def create_mock_transactions(
             duration = 200
 
             def make_repeating_span(i):
-                nonlocal timestamp
-                nonlocal duration
                 start_timestamp = timestamp + timedelta(milliseconds=i * (duration + 1))
                 end_timestamp = start_timestamp + timedelta(milliseconds=duration)
                 op = "http" if i % 2 == 0 else "db"
@@ -1280,6 +1272,9 @@ def create_mock_attachment(event_id, project):
 
 
 def create_mock_user_feedback(project, has_attachment=True):
+    # Get an existing release for this project instead of creating a new one
+    release = Release.objects.filter(projects=project).first()
+
     event = {
         "project_id": project.id,
         "request": {
@@ -1291,8 +1286,7 @@ def create_mock_user_feedback(project, has_attachment=True):
         "event_id": str(uuid.uuid4()).replace("-", ""),
         "timestamp": time.time(),
         "received": "2024-4-27T22:23:29.574000+00:00",
-        "environment": "prod",
-        "release": "frontend@daf1316f209d961443664cd6eb4231ca154db502",
+        "environment": next(ENVIRONMENTS),
         "user": {
             "ip_address": "72.164.175.154",
             "email": "josh.ferge@sentry.io",
@@ -1312,6 +1306,11 @@ def create_mock_user_feedback(project, has_attachment=True):
         "breadcrumbs": [],
         "platform": "javascript",
     }
+
+    # Only add the release field if we found an existing release
+    if release:
+        event["release"] = release.version
+
     create_feedback_issue(event, project.id, FeedbackCreationSource.NEW_FEEDBACK_ENVELOPE)
 
     if has_attachment:

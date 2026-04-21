@@ -3,7 +3,7 @@ import datetime
 import time
 
 from sentry import options
-from sentry.services.hybrid_cloud.integration.model import RpcIntegration
+from sentry.integrations.services.integration.model import RpcIntegration
 from sentry.utils import jwt
 from sentry_plugins.client import ApiClient, AuthApiClient
 
@@ -24,11 +24,6 @@ class GithubPluginClientMixin(AuthApiClient):
         # see https://developer.github.com/v3/repos/commits/#compare-two-commits
         # where start sha is oldest and end is most recent
         return self.get(f"/repos/{repo}/compare/{start_sha}...{end_sha}")
-
-    def get_pr_commits(self, repo, num):
-        # see https://developer.github.com/v3/pulls/#list-commits-on-a-pull-request
-        # Max: 250 Commits
-        return self.get(f"/repos/{repo}/pulls/{num}/commits")
 
 
 class GithubPluginClient(GithubPluginClientMixin, AuthApiClient):

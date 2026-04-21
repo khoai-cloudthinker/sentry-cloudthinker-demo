@@ -1,31 +1,29 @@
 import {Fragment} from 'react';
-import {css} from '@emotion/react';
+import {css, type Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 import partition from 'lodash/partition';
 import sortBy from 'lodash/sortBy';
 
 import {addErrorMessage} from 'sentry/actionCreators/indicator';
 import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
+import {getFileName} from 'sentry/components/events/interfaces/debugMeta/utils';
 import LoadingError from 'sentry/components/loadingError';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {DebugFile} from 'sentry/types/debugFiles';
 import {DebugFileFeature} from 'sentry/types/debugFiles';
-import type {Image, ImageCandidate, ImageStatus} from 'sentry/types/debugImage';
+import type {ImageCandidate, ImageWithCombinedStatus} from 'sentry/types/debugImage';
 import {CandidateDownloadStatus} from 'sentry/types/debugImage';
 import type {Event} from 'sentry/types/event';
 import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {displayReprocessEventAction} from 'sentry/utils/displayReprocessEventAction';
 import {useApiQuery} from 'sentry/utils/queryClient';
-import theme from 'sentry/utils/theme';
 import useApi from 'sentry/utils/useApi';
 import useOrganization from 'sentry/utils/useOrganization';
 import {getPrettyFileType} from 'sentry/views/settings/projectDebugFiles/utils';
-
-import {getFileName} from '../utils';
 
 import Candidates from './candidates';
 import GeneralInfo from './generalInfo';
@@ -38,7 +36,7 @@ type DebugImageDetailsProps = ModalRenderProps & {
   event: Event;
   organization: Organization;
   projSlug: Project['slug'];
-  image?: Image & {status: ImageStatus};
+  image?: ImageWithCombinedStatus;
   onReprocessEvent?: () => void;
 };
 
@@ -216,7 +214,7 @@ export function DebugImageDetails({
 
   const {
     data: debugFiles,
-    isLoading,
+    isPending,
     isError,
     refetch,
   } = useApiQuery<DebugFile[]>(
@@ -249,7 +247,7 @@ export function DebugImageDetails({
   );
 
   const {code_file, status} = image ?? {};
-  const candidates = getCandidates({debugFiles, image, isLoading});
+  const candidates = getCandidates({debugFiles, image, isLoading: isPending});
   const baseUrl = api.baseUrl;
   const fileName = getFileName(code_file);
   const haveCandidatesUnappliedDebugFile = candidates.some(
@@ -257,14 +255,14 @@ export function DebugImageDetails({
   );
   const hasReprocessWarning =
     haveCandidatesUnappliedDebugFile &&
-    displayReprocessEventAction(organization.features, event) &&
+    displayReprocessEventAction(event) &&
     !!onReprocessEvent;
 
   if (isError) {
     return <LoadingError />;
   }
 
-  const shouldShowLoadingIndicator = isLoading && hasUploadedDebugFiles;
+  const shouldShowLoadingIndicator = isPending && hasUploadedDebugFiles;
 
   const handleDelete = async (debugId: string) => {
     try {
@@ -318,12 +316,12 @@ export function DebugImageDetails({
       </Body>
       <Footer>
         <StyledButtonBar gap={1}>
-          <Button
+          <LinkButton
             href="https://docs.sentry.io/platforms/native/data-management/debug-files/"
             external
           >
             {t('Read the docs')}
-          </Button>
+          </LinkButton>
           {debugFilesSettingsLink && (
             <LinkButton
               title={t(
@@ -365,7 +363,7 @@ const StyledButtonBar = styled(ButtonBar)`
   white-space: nowrap;
 `;
 
-export const modalCss = css`
+export const modalCss = (theme: Theme) => css`
   [role='document'] {
     overflow: initial;
   }

@@ -3,8 +3,10 @@ import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
 import type {ModalRenderProps} from 'sentry/actionCreators/modal';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import type {InputProps} from 'sentry/components/core/input';
+import {InputGroup} from 'sentry/components/core/input/inputGroup';
 import {getOrderedContextItems} from 'sentry/components/events/contexts';
 import {ContextCardContent} from 'sentry/components/events/contexts/contextCard';
 import {getContextMeta} from 'sentry/components/events/contexts/utils';
@@ -17,13 +19,13 @@ import {
   getHighlightContextData,
   getHighlightTagData,
 } from 'sentry/components/events/highlights/util';
-import type {InputProps} from 'sentry/components/input';
-import {InputGroup} from 'sentry/components/inputGroup';
 import {IconAdd, IconInfo, IconSearch, IconSubtract} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {Event, Project} from 'sentry/types';
+import type {Event} from 'sentry/types/event';
+import type {Project} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
+import {useLocation} from 'sentry/utils/useLocation';
 import useMutateProject from 'sentry/utils/useMutateProject';
 import useOrganization from 'sentry/utils/useOrganization';
 
@@ -54,6 +56,7 @@ function EditPreviewHighlightSection({
   ...props
 }: EditPreviewHighlightSectionProps) {
   const organization = useOrganization();
+  const location = useLocation();
   const previewColumnCount = 2;
 
   const highlightContextDataItems = getHighlightContextData({
@@ -61,6 +64,7 @@ function EditPreviewHighlightSection({
     project,
     organization,
     highlightContext,
+    location,
   });
   const highlightContextRows = highlightContextDataItems.reduce<React.ReactNode[]>(
     (rowList, {alias, data}) => {
@@ -81,7 +85,7 @@ function EditPreviewHighlightSection({
             config={{
               includeAliasInSubject: true,
               disableErrors: true,
-              disableRichValue: true,
+              disableLink: true,
             }}
             data-test-id="highlights-preview-ctx"
           />
@@ -237,6 +241,7 @@ function EditContextHighlightSection({
   );
   const ctxData: Record<string, string[]> = getOrderedContextItems(event).reduce(
     (acc, {alias, value}) => {
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       acc[alias] = Object.keys(value).filter(k => k !== 'type');
       return acc;
     },
@@ -333,7 +338,7 @@ export default function EditHighlightsModal({
 
   const organization = useOrganization();
 
-  const {mutate: saveHighlights, isLoading} = useMutateProject({
+  const {mutate: saveHighlights, isPending} = useMutateProject({
     organization,
     project,
     onSuccess: closeModal,
@@ -427,7 +432,7 @@ export default function EditHighlightsModal({
             </Button>
           )}
           <Button
-            disabled={isLoading}
+            disabled={isPending}
             onClick={() => {
               trackAnalytics('highlights.edit_modal.save_clicked', {organization});
               saveHighlights({highlightContext, highlightTags});
@@ -435,7 +440,7 @@ export default function EditHighlightsModal({
             priority="primary"
             size="sm"
           >
-            {isLoading ? t('Saving...') : t('Apply to Project')}
+            {isPending ? t('Saving...') : t('Apply to Project')}
           </Button>
         </ButtonBar>
       </Footer>
@@ -457,7 +462,8 @@ function SectionFilterInput(props: InputProps) {
 const modalBodyCss = css`
   margin: 0 -${space(4)};
   padding: 0 ${space(4)};
-  max-height: 75vh;
+  /* Full height minus enough buffer for header, footer and margins */
+  max-height: calc(100vh - 275px);
   overflow-y: auto;
 `;
 
@@ -593,7 +599,7 @@ const HighlightKey = styled('p')<{disabled?: boolean}>`
 
 const ContextType = styled('p')`
   grid-column: span 2;
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
   text-transform: capitalize;
   margin-bottom: ${space(0.25)};
 `;

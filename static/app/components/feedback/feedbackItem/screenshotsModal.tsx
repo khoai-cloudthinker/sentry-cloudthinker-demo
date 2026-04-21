@@ -7,7 +7,9 @@ import ScreenshotPagination from 'sentry/components/events/eventTagsAndScreensho
 import FeedbackScreenshot from 'sentry/components/feedback/feedbackItem/feedbackScreenshot';
 import PanelHeader from 'sentry/components/panels/panelHeader';
 import {tct} from 'sentry/locale';
-import type {EventAttachment, Organization, Project} from 'sentry/types';
+import type {EventAttachment} from 'sentry/types/group';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
 
 type Props = ModalRenderProps & {
   initialIndex: number;
@@ -34,24 +36,26 @@ export default function ScreenshotsModal({
   return (
     <Fragment>
       <Header closeButton>
-        <PaginationWrapper lightText>
-          <StyledScreenshotPagination
-            nextDisabled={screenshots.length > 1}
-            onNext={() => {
-              setSelectedIndex(prev => prev + 1);
-            }}
-            onPrevious={() => {
-              setSelectedIndex(prev => prev - 1);
-            }}
-            previousDisabled={screenshots.length > 1}
-            headerText={tct('[currentScreenshotIndex] of [totalScreenshotCount]', {
-              currentScreenshotIndex: currentIndex + 1,
-              totalScreenshotCount: screenshots.length,
-            })}
-          />
-        </PaginationWrapper>
+        {screenshots.length > 1 && (
+          <PaginationWrapper lightText>
+            <StyledScreenshotPagination
+              nextDisabled={false}
+              previousDisabled={false}
+              onNext={() => {
+                setSelectedIndex(prev => prev + 1);
+              }}
+              onPrevious={() => {
+                setSelectedIndex(prev => prev - 1);
+              }}
+              headerText={tct('[currentScreenshotIndex] of [totalScreenshotCount]', {
+                currentScreenshotIndex: currentIndex + 1,
+                totalScreenshotCount: screenshots.length,
+              })}
+            />
+          </PaginationWrapper>
+        )}
       </Header>
-      <Body>
+      <Body style={{display: 'flex', justifyContent: 'center'}}>
         <FeedbackScreenshot
           organization={organization}
           screenshot={currentScreenshot}

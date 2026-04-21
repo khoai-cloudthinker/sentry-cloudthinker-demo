@@ -168,6 +168,9 @@ class Mechanism(Interface):
         if self.handled is not None:
             yield ("handled", self.handled and "yes" or "no")
 
+    def __repr__(self) -> str:
+        return f"{type(self).__name__} -> id:{self.exception_id}, parent_id:{self.parent_id}, source:{self.source}, type:{self.type}"
+
 
 def uncontribute_non_stacktrace_variants(variants):
     """If we have multiple variants and at least one has a stacktrace, we
@@ -183,7 +186,7 @@ def uncontribute_non_stacktrace_variants(variants):
 
     # In case any of the variants has a contributing stacktrace, we want
     # to make all other variants non contributing.  Thr e
-    for (key, component) in variants.items():
+    for key, component in variants.items():
         if any(
             s.contributes for s in component.iter_subcomponents(id="stacktrace", recursive=True)
         ):
@@ -235,12 +238,12 @@ class SingleException(Interface):
     @classmethod
     def to_python(cls, data, **kwargs):
         if get_path(data, "stacktrace", "frames", filter=True):
-            stacktrace = Stacktrace.to_python_subpath(data, ["stacktrace"], **kwargs)
+            stacktrace = Stacktrace.to_python(data["stacktrace"], **kwargs)
         else:
             stacktrace = None
 
         if get_path(data, "raw_stacktrace", "frames", filter=True):
-            raw_stacktrace = Stacktrace.to_python_subpath(data, ["raw_stacktrace"], **kwargs)
+            raw_stacktrace = Stacktrace.to_python(data["raw_stacktrace"], **kwargs)
         else:
             raw_stacktrace = None
 
@@ -248,7 +251,7 @@ class SingleException(Interface):
         value = data.get("value")
 
         if data.get("mechanism"):
-            mechanism = Mechanism.to_python_subpath(data, ["mechanism"], **kwargs)
+            mechanism = Mechanism.to_python(data["mechanism"], **kwargs)
         else:
             mechanism = None
 
@@ -347,6 +350,12 @@ class SingleException(Interface):
             "stacktrace": stacktrace_meta,
         }
 
+    def __str__(self) -> str:
+        return f"{type(self).__name__}: {self.type}: {self.value}"
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__} -> {self.type}: {self.value}"
+
 
 class Exception(Interface):
     """
@@ -404,7 +413,7 @@ class Exception(Interface):
                 # Cannot skip over None-values, need to preserve offsets
                 values.append(v)
             else:
-                values.append(SingleException.to_python_subpath(data, ["values", i], **kwargs))
+                values.append(SingleException.to_python(v, **kwargs))
 
         return super().to_python(
             {"values": values, "exc_omitted": data.get("exc_omitted")}, **kwargs
@@ -445,7 +454,7 @@ class Exception(Interface):
 
         return {"values": result}
 
-    def to_string(self, event, is_public=False, **kwargs):
+    def to_string(self, event) -> str:
         if not self.values:
             return ""
 
@@ -462,7 +471,7 @@ class Exception(Interface):
                     )
                     + "\n\n"
                 )
-        return ("".join(output)).strip()
+        return "".join(output).strip()
 
     def get_stacktrace(self, *args, **kwargs):
         exc = self.values[-1]

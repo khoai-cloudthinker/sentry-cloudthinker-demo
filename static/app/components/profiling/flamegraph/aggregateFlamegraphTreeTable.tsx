@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
-import InteractionStateLayer from 'sentry/components/interactionStateLayer';
+import InteractionStateLayer from 'sentry/components/core/interactionStateLayer';
 import PerformanceDuration from 'sentry/components/performanceDuration';
 import QuestionTooltip from 'sentry/components/questionTooltip';
 import {IconArrow} from 'sentry/icons';
@@ -106,12 +106,14 @@ interface AggregateFlamegraphTreeTableProps {
   frameFilter: 'system' | 'application' | 'all';
   recursion: 'collapsed' | null;
   expanded?: boolean;
+  withoutBorders?: boolean;
 }
 
 export function AggregateFlamegraphTreeTable({
   expanded,
   recursion,
   frameFilter,
+  withoutBorders,
 }: AggregateFlamegraphTreeTableProps) {
   const dispatch = useDispatchFlamegraphState();
   const profiles = useFlamegraphProfiles();
@@ -202,14 +204,14 @@ export function AggregateFlamegraphTreeTable({
   const fixedRenderRow: UseVirtualizedTreeProps<FlamegraphFrame>['renderRow'] =
     useCallback(
       (
-        r,
+        r: any,
         {
           handleRowClick,
           handleRowMouseEnter,
           handleExpandTreeNode,
           handleRowKeyDown,
           selectedNodeIndex,
-        }
+        }: any
       ) => {
         return (
           <CallTreeTableRow
@@ -257,14 +259,14 @@ export function AggregateFlamegraphTreeTable({
   const dynamicRenderRow: UseVirtualizedTreeProps<FlamegraphFrame>['renderRow'] =
     useCallback(
       (
-        r,
+        r: any,
         {
           handleRowClick,
           handleRowMouseEnter,
           handleExpandTreeNode,
           handleRowKeyDown,
           selectedNodeIndex,
-        }
+        }: any
       ) => {
         return (
           <CallTreeTableRow
@@ -374,7 +376,7 @@ export function AggregateFlamegraphTreeTable({
   }, [setTreeView]);
 
   return (
-    <FrameBar>
+    <FrameBar withoutBorders={withoutBorders}>
       <CallTreeTable>
         <CallTreeTableHeader>
           <FrameWeightCell>
@@ -472,14 +474,13 @@ export function AggregateFlamegraphTreeTable({
   );
 }
 
-const FrameBar = styled('div')`
+const FrameBar = styled('div')<{withoutBorders?: boolean}>`
   overflow: auto;
   width: 100%;
   position: relative;
   background-color: ${p => p.theme.surface200};
-  border-top: 1px solid ${p => p.theme.border};
+  ${p => !p.withoutBorders && `border-top: 1px solid ${p.theme.border};`}
   flex: 1 1 100%;
-  grid-area: table;
 `;
 
 const FrameWeightCell = styled('div')`

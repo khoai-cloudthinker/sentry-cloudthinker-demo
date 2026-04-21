@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import http
 from collections.abc import Mapping
 from typing import Any
 
+import sentry_sdk
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.response import Response
-from sentry_sdk import Scope
+from rest_framework.views import APIView
 
 from sentry.api.base import Endpoint
-from sentry.api.exceptions import ProjectMoved, ResourceDoesNotExist
+from sentry.api.exceptions import ResourceDoesNotExist
 from sentry.api.helpers.environments import get_environments
 from sentry.api.permissions import StaffPermissionMixin
 from sentry.api.utils import get_date_range_from_params
@@ -17,13 +19,20 @@ from sentry.constants import ObjectStatus
 from sentry.exceptions import InvalidParams
 from sentry.models.project import Project
 from sentry.models.projectredirect import ProjectRedirect
-from sentry.utils.sdk import bind_organization_context, configure_scope
+from sentry.utils.sdk import Scope, bind_organization_context
 
 from .organization import OrganizationPermission
 
 
 class ProjectEventsError(Exception):
     pass
+
+
+class ProjectMoved(Exception):
+    def __init__(self, new_url: str, slug: str):
+        self.new_url = new_url
+        self.slug = slug
+        super().__init__(new_url, slug)
 
 
 class ProjectPermission(OrganizationPermission):
@@ -34,13 +43,14 @@ class ProjectPermission(OrganizationPermission):
         "DELETE": ["project:admin"],
     }
 
-    def has_object_permission(self, request: Request, view, project):
+    def has_object_permission(self, request: Request, view: APIView, project: Project) -> bool:  # type: ignore[override]  # XXX: inheritance-for-convenience
         has_org_scope = super().has_object_permission(request, view, project.organization)
 
         # If allow_joinleave is False, some org-roles will not have project:read for all projects
         if has_org_scope and request.access.has_project_access(project):
             return has_org_scope
 
+        assert request.method is not None
         allowed_scopes = set(self.scope_map.get(request.method, []))
         return request.access.has_any_project_scope(project, allowed_scopes)
 
@@ -146,8 +156,7 @@ class ProjectEndpoint(Endpoint):
             try:
                 # Project may have been renamed
                 # This will only happen if the passed in project_id_or_slug is a slug and not an id
-                redirect = ProjectRedirect.objects.select_related("project")
-                redirect = redirect.get(
+                redirect = ProjectRedirect.objects.select_related("project").get(
                     organization__slug__id_or_slug=organization_id_or_slug,
                     redirect_slug=project_id_or_slug,
                 )
@@ -175,12 +184,11 @@ class ProjectEndpoint(Endpoint):
 
         self.check_object_permissions(request, project)
 
-        with configure_scope() as scope:
-            scope.set_tag("project", project.id)
+        sentry_sdk.get_isolation_scope().set_tag("project", project.id)
 
         bind_organization_context(project.organization)
 
-        request._request.organization = project.organization
+        request._request.organization = project.organization  # type: ignore[attr-defined]  # XXX: we should not be stuffing random attributes into HttpRequest
 
         kwargs["project"] = project
         return (args, kwargs)
@@ -201,7 +209,7 @@ class ProjectEndpoint(Endpoint):
 
         return params
 
-    def handle_exception(
+    def handle_exception_with_details(
         self,
         request: Request,
         exc: Exception,
@@ -210,9 +218,9 @@ class ProjectEndpoint(Endpoint):
     ) -> Response:
         if isinstance(exc, ProjectMoved):
             response = Response(
-                {"slug": exc.detail["detail"]["extra"]["slug"], "detail": exc.detail["detail"]},
-                status=exc.status_code,
+                {"slug": exc.slug, "detail": {"extra": {"url": exc.new_url, "slug": exc.slug}}},
+                status=http.HTTPStatus.FOUND.value,
             )
-            response["Location"] = exc.detail["detail"]["extra"]["url"]
+            response["Location"] = exc.new_url
             return response
-        return super().handle_exception(request, exc, handler_context, scope)
+        return super().handle_exception_with_details(request, exc, handler_context, scope)

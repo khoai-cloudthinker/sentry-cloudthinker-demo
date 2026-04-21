@@ -5,11 +5,11 @@ import * as qs from 'query-string';
 import {addErrorMessage, addSuccessMessage} from 'sentry/actionCreators/indicator';
 import {openInviteMissingMembersModal} from 'sentry/actionCreators/modal';
 import {promptsCheck, promptsUpdate} from 'sentry/actionCreators/prompts';
-import {Button} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
 import Card from 'sentry/components/card';
 import Carousel from 'sentry/components/carousel';
 import {openConfirmModal} from 'sentry/components/confirm';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
 import type {MenuItemProps} from 'sentry/components/dropdownMenu';
 import {DropdownMenu} from 'sentry/components/dropdownMenu';
 import FloatingFeedbackWidget from 'sentry/components/feedback/widget/floatingFeedbackWidget';
@@ -83,7 +83,8 @@ export function InviteBanner({
         }
       );
       const githubMissingMembers = data?.filter(
-        integrationMissingMembers => integrationMissingMembers.integration === 'github'
+        (integrationMissingMembers: any) =>
+          integrationMissingMembers.integration === 'github'
       )[0];
       setMissingMembers(githubMissingMembers?.users || []);
     } catch (err) {
@@ -319,7 +320,7 @@ const CardTitleContent = styled('div')`
 const CardTitle = styled('h6')`
   margin: 0;
   font-size: ${p => p.theme.fontSizeLarge};
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
   color: ${p => p.theme.gray400};
 `;
 
@@ -327,8 +328,8 @@ const Subtitle = styled('div')`
   display: flex;
   align-items: center;
   font-size: ${p => p.theme.fontSizeSmall};
-  font-weight: 400;
-  color: ${p => p.theme.gray300};
+  font-weight: ${p => p.theme.fontWeightNormal};
+  color: ${p => p.theme.subText};
   gap: ${space(0.5)};
 `;
 
@@ -336,8 +337,8 @@ const MemberEmail = styled('div')`
   display: block;
   max-width: 70%;
   font-size: ${p => p.theme.fontSizeSmall};
-  font-weight: 400;
-  color: ${p => p.theme.gray300};
+  font-weight: ${p => p.theme.fontWeightNormal};
+  color: ${p => p.theme.subText};
   text-overflow: ellipsis;
   overflow: hidden;
 `;

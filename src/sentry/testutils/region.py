@@ -16,6 +16,8 @@ class _TemporaryRegionDirectoryState:
 
 
 class TestEnvRegionDirectory(RegionDirectory):
+    __test__ = False
+
     def __init__(self, regions: Collection[Region]) -> None:
         super().__init__(regions)
         self._tmp_state = _TemporaryRegionDirectoryState(
@@ -51,6 +53,16 @@ class TestEnvRegionDirectory(RegionDirectory):
     def swap_to_default_region(self):
         """Swap to an arbitrary region when entering region mode."""
         with override_settings(SENTRY_REGION=self._tmp_state.default_region.name):
+            yield
+
+    @contextmanager
+    def swap_to_region_by_name(self, region_name: str):
+        """Swap to the specified region when entering region mode."""
+
+        region = self.get_by_name(region_name)
+        if region is None:
+            raise Exception("specified swap region not found")
+        with override_settings(SENTRY_REGION=region.name):
             yield
 
     @property

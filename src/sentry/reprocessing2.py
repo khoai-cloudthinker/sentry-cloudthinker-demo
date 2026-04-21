@@ -79,11 +79,13 @@ instead of group deletion is:
 * All reprocessed events are "just" inserted over the old ones.
 """
 
+from __future__ import annotations
+
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Union
+from typing import Any, Literal, overload
 
 import sentry_sdk
 from django.conf import settings
@@ -92,7 +94,7 @@ from django.db import router
 from sentry import eventstore, models, nodestore, options
 from sentry.attachments import CachedAttachment, attachment_cache
 from sentry.deletions.defaults.group import DIRECT_GROUP_RELATED_MODELS
-from sentry.eventstore.models import Event
+from sentry.eventstore.models import Event, GroupEvent
 from sentry.eventstore.processing import event_processing_store
 from sentry.eventstore.reprocessing import reprocessing_store
 from sentry.models.eventattachment import EventAttachment
@@ -127,14 +129,14 @@ REPROCESSING_TIMEOUT = 20 * 60
 
 # Note: This list of reasons is exposed in the EventReprocessableEndpoint to
 # the frontend.
-CannotReprocessReason = Union[
+CannotReprocessReason = Literal[
     # Can have many reasons. The event is too old to be reprocessed (very
     # unlikely!) or was not a native event.
-    Literal["unprocessed_event.not_found"],
+    "unprocessed_event.not_found",
     # The event does not exist.
-    Literal["event.not_found"],
+    "event.not_found",
     # A required attachment, such as the original minidump, is missing.
-    Literal["attachment.not_found"],
+    "attachment.not_found",
 ]
 
 
@@ -143,7 +145,7 @@ class CannotReprocess(Exception):
         Exception.__init__(self, reason)
 
 
-def backup_unprocessed_event(data: dict[str, Any]) -> None:
+def backup_unprocessed_event(data: Mapping[str, Any]) -> None:
     """
     Backup unprocessed event payload into redis. Only call if event should be
     able to be reprocessed.
@@ -157,7 +159,7 @@ def backup_unprocessed_event(data: dict[str, Any]) -> None:
 
 @dataclass
 class ReprocessableEvent:
-    event: Event
+    event: Event | GroupEvent
     data: dict[str, Any]
     attachments: list[EventAttachment]
 
@@ -240,8 +242,8 @@ def reprocess_event(project_id: int, event_id: str, start_time: float) -> None:
     )
 
 
-def get_original_group_id(event: Event) -> int | None:
-    return get_path(event.data, "contexts", "reprocessing", "original_issue_id")
+def get_original_group_id(event: Event) -> int:
+    return event.data["contexts"]["reprocessing"]["original_issue_id"]
 
 
 def get_original_primary_hash(event: Event) -> str | None:
@@ -251,7 +253,7 @@ def get_original_primary_hash(event: Event) -> str | None:
 def _send_delete_old_primary_hash_messages(
     project_id: int,
     group_id: int,
-    old_primary_hashes: Sequence[str],
+    old_primary_hashes: set[str],
     force_flush_batch: bool,
 ) -> None:
     # Events for a group are split and bucketed by their primary hashes. If flushing is to be
@@ -314,7 +316,7 @@ def _send_delete_old_primary_hash_messages(
 def buffered_delete_old_primary_hash(
     project_id: int,
     group_id: int,
-    event_id: int | None = None,
+    event_id: str | None = None,
     datetime: datetime | None = None,
     old_primary_hash: str | None = None,
     current_primary_hash: str | None = None,
@@ -358,17 +360,22 @@ def buffered_delete_old_primary_hash(
 
     old_primary_hashes = reprocessing_store.get_old_primary_hashes(project_id, group_id)
 
-    if old_primary_hash is not None and old_primary_hash != current_primary_hash:
+    if (
+        event_id is not None
+        and datetime is not None
+        and old_primary_hash is not None
+        and old_primary_hash != current_primary_hash
+    ):
         reprocessing_store.expire_hash(project_id, group_id, event_id, datetime, old_primary_hash)
 
         if old_primary_hash not in old_primary_hashes:
             old_primary_hashes.add(old_primary_hash)
             reprocessing_store.add_hash(project_id, group_id, old_primary_hash)
 
-    with sentry_sdk.configure_scope() as scope:
-        scope.set_tag("project_id", project_id)
-        scope.set_tag("old_group_id", group_id)
-        scope.set_tag("old_primary_hash", old_primary_hash)
+    scope = sentry_sdk.get_isolation_scope()
+    scope.set_tag("project_id", project_id)
+    scope.set_tag("old_group_id", group_id)
+    scope.set_tag("old_primary_hash", old_primary_hash)
 
     with sentry_sdk.start_span(
         op="sentry.reprocessing2.buffered_delete_old_primary_hash.flush_events"
@@ -419,7 +426,7 @@ def is_reprocessed_event(data: Mapping[str, Any]) -> bool:
     return bool(_get_original_issue_id(data))
 
 
-def _get_original_issue_id(data: Mapping[str, Any]) -> str | None:
+def _get_original_issue_id(data: Mapping[str, Any]) -> int | None:
     return get_path(data, "contexts", "reprocessing", "original_issue_id")
 
 
@@ -470,9 +477,18 @@ def pop_batched_events_from_redis(key: str) -> tuple[list[str], datetime | None,
     return reprocessing_store.pop_batched_events_by_key(key)
 
 
+@overload
+def mark_event_reprocessed(data: MutableMapping[str, Any], *, num_events: int = 1) -> None: ...
+
+
+@overload
+def mark_event_reprocessed(*, group_id: int, project_id: int, num_events: int = 1) -> None: ...
+
+
 def mark_event_reprocessed(
-    data: dict[str, Any] | None = None,
-    group_id: str | None = None,
+    data: MutableMapping[str, Any] | None = None,
+    *,
+    group_id: int | None = None,
     project_id: int | None = None,
     num_events: int = 1,
 ) -> None:
@@ -488,6 +504,9 @@ def mark_event_reprocessed(
             return
 
         project_id = data["project"]
+    else:
+        assert group_id is not None
+        assert project_id is not None
 
     result = reprocessing_store.mark_event_reprocessed(group_id, num_events)
     if result:
@@ -527,7 +546,7 @@ def start_group_reprocessing(
 
         # Create a duplicate row that has the same attributes by nulling out
         # the primary key and saving
-        group.pk = group.id = None
+        group.pk = group.id = None  # type: ignore[assignment]  # XXX: intentional resetting pk
         new_group = group  # rename variable just to avoid confusion
         del group
         new_group.status = original_status

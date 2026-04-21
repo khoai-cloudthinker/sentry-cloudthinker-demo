@@ -7,12 +7,11 @@ import {
 import {initializeOrg} from 'sentry-test/initializeOrg';
 import {act, render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 
-import type {ReleaseProject} from 'sentry/types';
-import {browserHistory} from 'sentry/utils/browserHistory';
+import type {ReleaseProject} from 'sentry/types/release';
 import ReleaseComparisonChart from 'sentry/views/releases/detail/overview/releaseComparisonChart';
 
 describe('Releases > Detail > Overview > ReleaseComparison', () => {
-  const {routerContext, organization, project: rawProject} = initializeOrg();
+  const {router, organization, project: rawProject} = initializeOrg();
   const api = new MockApiClient();
   const release = ReleaseFixture();
   const releaseSessions = SessionUserCountByStatusFixture();
@@ -33,7 +32,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         releaseSessions={releaseSessions}
         allSessions={allSessions}
         platform="javascript"
-        location={{...routerContext.location, query: {}}}
+        location={{...router.location, query: {}}}
         loading={false}
         reloading={false}
         errored={false}
@@ -42,7 +41,10 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         api={api}
         hasHealthData
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     expect(screen.getByLabelText('Chart Title')).toHaveTextContent(
@@ -50,7 +52,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
     );
     expect(screen.getByLabelText('Chart Value')).toHaveTextContent(/95\.006% 4\.51%/);
 
-    expect(screen.getAllByRole('radio').length).toBe(2);
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
 
     // lazy way to make sure that all percentages are calculated correctly
     expect(
@@ -67,7 +69,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         releaseSessions={releaseSessions}
         allSessions={allSessions}
         platform="javascript"
-        location={{...routerContext.location, query: {}}}
+        location={{...router.location, query: {}}}
         loading={false}
         reloading={false}
         errored={false}
@@ -76,12 +78,17 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         api={api}
         hasHealthData
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     await userEvent.click(screen.getByLabelText(/crash free user rate/i));
 
-    expect(browserHistory.push).toHaveBeenCalledWith({query: {chart: 'crashFreeUsers'}});
+    expect(router.push).toHaveBeenCalledWith(
+      expect.objectContaining({query: {chart: 'crashFreeUsers'}})
+    );
 
     rerender(
       <ReleaseComparisonChart
@@ -89,7 +96,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         releaseSessions={releaseSessions}
         allSessions={allSessions}
         platform="javascript"
-        location={{...routerContext.location, query: {chart: 'crashFreeUsers'}}}
+        location={{...router.location, query: {chart: 'crashFreeUsers'}}}
         loading={false}
         reloading={false}
         errored={false}
@@ -113,7 +120,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         releaseSessions={releaseSessions}
         allSessions={allSessions}
         platform="javascript"
-        location={{...routerContext.location, query: {}}}
+        location={{...router.location, query: {}}}
         loading={false}
         reloading={false}
         errored={false}
@@ -122,7 +129,10 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         api={api}
         hasHealthData
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
     for (const toggle of screen.getAllByLabelText(/toggle chart/i)) {
@@ -131,7 +141,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
 
     await userEvent.click(screen.getByLabelText(/toggle additional/i));
 
-    expect(screen.getAllByRole('radio').length).toBe(12);
+    expect(screen.getAllByRole('radio')).toHaveLength(12);
     // lazy way to make sure that all percentages are calculated correctly
     expect(
       screen.getByTestId('release-comparison-table').textContent
@@ -145,7 +155,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
     }
     await userEvent.click(screen.getByLabelText(/toggle additional/i));
 
-    expect(screen.getAllByRole('radio').length).toBe(2);
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
   });
 
   it('does not show expanders if there is no health data', async () => {
@@ -168,7 +178,7 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         releaseSessions={null}
         allSessions={null}
         platform="javascript"
-        location={{...routerContext.location, query: {}}}
+        location={{...router.location, query: {}}}
         loading={false}
         reloading={false}
         errored={false}
@@ -180,10 +190,13 @@ describe('Releases > Detail > Overview > ReleaseComparison', () => {
         api={api}
         hasHealthData={false}
       />,
-      {context: routerContext}
+      {
+        router,
+        deprecatedRouterMocks: true,
+      }
     );
 
-    expect(screen.getAllByRole('radio').length).toBe(1);
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
     expect(screen.queryByLabelText(/toggle chart/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/toggle additional/i)).not.toBeInTheDocument();
 

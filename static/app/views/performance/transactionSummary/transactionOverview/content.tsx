@@ -1,20 +1,19 @@
-import {Fragment} from 'react';
+import {Fragment, useCallback, useMemo} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {Location} from 'history';
 import omit from 'lodash/omit';
 
+import {Tooltip} from 'sentry/components/core/tooltip';
 import type {DropdownOption} from 'sentry/components/discover/transactionsList';
 import TransactionsList from 'sentry/components/discover/transactionsList';
-import SearchBar from 'sentry/components/events/searchBar';
 import * as Layout from 'sentry/components/layouts/thirds';
 import {DatePageFilter} from 'sentry/components/organizations/datePageFilter';
 import {EnvironmentPageFilter} from 'sentry/components/organizations/environmentPageFilter';
 import PageFilterBar from 'sentry/components/organizations/pageFilterBar';
 import {normalizeDateTimeParams} from 'sentry/components/organizations/pageFilters/parse';
+import {TransactionSearchQueryBuilder} from 'sentry/components/performance/transactionSearchQueryBuilder';
 import {SuspectFunctionsTable} from 'sentry/components/profiling/suspectFunctions/suspectFunctionsTable';
-import type {ActionBarItem} from 'sentry/components/smartSearchBar';
-import {Tooltip} from 'sentry/components/tooltip';
-import {MAX_QUERY_LENGTH} from 'sentry/constants';
 import {IconWarning} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
@@ -22,7 +21,6 @@ import type {Organization} from 'sentry/types/organization';
 import type {Project} from 'sentry/types/project';
 import {defined, generateQueryWithTag} from 'sentry/utils';
 import {trackAnalytics} from 'sentry/utils/analytics';
-import {browserHistory} from 'sentry/utils/browserHistory';
 import type EventView from 'sentry/utils/discover/eventView';
 import {
   formatTagKey,
@@ -31,29 +29,33 @@ import {
   SPAN_OP_RELATIVE_BREAKDOWN_FIELD,
 } from 'sentry/utils/discover/fields';
 import type {QueryError} from 'sentry/utils/discover/genericDiscoverQuery';
-import type {MetricsEnhancedPerformanceDataContext} from 'sentry/utils/performance/contexts/metricsEnhancedPerformanceDataContext';
 import {useMEPDataContext} from 'sentry/utils/performance/contexts/metricsEnhancedPerformanceDataContext';
 import {decodeScalar} from 'sentry/utils/queryString';
 import projectSupportsReplay from 'sentry/utils/replays/projectSupportsReplay';
+import {useNavigate} from 'sentry/utils/useNavigate';
 import {useRoutes} from 'sentry/utils/useRoutes';
 import withProjects from 'sentry/utils/withProjects';
+import Tags from 'sentry/views/discover/results/tags';
 import type {Actions} from 'sentry/views/discover/table/cellAction';
 import {updateQuery} from 'sentry/views/discover/table/cellAction';
 import type {TableColumn} from 'sentry/views/discover/table/types';
-import Tags from 'sentry/views/discover/tags';
-import {canUseTransactionMetricsData} from 'sentry/views/performance/transactionSummary/transactionOverview/utils';
-import {
-  PERCENTILE as VITAL_PERCENTILE,
-  VITAL_GROUPS,
-} from 'sentry/views/performance/transactionSummary/transactionVitals/constants';
-
-import {isSummaryViewFrontend, isSummaryViewFrontendPageLoad} from '../../utils';
+import {useDomainViewFilters} from 'sentry/views/insights/pages/useFilters';
+import {SpanIndexedField} from 'sentry/views/insights/types';
+import {ServiceEntrySpansTable} from 'sentry/views/performance/otlp/serviceEntrySpansTable';
 import Filter, {
   decodeFilterFromLocation,
   filterToField,
   filterToSearchConditions,
   SpanOperationBreakdownFilter,
-} from '../filter';
+} from 'sentry/views/performance/transactionSummary/filter';
+import {SpanCategoryFilter} from 'sentry/views/performance/transactionSummary/spanCategoryFilter';
+import {EAPChartsWidget} from 'sentry/views/performance/transactionSummary/transactionOverview/eapChartsWidget';
+import {EAPSidebarCharts} from 'sentry/views/performance/transactionSummary/transactionOverview/eapSidebarCharts';
+import {canUseTransactionMetricsData} from 'sentry/views/performance/transactionSummary/transactionOverview/utils';
+import {
+  makeVitalGroups,
+  PERCENTILE as VITAL_PERCENTILE,
+} from 'sentry/views/performance/transactionSummary/transactionVitals/constants';
 import {
   generateProfileLink,
   generateReplayLink,
@@ -62,7 +64,11 @@ import {
   normalizeSearchConditions,
   SidebarSpacer,
   TransactionFilterOptions,
-} from '../utils';
+} from 'sentry/views/performance/transactionSummary/utils';
+import {
+  isSummaryViewFrontend,
+  isSummaryViewFrontendPageLoad,
+} from 'sentry/views/performance/utils';
 
 import TransactionSummaryCharts from './charts';
 import {PerformanceAtScaleContextProvider} from './performanceAtScaleContext';
@@ -87,150 +93,64 @@ type Props = {
   transactionName: string;
 };
 
-function SummaryContent({
+export const SERVICE_ENTRY_SPANS_CURSOR_NAME = 'serviceEntrySpansCursor';
+
+function OTelSummaryContentInner({
   eventView,
   location,
   totalValues,
   spanOperationBreakdownFilter,
   organization,
   projects,
-  isLoading,
-  error,
   projectId,
   transactionName,
-  onChangeFilter,
 }: Props) {
-  const routes = useRoutes();
-  const mepDataContext = useMEPDataContext();
+  const theme = useTheme();
+  const navigate = useNavigate();
+  const domainViewFilters = useDomainViewFilters();
+  const spanCategory = decodeScalar(location.query?.[SpanIndexedField.SPAN_CATEGORY]);
 
-  function handleSearch(query: string) {
-    const queryParams = normalizeDateTimeParams({
-      ...(location.query || {}),
-      query,
-    });
-
-    // do not propagate pagination when making a new search
-    const searchQueryParams = omit(queryParams, 'cursor');
-
-    browserHistory.push({
-      pathname: location.pathname,
-      query: searchQueryParams,
-    });
-  }
-
-  function generateTagUrl(key: string, value: string) {
-    const query = generateQueryWithTag(location.query, {key: formatTagKey(key), value});
-
-    return {
-      ...location,
-      query,
-    };
-  }
-
-  function handleCellAction(column: TableColumn<React.ReactText>) {
-    return (action: Actions, value: React.ReactText) => {
-      const searchConditions = normalizeSearchConditions(eventView.query);
-
-      updateQuery(searchConditions, action, column, value);
-
-      browserHistory.push({
-        pathname: location.pathname,
-        query: {
-          ...location.query,
-          cursor: undefined,
-          query: searchConditions.formatString(),
-        },
+  const handleSearch = useCallback(
+    (query: string) => {
+      const queryParams = normalizeDateTimeParams({
+        ...location.query,
+        query,
       });
-    };
-  }
+
+      // do not propagate pagination when making a new search
+      const searchQueryParams = omit(queryParams, 'cursor');
+
+      navigate({
+        pathname: location.pathname,
+        query: searchQueryParams,
+      });
+    },
+    [location, navigate]
+  );
 
   function handleTransactionsListSortChange(value: string) {
     const target = {
       pathname: location.pathname,
-      query: {...location.query, showTransactions: value, transactionCursor: undefined},
+      query: {
+        ...location.query,
+        showTransactions: value,
+        [SERVICE_ENTRY_SPANS_CURSOR_NAME]: undefined,
+      },
     };
 
-    browserHistory.push(target);
+    navigate(target);
   }
 
-  function handleAllEventsViewClick() {
-    trackAnalytics('performance_views.summary.view_in_transaction_events', {
-      organization,
-    });
-  }
-
-  function generateEventView(
-    transactionsListEventView: EventView,
-    transactionsListTitles: string[]
-  ) {
-    const {selected} = getTransactionsListSort(location, {
-      p95: totalValues?.['p95()'] ?? 0,
-      spanOperationBreakdownFilter,
-    });
-    const sortedEventView = transactionsListEventView.withSorts([selected.sort]);
-
-    if (spanOperationBreakdownFilter === SpanOperationBreakdownFilter.NONE) {
-      const fields = [
-        // Remove the extra field columns
-        ...sortedEventView.fields.slice(0, transactionsListTitles.length),
-      ];
-
-      // omit "Operation Duration" column
-      sortedEventView.fields = fields.filter(({field}) => {
-        return !isRelativeSpanOperationBreakdownField(field);
-      });
-    }
-    return sortedEventView;
-  }
-
-  function generateActionBarItems(
-    _org: Organization,
-    _location: Location,
-    _mepDataContext: MetricsEnhancedPerformanceDataContext
-  ) {
-    let items: ActionBarItem[] | undefined = undefined;
-    if (!canUseTransactionMetricsData(_org, _mepDataContext)) {
-      items = [
-        {
-          key: 'alert',
-          makeAction: () => ({
-            Button: () => (
-              <Tooltip
-                title={t(
-                  'Based on your search criteria and sample rate, the events available may be limited.'
-                )}
-              >
-                <StyledIconWarning
-                  data-test-id="search-metrics-fallback-warning"
-                  size="sm"
-                  color="warningText"
-                />
-              </Tooltip>
-            ),
-            menuItem: {
-              key: 'alert',
-            },
-          }),
-        },
-      ];
-    }
-
-    return items;
-  }
-
-  const hasPerformanceChartInterpolation = organization.features.includes(
-    'performance-chart-interpolation'
-  );
-
-  const query = decodeScalar(location.query.query, '');
-  const totalCount = totalValues === null ? null : totalValues['count()'];
+  const query = useMemo(() => {
+    return decodeScalar(location.query.query, '');
+  }, [location]);
 
   // NOTE: This is not a robust check for whether or not a transaction is a front end
   // transaction, however it will suffice for now.
   const hasWebVitals =
     isSummaryViewFrontendPageLoad(eventView, projects) ||
     (totalValues !== null &&
-      VITAL_GROUPS.some(group =>
+      makeVitalGroups(theme).some(group =>
         group.vitals.some(vital => {
           const functionName = `percentile(${vital},${VITAL_PERCENTILE})`;
           const field = functionName;
@@ -263,15 +183,326 @@ function SummaryContent({
   }
 
   if (
-    organization.features.includes('profiling') &&
-    project &&
     // only show for projects that already sent a profile
     // once we have a more compact design we will show this for
     // projects that support profiling as well
-    project.hasProfiles
+    project?.hasProfiles &&
+    (organization.features.includes('profiling') ||
+      organization.features.includes('continuous-profiling'))
   ) {
     transactionsListTitles.push(t('profile'));
-    fields.push({field: 'profile.id'});
+
+    if (organization.features.includes('profiling')) {
+      fields.push({field: 'profile.id'});
+    }
+
+    if (organization.features.includes('continuous-profiling')) {
+      fields.push({field: 'profiler.id'});
+      fields.push({field: 'thread.id'});
+      fields.push({field: 'precise.start_ts'});
+      fields.push({field: 'precise.finish_ts'});
+    }
+  }
+
+  // update search conditions
+
+  const spanOperationBreakdownConditions = filterToSearchConditions(
+    spanOperationBreakdownFilter,
+    location
+  );
+
+  if (spanOperationBreakdownConditions) {
+    eventView = eventView.clone();
+    eventView.query = `${eventView.query} ${spanOperationBreakdownConditions}`.trim();
+    transactionsListEventView = eventView.clone();
+  }
+
+  if (spanCategory) {
+    eventView = eventView.clone();
+    eventView.query =
+      `${eventView.query} ${SpanIndexedField.SPAN_CATEGORY}:${spanCategory}`.trim();
+    transactionsListEventView = eventView.clone();
+  }
+
+  transactionsListEventView.fields = fields;
+
+  const hasNewSpansUIFlag =
+    organization.features.includes('performance-spans-new-ui') &&
+    organization.features.includes('insights-initial-modules');
+
+  const projectIds = useMemo(() => eventView.project.slice(), [eventView.project]);
+
+  function renderSearchBar() {
+    return (
+      <TransactionSearchQueryBuilder
+        projects={projectIds}
+        initialQuery={query}
+        onSearch={handleSearch}
+        searchSource="transaction_summary"
+        disableLoadingTags // already loaded by the parent component
+        filterKeyMenuWidth={420}
+      />
+    );
+  }
+
+  return (
+    <Fragment>
+      <Layout.Main>
+        <FilterActions>
+          <SpanCategoryFilter serviceEntrySpanName={transactionName} />
+          <PageFilterBar condensed>
+            <EnvironmentPageFilter />
+            <DatePageFilter />
+          </PageFilterBar>
+          <StyledSearchBarWrapper>{renderSearchBar()}</StyledSearchBarWrapper>
+        </FilterActions>
+        <EAPChartsWidgetContainer>
+          <EAPChartsWidget transactionName={transactionName} query={query} />
+        </EAPChartsWidgetContainer>
+
+        <PerformanceAtScaleContextProvider>
+          <ServiceEntrySpansTable
+            eventView={transactionsListEventView}
+            handleDropdownChange={handleTransactionsListSortChange}
+            totalValues={totalValues}
+            transactionName={transactionName}
+            supportsInvestigationRule
+            showViewSampledEventsButton
+          />
+        </PerformanceAtScaleContextProvider>
+
+        {!hasNewSpansUIFlag && (
+          <SuspectSpans
+            location={location}
+            organization={organization}
+            eventView={eventView}
+            totals={
+              defined(totalValues?.['count()'])
+                ? {'count()': totalValues['count()']}
+                : null
+            }
+            projectId={projectId}
+            transactionName={transactionName}
+          />
+        )}
+
+        <TagExplorer
+          eventView={eventView}
+          organization={organization}
+          location={location}
+          projects={projects}
+          transactionName={transactionName}
+          currentFilter={spanOperationBreakdownFilter}
+          domainViewFilters={domainViewFilters}
+        />
+
+        <SuspectFunctionsTable
+          eventView={eventView}
+          analyticsPageSource="performance_transaction"
+          project={project}
+        />
+        <RelatedIssues
+          organization={organization}
+          location={location}
+          transaction={transactionName}
+          start={eventView.start}
+          end={eventView.end}
+          statsPeriod={eventView.statsPeriod}
+        />
+      </Layout.Main>
+      <Layout.Side>
+        {!isFrontendView && (
+          <StatusBreakdown
+            eventView={eventView}
+            organization={organization}
+            location={location}
+          />
+        )}
+        <SidebarSpacer />
+        <EAPSidebarCharts transactionName={transactionName} hasWebVitals={hasWebVitals} />
+        <SidebarSpacer />
+      </Layout.Side>
+    </Fragment>
+  );
+}
+
+function SummaryContent({
+  eventView,
+  location,
+  totalValues,
+  spanOperationBreakdownFilter,
+  organization,
+  projects,
+  isLoading,
+  error,
+  projectId,
+  transactionName,
+  onChangeFilter,
+}: Props) {
+  const theme = useTheme();
+  const routes = useRoutes();
+  const navigate = useNavigate();
+  const mepDataContext = useMEPDataContext();
+  const domainViewFilters = useDomainViewFilters();
+
+  const handleSearch = useCallback(
+    (query: string) => {
+      const queryParams = normalizeDateTimeParams({
+        ...location.query,
+        query,
+      });
+
+      // do not propagate pagination when making a new search
+      const searchQueryParams = omit(queryParams, 'cursor');
+
+      navigate({
+        pathname: location.pathname,
+        query: searchQueryParams,
+      });
+    },
+    [location, navigate]
+  );
+
+  function generateTagUrl(key: string, value: string) {
+    const query = generateQueryWithTag(location.query, {key: formatTagKey(key), value});
+
+    return {
+      ...location,
+      query,
+    };
+  }
+
+  function handleCellAction(column: TableColumn<string | number>) {
+    return (action: Actions, value: string | number) => {
+      const searchConditions = normalizeSearchConditions(eventView.query);
+
+      updateQuery(searchConditions, action, column, value);
+
+      navigate({
+        pathname: location.pathname,
+        query: {
+          ...location.query,
+          cursor: undefined,
+          query: searchConditions.formatString(),
+        },
+      });
+    };
+  }
+
+  function handleTransactionsListSortChange(value: string) {
+    const target = {
+      pathname: location.pathname,
+      query: {...location.query, showTransactions: value, transactionCursor: undefined},
+    };
+
+    navigate(target);
+  }
+
+  function handleAllEventsViewClick() {
+    trackAnalytics('performance_views.summary.view_in_transaction_events', {
+      organization,
+    });
+  }
+
+  function generateEventView(
+    transactionsListEventView: EventView,
+    transactionsListTitles: string[]
+  ) {
+    const {selected} = getTransactionsListSort(location, {
+      p95: totalValues?.['p95()'] ?? 0,
+      spanOperationBreakdownFilter,
+    });
+    const sortedEventView = transactionsListEventView.withSorts([selected.sort]);
+
+    if (spanOperationBreakdownFilter === SpanOperationBreakdownFilter.NONE) {
+      const fields = [
+        // Remove the extra field columns
+        ...sortedEventView.fields.slice(0, transactionsListTitles.length),
+      ];
+
+      // omit "Operation Duration" column
+      sortedEventView.fields = fields.filter(({field}) => {
+        return !isRelativeSpanOperationBreakdownField(field);
+      });
+    }
+    return sortedEventView;
+  }
+
+  const trailingItems = useMemo(() => {
+    if (!canUseTransactionMetricsData(organization, mepDataContext)) {
+      return <MetricsWarningIcon />;
+    }
+
+    return null;
+  }, [organization, mepDataContext]);
+
+  const hasPerformanceChartInterpolation = organization.features.includes(
+    'performance-chart-interpolation'
+  );
+
+  const query = useMemo(() => {
+    return decodeScalar(location.query.query, '');
+  }, [location]);
+
+  const totalCount = totalValues === null ? null : totalValues['count()']!;
+
+  // NOTE: This is not a robust check for whether or not a transaction is a front end
+  // transaction, however it will suffice for now.
+  const hasWebVitals =
+    isSummaryViewFrontendPageLoad(eventView, projects) ||
+    (totalValues !== null &&
+      makeVitalGroups(theme).some(group =>
+        group.vitals.some(vital => {
+          const functionName = `percentile(${vital},${VITAL_PERCENTILE})`;
+          const field = functionName;
+          return Number.isFinite(totalValues[field]) && totalValues[field] !== 0;
+        })
+      ));
+
+  const isFrontendView = isSummaryViewFrontend(eventView, projects);
+
+  const transactionsListTitles = [
+    t('event id'),
+    t('user'),
+    t('total duration'),
+    t('trace id'),
+    t('timestamp'),
+  ];
+
+  const project = projects.find(p => p.id === projectId);
+
+  let transactionsListEventView = eventView.clone();
+  const fields = [...transactionsListEventView.fields];
+
+  if (
+    organization.features.includes('session-replay') &&
+    project &&
+    projectSupportsReplay(project)
+  ) {
+    transactionsListTitles.push(t('replay'));
+    fields.push({field: 'replayId'});
+  }
+
+  if (
+    // only show for projects that already sent a profile
+    // once we have a more compact design we will show this for
+    // projects that support profiling as well
+    project?.hasProfiles &&
+    (organization.features.includes('profiling') ||
+      organization.features.includes('continuous-profiling'))
+  ) {
+    transactionsListTitles.push(t('profile'));
+
+    if (organization.features.includes('profiling')) {
+      fields.push({field: 'profile.id'});
+    }
+
+    if (organization.features.includes('continuous-profiling')) {
+      fields.push({field: 'profiler.id'});
+      fields.push({field: 'thread.id'});
+      fields.push({field: 'precise.start_ts'});
+      fields.push({field: 'precise.finish_ts'});
+    }
   }
 
   // update search conditions
@@ -330,42 +561,40 @@ function SummaryContent({
     handleOpenAllEventsClick: handleAllEventsViewClick,
   };
 
-  const hasTransactionSummaryCleanupFlag = organization.features.includes(
-    'performance-transaction-summary-cleanup'
-  );
+  const hasNewSpansUIFlag =
+    organization.features.includes('performance-spans-new-ui') &&
+    organization.features.includes('insights-initial-modules');
+
+  const projectIds = useMemo(() => eventView.project.slice(), [eventView.project]);
+
+  function renderSearchBar() {
+    return (
+      <TransactionSearchQueryBuilder
+        projects={projectIds}
+        initialQuery={query}
+        onSearch={handleSearch}
+        searchSource="transaction_summary"
+        disableLoadingTags // already loaded by the parent component
+        filterKeyMenuWidth={420}
+        trailingItems={trailingItems}
+      />
+    );
+  }
 
   return (
     <Fragment>
       <Layout.Main>
-        <FilterActions
-          hasTransactionSummaryCleanupFlag={hasTransactionSummaryCleanupFlag}
-        >
-          {!hasTransactionSummaryCleanupFlag && (
-            <Filter
-              organization={organization}
-              currentFilter={spanOperationBreakdownFilter}
-              onChangeFilter={onChangeFilter}
-            />
-          )}
-
+        <FilterActions>
+          <Filter
+            organization={organization}
+            currentFilter={spanOperationBreakdownFilter}
+            onChangeFilter={onChangeFilter}
+          />
           <PageFilterBar condensed>
             <EnvironmentPageFilter />
             <DatePageFilter />
           </PageFilterBar>
-          <StyledSearchBar
-            searchSource="transaction_summary"
-            organization={organization}
-            projectIds={eventView.project}
-            query={query}
-            fields={eventView.fields}
-            onSearch={handleSearch}
-            maxQueryLength={MAX_QUERY_LENGTH}
-            actionBarItems={generateActionBarItems(
-              organization,
-              location,
-              mepDataContext
-            )}
-          />
+          <StyledSearchBarWrapper>{renderSearchBar()}</StyledSearchBarWrapper>
         </FilterActions>
         <PerformanceAtScaleContextProvider>
           <TransactionSummaryCharts
@@ -392,8 +621,11 @@ function SummaryContent({
             titles={transactionsListTitles}
             handleDropdownChange={handleTransactionsListSortChange}
             generateLink={{
-              id: generateTransactionIdLink(transactionName),
-              trace: generateTraceLink(eventView.normalizeDateSelection(location)),
+              id: generateTransactionIdLink(transactionName, domainViewFilters.view),
+              trace: generateTraceLink(
+                eventView.normalizeDateSelection(location),
+                domainViewFilters.view
+              ),
               replayId: generateReplayLink(routes),
               'profile.id': generateProfileLink(),
             }}
@@ -402,20 +634,21 @@ function SummaryContent({
               p95: totalValues?.['p95()'] ?? 0,
               spanOperationBreakdownFilter,
             })}
+            domainViewFilters={domainViewFilters}
             forceLoading={isLoading}
             referrer="performance.transactions_summary"
             supportsInvestigationRule
           />
         </PerformanceAtScaleContextProvider>
 
-        {!hasTransactionSummaryCleanupFlag && (
+        {!hasNewSpansUIFlag && (
           <SuspectSpans
             location={location}
             organization={organization}
             eventView={eventView}
             totals={
               defined(totalValues?.['count()'])
-                ? {'count()': totalValues!['count()']}
+                ? {'count()': totalValues['count()']}
                 : null
             }
             projectId={projectId}
@@ -430,12 +663,13 @@ function SummaryContent({
           projects={projects}
           transactionName={transactionName}
           currentFilter={spanOperationBreakdownFilter}
+          domainViewFilters={domainViewFilters}
         />
 
         <SuspectFunctionsTable
-          project={project}
-          transaction={transactionName}
+          eventView={eventView}
           analyticsPageSource="performance_transaction"
+          project={project}
         />
         <RelatedIssues
           organization={organization}
@@ -501,7 +735,7 @@ function getFilterOptions({
         label: t('Fastest Transactions'),
       },
       {
-        query: [['transaction.duration', `<=${p95.toFixed(0)}`]],
+        query: p95 > 0 ? [['transaction.duration', `<=${p95.toFixed(0)}`]] : undefined,
         sort: {kind: 'desc', field: 'transaction.duration'},
         value: TransactionFilterOptions.SLOW,
         label: t('Slow Transactions (p95)'),
@@ -529,7 +763,7 @@ function getFilterOptions({
       label: t('Fastest %s Operations', operationName),
     },
     {
-      query: [['transaction.duration', `<=${p95.toFixed(0)}`]],
+      query: p95 > 0 ? [['transaction.duration', `<=${p95.toFixed(0)}`]] : undefined,
       sort: {kind: 'desc', field},
       value: TransactionFilterOptions.SLOW,
       label: t('Slow %s Operations (p95)', operationName),
@@ -556,11 +790,27 @@ function getTransactionsListSort(
     location.query.showTransactions,
     TransactionFilterOptions.SLOW
   );
-  const selectedSort = sortOptions.find(opt => opt.value === urlParam) || sortOptions[0];
+  const selectedSort = sortOptions.find(opt => opt.value === urlParam) || sortOptions[0]!;
   return {selected: selectedSort, options: sortOptions};
 }
 
-const FilterActions = styled('div')<{hasTransactionSummaryCleanupFlag: boolean}>`
+function MetricsWarningIcon() {
+  return (
+    <Tooltip
+      title={t(
+        'Based on your search criteria and sample rate, the events available may be limited.'
+      )}
+    >
+      <StyledIconWarning
+        data-test-id="search-metrics-fallback-warning"
+        size="sm"
+        color="warningText"
+      />
+    </Tooltip>
+  );
+}
+
+const FilterActions = styled('div')`
   display: grid;
   gap: ${space(2)};
   margin-bottom: ${space(2)};
@@ -570,14 +820,11 @@ const FilterActions = styled('div')<{hasTransactionSummaryCleanupFlag: boolean}>
   }
 
   @media (min-width: ${p => p.theme.breakpoints.xlarge}) {
-    ${p =>
-      p.hasTransactionSummaryCleanupFlag
-        ? `grid-template-columns: auto 1fr;`
-        : `grid-template-columns: auto auto 1fr;`}
+    grid-template-columns: auto auto 1fr;
   }
 `;
 
-const StyledSearchBar = styled(SearchBar)`
+const StyledSearchBarWrapper = styled('div')`
   @media (min-width: ${p => p.theme.breakpoints.small}) {
     order: 1;
     grid-column: 1/4;
@@ -593,4 +840,11 @@ const StyledIconWarning = styled(IconWarning)`
   display: block;
 `;
 
+const EAPChartsWidgetContainer = styled('div')`
+  height: 300px;
+  margin-bottom: ${space(2)};
+`;
+
 export default withProjects(SummaryContent);
+
+export const OTelSummaryContent = withProjects(OTelSummaryContentInner);

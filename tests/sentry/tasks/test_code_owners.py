@@ -1,9 +1,9 @@
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from sentry.integrations.models.external_actor import ExternalActor
 from sentry.models.commit import Commit
 from sentry.models.commitfilechange import CommitFileChange
-from sentry.models.integrations.external_actor import ExternalActor
 from sentry.models.projectcodeowners import ProjectCodeOwners
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.repository import Repository
@@ -53,7 +53,9 @@ class CodeOwnersTest(TestCase):
         with self.tasks() and self.feature({"organizations:integrations-codeowners": True}):
             # new external team mapping
             self.external_team = self.create_external_team(integration=self.integration)
-            update_code_owners_schema(organization=self.organization, integration=self.integration)
+            update_code_owners_schema(
+                organization=self.organization.id, integration=self.integration.id
+            )
 
         code_owners = ProjectCodeOwners.objects.get(id=self.code_owners.id)
 
@@ -72,7 +74,9 @@ class CodeOwnersTest(TestCase):
         with self.tasks() and self.feature({"organizations:integrations-codeowners": True}):
             # delete external team mapping
             ExternalActor.objects.get(id=self.external_team.id).delete()
-            update_code_owners_schema(organization=self.organization, integration=self.integration)
+            update_code_owners_schema(
+                organization=self.organization.id, integration=self.integration.id
+            )
 
         code_owners = ProjectCodeOwners.objects.get(id=self.code_owners.id)
 
@@ -80,7 +84,7 @@ class CodeOwnersTest(TestCase):
 
     @patch("django.utils.timezone.now")
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_codeowner_file",
+        "sentry.integrations.github.integration.GitHubIntegration.get_codeowner_file",
         return_value=LATEST_GITHUB_CODEOWNERS,
     )
     def test_codeowners_auto_sync_successful(self, mock_get_codeowner_file, mock_timezone_now):
@@ -124,7 +128,7 @@ class CodeOwnersTest(TestCase):
         assert code_owners.date_updated == mock_now
 
     @patch(
-        "sentry.integrations.github.GitHubIntegration.get_codeowner_file",
+        "sentry.integrations.github.integration.GitHubIntegration.get_codeowner_file",
         return_value=None,
     )
     @patch("sentry.notifications.notifications.codeowners_auto_sync.AutoSyncNotification.send")

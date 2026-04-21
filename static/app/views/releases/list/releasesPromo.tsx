@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
+import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
 import commitImage from 'sentry-images/spot/releases-tour-commits.svg';
@@ -8,8 +9,9 @@ import statsImage from 'sentry-images/spot/releases-tour-stats.svg';
 
 import {openCreateReleaseIntegration} from 'sentry/actionCreators/modal';
 import Access from 'sentry/components/acl/access';
-import {Button} from 'sentry/components/button';
 import {CodeSnippet} from 'sentry/components/codeSnippet';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import DropdownAutoComplete from 'sentry/components/dropdownAutoComplete';
 import type {Item} from 'sentry/components/dropdownAutoComplete/types';
 import Link from 'sentry/components/links/link';
@@ -18,16 +20,13 @@ import type {TourStep} from 'sentry/components/modals/featureTourModal';
 import {TourImage, TourText} from 'sentry/components/modals/featureTourModal';
 import Panel from 'sentry/components/panels/panel';
 import TextOverflow from 'sentry/components/textOverflow';
-import {Tooltip} from 'sentry/components/tooltip';
 import {IconAdd} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {
-  NewInternalAppApiToken,
-  Organization,
-  Project,
-  SentryApp,
-} from 'sentry/types';
+import type {SentryApp} from 'sentry/types/integrations';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import type {NewInternalAppApiToken} from 'sentry/types/user';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import useApi from 'sentry/utils/useApi';
@@ -35,9 +34,9 @@ import useApi from 'sentry/utils/useApi';
 const releasesSetupUrl = 'https://docs.sentry.io/product/releases/';
 
 const docsLink = (
-  <Button external href={releasesSetupUrl}>
+  <LinkButton external href={releasesSetupUrl}>
     {t('Setup')}
-  </Button>
+  </LinkButton>
 );
 
 export const RELEASES_TOUR_STEPS: TourStep[] = [
@@ -96,7 +95,7 @@ type Props = {
 };
 
 function ReleasesPromo({organization, project}: Props) {
-  const {data, isLoading} = useApiQuery<SentryApp[]>(
+  const {data, isPending} = useApiQuery<SentryApp[]>(
     [`/organizations/${organization.slug}/sentry-apps/`, {query: {status: 'internal'}}],
     {
       staleTime: 0,
@@ -109,10 +108,10 @@ function ReleasesPromo({organization, project}: Props) {
   const [selectedItem, selectItem] = useState<Pick<Item, 'label' | 'value'> | null>(null);
 
   useEffect(() => {
-    if (!isLoading && data) {
+    if (!isPending && data) {
       setIntegrations(data);
     }
-  }, [isLoading, data]);
+  }, [isPending, data]);
   useEffect(() => {
     trackAnalytics('releases.quickstart_viewed', {
       organization,
@@ -197,7 +196,7 @@ sentry-cli releases finalize "$VERSION"`,
     [token, selectedItem, organization.slug, project.slug]
   );
 
-  if (isLoading) {
+  if (isPending) {
     return <LoadingIndicator />;
   }
 
@@ -207,9 +206,9 @@ sentry-cli releases finalize "$VERSION"`,
         <ContainerHeader>
           <h3>{t('Set up Releases')}</h3>
 
-          <Button priority="default" size="sm" href={releasesSetupUrl} external>
+          <LinkButton priority="default" size="sm" href={releasesSetupUrl} external>
             {t('Full Documentation')}
-          </Button>
+          </LinkButton>
         </ContainerHeader>
 
         <p>
@@ -388,7 +387,7 @@ const CodeSnippetDropdown = styled(DropdownAutoComplete)`
 const GroupHeader = styled('div')`
   font-size: ${p => p.theme.fontSizeSmall};
   font-family: ${p => p.theme.text.family};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
   margin: ${space(1)} 0;
   color: ${p => p.theme.subText};
   line-height: ${p => p.theme.fontSizeSmall};
@@ -409,7 +408,7 @@ const MenuItemWrapper = styled('div')<{
   font-size: 13px;
   ${p =>
     typeof p.py !== 'undefined' &&
-    `
+    css`
       padding-top: ${p.py};
       padding-bottom: ${p.py};
     `};

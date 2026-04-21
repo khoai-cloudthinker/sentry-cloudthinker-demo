@@ -5,9 +5,9 @@ from uuid import UUID
 import pytest
 
 from sentry.constants import ObjectStatus
+from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
 from sentry.models.environment import Environment
 from sentry.models.rule import Rule, RuleActivity, RuleActivityType
-from sentry.models.scheduledeletion import RegionScheduledDeletion
 from sentry.monitors.constants import TIMEOUT
 from sentry.monitors.logic.mark_ok import mark_ok
 from sentry.monitors.models import (
@@ -24,7 +24,6 @@ from sentry.quotas.base import SeatAssignmentResult
 from sentry.slug.errors import DEFAULT_SLUG_ERROR_MESSAGE
 from sentry.testutils.cases import MonitorTestCase
 from sentry.testutils.helpers.datetime import freeze_time
-from sentry.testutils.helpers.options import override_options
 from sentry.utils.outcomes import Outcome
 
 
@@ -41,7 +40,6 @@ class BaseMonitorDetailsTest(MonitorTestCase):
         resp = self.get_success_response(self.organization.slug, monitor.slug)
         assert resp.data["slug"] == monitor.slug
 
-    @override_options({"api.id-or-slug-enabled": True})
     def test_simple_with_id(self):
         monitor = self._create_monitor()
 
@@ -55,6 +53,21 @@ class BaseMonitorDetailsTest(MonitorTestCase):
 
         uuid = UUID("00000000-0000-0000-0000-000000000000")
         self.get_error_response(self.organization.slug, uuid, status_code=404)
+
+    def test_simple_with_uuid_like_slug(self):
+        """
+        When the slug looks like a UUID we still want to make sure we're
+        prioritizing slug lookup
+        """
+        monitor = self._create_monitor(slug="8a65d0f2-b7d9-4b4a-9436-3de9db3c9e2f")
+
+        # We can still find our monitor by it's slug
+        resp = self.get_success_response(self.organization.slug, monitor.slug)
+        assert resp.data["slug"] == monitor.slug
+
+        # We can still find our monitor by it's id
+        resp = self.get_success_response(self.organization.slug, monitor.guid)
+        assert resp.data["slug"] == monitor.slug
 
     def test_mismatched_org_slugs(self):
         monitor = self._create_monitor()
@@ -874,8 +887,9 @@ class BaseDeleteMonitorTest(MonitorTestCase):
         self.login_as(user=self.user)
         super().setUp()
 
+    @patch("sentry.quotas.backend.disable_monitor_seat")
     @patch("sentry.quotas.backend.update_monitor_slug")
-    def test_simple(self, update_monitor_slug):
+    def test_simple(self, mock_update_monitor_slug, mock_disable_monitor_seat):
         monitor = self._create_monitor()
         old_slug = monitor.slug
 
@@ -890,7 +904,8 @@ class BaseDeleteMonitorTest(MonitorTestCase):
         assert RegionScheduledDeletion.objects.filter(
             object_id=monitor.id, model_name="Monitor"
         ).exists()
-        update_monitor_slug.assert_called_once()
+        mock_update_monitor_slug.assert_called_once()
+        mock_disable_monitor_seat.assert_called_once_with(monitor=monitor)
 
     def test_mismatched_org_slugs(self):
         monitor = self._create_monitor()

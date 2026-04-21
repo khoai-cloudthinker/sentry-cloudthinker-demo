@@ -5,7 +5,7 @@ from django.core import mail
 from django.db import models
 from django.urls import reverse
 
-from sentry import audit_log, auth
+from sentry import audit_log
 from sentry.auth.authenticators.totp import TotpInterface
 from sentry.auth.exceptions import IdentityNotValid
 from sentry.auth.providers.dummy import (
@@ -13,26 +13,26 @@ from sentry.auth.providers.dummy import (
     DummySAML2Provider,
     dummy_provider_config,
 )
-from sentry.auth.providers.fly.provider import FlyOAuth2Provider
 from sentry.auth.providers.saml2.generic.provider import GenericSAML2Provider
 from sentry.auth.providers.saml2.provider import Attributes
 from sentry.models.auditlogentry import AuditLogEntry
 from sentry.models.authidentity import AuthIdentity
 from sentry.models.authprovider import AuthProvider
 from sentry.models.authproviderreplica import AuthProviderReplica
-from sentry.models.integrations.sentry_app_installation_for_provider import (
-    SentryAppInstallationForProvider,
-)
 from sentry.models.organization import Organization
 from sentry.models.organizationmember import OrganizationMember
-from sentry.models.user import User
-from sentry.services.hybrid_cloud.organization import organization_service
+from sentry.models.team import Team
+from sentry.organizations.services.organization import organization_service
+from sentry.sentry_apps.models.sentry_app_installation_for_provider import (
+    SentryAppInstallationForProvider,
+)
 from sentry.signals import receivers_raise_on_send
 from sentry.silo.base import SiloMode
 from sentry.testutils.cases import AuthProviderTestCase, PermissionTestCase
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.outbox import outbox_runner
-from sentry.testutils.silo import assume_test_silo_mode, control_silo_test
+from sentry.testutils.silo import assume_test_silo_mode, assume_test_silo_mode_of, control_silo_test
+from sentry.users.models.user import User
 from sentry.web.frontend.organization_auth_settings import get_scim_url
 
 
@@ -169,10 +169,6 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
             assert not getattr(member.flags, "sso:invalid")
 
     def create_org_and_auth_provider(self, provider_name="dummy"):
-        if provider_name == "Fly.io":
-            auth.register("Fly.io", FlyOAuth2Provider)
-            self.addCleanup(auth.unregister, "Fly.io", FlyOAuth2Provider)
-
         self.user.update(is_managed=True)
         with assume_test_silo_mode(SiloMode.REGION):
             organization = self.create_organization(name="foo", owner=self.user)
@@ -229,7 +225,7 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
         ).exists()
         assert not logger.info.called
 
-    @with_feature("organizations:customer-domains")
+    @with_feature("system:multi-region")
     @patch("sentry.auth.helper.logger")
     def test_basic_flow_customer_domain(self, logger):
         organization, auth_provider = self.create_org_and_auth_provider()
@@ -239,7 +235,7 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
         self.login_as(self.user, organization_id=organization.id)
 
         with self.feature("organizations:sso-basic"):
-            resp = self.client.get(path, SERVER_NAME=f"{organization.slug}.testserver")
+            resp = self.client.get(path, HTTP_HOST=f"{organization.slug}.testserver")
 
         content = resp.content.decode("utf-8")
         assert f"http://{organization.slug}.testserver" in content
@@ -327,24 +323,45 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
 
     @with_feature("organizations:sso-basic")
     def test_disable_partner_provider(self):
-        organization, auth_provider = self.create_org_and_auth_provider("Fly.io")
+        organization, auth_provider = self.create_org_and_auth_provider("fly")
         self.create_om_and_link_sso(organization)
         path = reverse("sentry-organization-auth-provider-settings", args=[organization.slug])
+        assert AuthProvider.objects.filter(organization_id=organization.id).exists()
+        assert AuthProvider.objects.filter(id=auth_provider.id).exists()
 
         self.login_as(self.user, organization_id=organization.id)
 
         resp = self.client.post(path, {"op": "disable"})
         assert resp.status_code == 405
 
+        # can disable after partner plan end (changes to "non-partner" fly sso)
+        auth_provider.update(provider="fly-non-partner")
+        assert AuthProvider.objects.filter(id=auth_provider.id, provider="fly-non-partner").exists()
+
+        resp = self.client.post(path, {"op": "disable"})
+        assert resp.status_code == 302
+
+        assert not AuthProvider.objects.filter(organization_id=organization.id).exists()
+        assert not AuthProvider.objects.filter(id=auth_provider.id).exists()
+        disable_audit_log = AuditLogEntry.objects.filter(
+            event=audit_log.get_event_id("SSO_DISABLE")
+        ).first()
+        assert disable_audit_log
+        assert disable_audit_log.data["provider"] == "fly"
+
     def test_disable__scim_missing(self):
         organization, auth_provider = self.create_org_and_auth_provider()
         auth_provider.flags.scim_enabled = True
         auth_provider.save()
 
-        member = self.create_om_and_link_sso(organization)
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode_of(OrganizationMember, Team):
+            member = self.create_om_and_link_sso(organization)
             member.flags["idp:provisioned"] = True
             member.save()
+
+            team = self.create_team(organization, members=[self.user])
+            team.idp_provisioned = True
+            team.save()
 
         assert not SentryAppInstallationForProvider.objects.filter(provider=auth_provider).exists()
 
@@ -360,9 +377,12 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
         ]
         assert not AuthProvider.objects.filter(organization_id=organization.id).exists()
 
-        with assume_test_silo_mode(SiloMode.REGION):
+        with assume_test_silo_mode_of(OrganizationMember, Team):
             member.refresh_from_db()
             assert not member.flags["idp:provisioned"], "member should not be idp controlled now"
+
+            team.refresh_from_db()
+            assert not team.idp_provisioned, "team should not be idp controlled now"
 
     def test_superuser_disable_provider(self):
         organization, auth_provider = self.create_org_and_auth_provider()
@@ -427,7 +447,7 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
             target_object=auth_provider.id,
             event=audit_log.get_event_id("SSO_EDIT"),
             actor=self.user,
-        ).first()
+        ).get()
 
         assert result.data == {"require_link": "to False", "default_role": "to owner"}
 
@@ -458,7 +478,7 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
             target_object=auth_provider.id,
             event=audit_log.get_event_id("SSO_EDIT"),
             actor=self.user,
-        ).first()
+        ).get()
 
         assert result.data == {"require_link": "to False"}
 
@@ -489,7 +509,7 @@ class OrganizationAuthSettingsTest(AuthProviderTestCase):
             target_object=auth_provider.id,
             event=audit_log.get_event_id("SSO_EDIT"),
             actor=self.user,
-        ).first()
+        ).get()
         assert result.data == {"default_role": "to owner"}
 
     def test_edit_sso_settings__no_change(self):
@@ -673,7 +693,7 @@ class OrganizationAuthSettingsSAML2Test(AuthProviderTestCase):
             target_object=auth_provider.id,
             event=audit_log.get_event_id("SSO_EDIT"),
             actor=self.user,
-        ).first()
+        ).get()
 
         assert audit_logs.data == {
             "x509cert": "to bar_x509_cert",
@@ -700,12 +720,7 @@ dummy_generic_provider_config = {
 
 class DummyGenericSAML2Provider(GenericSAML2Provider):
     name = "saml2_generic_dummy"
-
-    def get_saml_setup_pipeline(self):
-        return []
-
-    def build_config(self, state):
-        return dummy_provider_config
+    key = "saml2_generic_dummy"
 
 
 @control_silo_test

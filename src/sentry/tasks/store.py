@@ -1,36 +1,39 @@
+from __future__ import annotations
+
 import logging
 import random
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from time import time
 from typing import Any
 
 import orjson
 import sentry_sdk
-from django.conf import settings
 from sentry_relay.processing import StoreNormalizer
 
-from sentry import options, reprocessing, reprocessing2
+from sentry import options, reprocessing2
 from sentry.attachments import attachment_cache
 from sentry.constants import DEFAULT_STORE_NORMALIZER_ARGS
 from sentry.datascrubbing import scrub_data
 from sentry.eventstore import processing
-from sentry.eventstore.processing.base import Event
-from sentry.features.rollout import in_random_rollout
-from sentry.feedback.usecases.create_feedback import FeedbackCreationSource, create_feedback_issue
+from sentry.feedback.usecases.save_feedback_event import save_feedback_event
+from sentry.ingest.types import ConsumerType
 from sentry.killswitches import killswitch_matches_context
 from sentry.lang.native.symbolicator import SymbolicatorTaskKind
-from sentry.models.activity import Activity
 from sentry.models.organization import Organization
 from sentry.models.project import Project
 from sentry.silo.base import SiloMode
 from sentry.stacktraces.processing import process_stacktraces, should_process_for_stacktraces
 from sentry.tasks.base import instrumented_task
-from sentry.types.activity import ActivityType
+from sentry.taskworker.config import TaskworkerConfig
+from sentry.taskworker.namespaces import (
+    ingest_attachments_tasks,
+    ingest_errors_tasks,
+    ingest_transactions_tasks,
+    issues_tasks,
+)
 from sentry.utils import metrics
-from sentry.utils.canonical import CANONICAL_TYPES, CanonicalKeyDict
-from sentry.utils.dates import to_datetime
+from sentry.utils.event_tracker import TransactionStageStatus, track_sampled_event
 from sentry.utils.safe import safe_execute
 from sentry.utils.sdk import set_current_event_project
 
@@ -42,7 +45,7 @@ class RetryProcessing(Exception):
     pass
 
 
-def should_process(data: CanonicalKeyDict[Any]) -> bool:
+def should_process(data: Mapping[str, Any]) -> bool:
     """Quick check if processing is needed at all."""
     from sentry.plugins.base import plugins
 
@@ -50,9 +53,7 @@ def should_process(data: CanonicalKeyDict[Any]) -> bool:
         return False
 
     for plugin in plugins.all(version=2):
-        processors = safe_execute(
-            plugin.get_event_preprocessors, data=data, _with_transaction=False
-        )
+        processors = safe_execute(plugin.get_event_preprocessors, data=data)
         if processors:
             return True
 
@@ -70,13 +71,9 @@ def submit_process(
     data_has_changed: bool = False,
     from_symbolicate: bool = False,
     has_attachments: bool = False,
-    is_proguard: bool = False,
 ) -> None:
     if from_reprocessing:
         task = process_event_from_reprocessing
-    elif is_proguard and in_random_rollout("store.separate-proguard-queue-rate"):
-        # route *some* proguard events to a separate queue
-        task = process_event_proguard
     else:
         task = process_event
     task.delay(
@@ -101,7 +98,7 @@ def submit_save_event(
     cache_key: str | None,
     event_id: str | None,
     start_time: float | None,
-    data: Event | None,
+    data: MutableMapping[str, Any] | None,
 ) -> None:
     if cache_key:
         data = None
@@ -125,19 +122,17 @@ def submit_save_event(
 
 def _do_preprocess_event(
     cache_key: str,
-    data: Event | None,
+    data: MutableMapping[str, Any] | None,
     start_time: float | None,
     event_id: str | None,
     from_reprocessing: bool,
     project: Project | None,
     has_attachments: bool = False,
 ) -> None:
-    from sentry.lang.java.utils import has_proguard_file
     from sentry.stacktraces.processing import find_stacktraces_in_data
     from sentry.tasks.symbolication import (
         get_symbolication_function_for_platform,
         get_symbolication_platforms,
-        should_demote_symbolication,
         submit_symbolicate,
     )
 
@@ -150,7 +145,6 @@ def _do_preprocess_event(
         return
 
     original_data = data
-    data = CanonicalKeyDict(data)
     project_id = data["project"]
     set_current_event_project(project_id)
 
@@ -169,6 +163,12 @@ def _do_preprocess_event(
     # one after the other, so we handle mixed stacktraces.
     stacktraces = find_stacktraces_in_data(data)
     symbolicate_platforms = get_symbolication_platforms(data, stacktraces)
+    metrics.incr(
+        "events.to-symbolicate",
+        tags={platform.value: True for platform in symbolicate_platforms},
+        skip_internal=False,
+    )
+
     should_symbolicate = len(symbolicate_platforms) > 0
     if should_symbolicate:
         first_platform = symbolicate_platforms.pop(0)
@@ -188,11 +188,9 @@ def _do_preprocess_event(
         ):
             reprocessing2.backup_unprocessed_event(data=original_data)
 
-            is_low_priority = should_demote_symbolication(project_id)
             submit_symbolicate(
                 SymbolicatorTaskKind(
                     platform=first_platform,
-                    is_low_priority=is_low_priority,
                     is_reprocessing=from_reprocessing,
                 ),
                 cache_key=cache_key,
@@ -213,7 +211,6 @@ def _do_preprocess_event(
             start_time=start_time,
             data_has_changed=False,
             has_attachments=has_attachments,
-            is_proguard=has_proguard_file(data),
         )
         return
 
@@ -230,16 +227,9 @@ def _do_preprocess_event(
     )
 
 
-@instrumented_task(
-    name="sentry.tasks.store.preprocess_event",
-    queue="events.preprocess_event",
-    time_limit=65,
-    soft_time_limit=60,
-    silo_mode=SiloMode.REGION,
-)
 def preprocess_event(
     cache_key: str,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project: Project | None = None,
@@ -257,16 +247,9 @@ def preprocess_event(
     )
 
 
-@instrumented_task(
-    name="sentry.tasks.store.preprocess_event_from_reprocessing",
-    queue="events.reprocessing.preprocess_event",
-    time_limit=65,
-    soft_time_limit=60,
-    silo_mode=SiloMode.REGION,
-)
 def preprocess_event_from_reprocessing(
     cache_key: str,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project: Project | None = None,
@@ -302,7 +285,7 @@ def is_process_disabled(project_id: int, event_id: str, platform: str) -> bool:
 
 
 @sentry_sdk.tracing.trace
-def normalize_event(data: Any) -> Any:
+def normalize_event(data: MutableMapping[str, Any]) -> MutableMapping[str, Any]:
     normalizer = StoreNormalizer(
         remove_other=False,
         is_renormalize=True,
@@ -317,7 +300,7 @@ def do_process_event(
     start_time: float | None,
     event_id: str | None,
     from_reprocessing: bool,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     data_has_changed: bool = False,
     from_symbolicate: bool = False,
     has_attachments: bool = False,
@@ -333,8 +316,6 @@ def do_process_event(
         )
         error_logger.error("process.failed.empty", extra={"cache_key": cache_key})
         return
-
-    data = CanonicalKeyDict(data)
 
     project_id = data["project"]
     set_current_event_project(project_id)
@@ -368,9 +349,6 @@ def do_process_event(
 
     has_changed = data_has_changed
 
-    # Fetch the reprocessing revision
-    reprocessing_rev = reprocessing.get_reprocessing_revision(project_id)
-
     # Stacktrace based event processors.
     new_data = process_stacktraces(data)
 
@@ -397,14 +375,12 @@ def do_process_event(
     # re-normalization as it is hard to find sensitive data in partially
     # trimmed strings.
     if has_changed:
-        new_data = safe_execute(
-            scrub_data, project=project, event=data.data, _with_transaction=False
-        )
+        new_data = safe_execute(scrub_data, project=project, event=data)
 
         # XXX(markus): When datascrubbing is finally "totally stable", we might want
         # to drop the event if it crashes to avoid saving PII
         if new_data is not None:
-            data.data = new_data
+            data = new_data
 
     # TODO(dcramer): ideally we would know if data changed by default
     # Default event processors.
@@ -412,9 +388,7 @@ def do_process_event(
         with sentry_sdk.start_span(op="task.store.process_event.preprocessors") as span:
             span.set_data("plugin", plugin.slug)
             span.set_data("from_symbolicate", from_symbolicate)
-            processors = safe_execute(
-                plugin.get_event_preprocessors, data=data, _with_transaction=False
-            )
+            processors = safe_execute(plugin.get_event_preprocessors, data=data)
             for processor in processors or ():
                 try:
                     result = processor(data)
@@ -431,7 +405,7 @@ def do_process_event(
 
     # We cannot persist canonical types in the cache, so we need to
     # downgrade this.
-    if isinstance(data, CANONICAL_TYPES):
+    if not isinstance(data, dict):
         data = dict(data.items())
 
     if has_changed:
@@ -440,34 +414,6 @@ def do_process_event(
         # - store event timestamps that are older than our retention window
         #   (also happening with minidumps)
         data = normalize_event(data)
-
-        issues = data.get("processing_issues")
-
-        try:
-            if issues and create_failed_event(
-                cache_key,
-                data,
-                project_id,
-                list(issues.values()),
-                event_id=data_event_id,
-                start_time=start_time,
-                reprocessing_rev=reprocessing_rev,
-            ):
-                return
-        except RetryProcessing:
-            # If `create_failed_event` indicates that we need to retry we
-            # invoke ourselves again.  This happens when the reprocessing
-            # revision changed while we were processing.
-            _do_preprocess_event(
-                cache_key=cache_key,
-                data=data,
-                start_time=start_time,
-                event_id=data_event_id,
-                from_reprocessing=from_reprocessing,
-                project=project,
-            )
-            return
-
         cache_key = processing.event_processing_store.store(data)
 
     return _continue_to_save_event()
@@ -479,6 +425,10 @@ def do_process_event(
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=ingest_errors_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def process_event(
     cache_key: str,
@@ -511,46 +461,15 @@ def process_event(
 
 
 @instrumented_task(
-    name="sentry.tasks.store.process_event_proguard",
-    queue="events.process_event_proguard",
-    time_limit=65,
-    soft_time_limit=60,
-    silo_mode=SiloMode.REGION,
-)
-def process_event_proguard(
-    cache_key: str,
-    start_time: float | None = None,
-    event_id: str | None = None,
-    data_has_changed: bool = False,
-    from_symbolicate: bool = False,
-    has_attachments: bool = False,
-    **kwargs: Any,
-) -> None:
-    """
-    Handles event processing (for those events that need it)
-
-    :param string cache_key: the cache key for the event data
-    :param int start_time: the timestamp when the event was ingested
-    :param string event_id: the event identifier
-    :param boolean data_has_changed: set to True if the event data was changed in previous tasks
-    """
-    return do_process_event(
-        cache_key=cache_key,
-        start_time=start_time,
-        event_id=event_id,
-        from_reprocessing=False,
-        data_has_changed=data_has_changed,
-        from_symbolicate=from_symbolicate,
-        has_attachments=has_attachments,
-    )
-
-
-@instrumented_task(
     name="sentry.tasks.store.process_event_from_reprocessing",
     queue="events.reprocessing.process_event",
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=issues_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def process_event_from_reprocessing(
     cache_key: str,
@@ -572,129 +491,14 @@ def process_event_from_reprocessing(
     )
 
 
-@sentry_sdk.tracing.trace
-def delete_raw_event(project_id: int, event_id: str | None) -> None:
-    set_current_event_project(project_id)
-
-    if event_id is None:
-        error_logger.error("process.failed_delete_raw_event", extra={"project_id": project_id})
-        return
-
-    from sentry.models.rawevent import RawEvent
-    from sentry.models.reprocessingreport import ReprocessingReport
-
-    RawEvent.objects.filter(project_id=project_id, event_id=event_id).delete()
-    ReprocessingReport.objects.filter(project_id=project_id, event_id=event_id).delete()
-
-    # Clear the sent notification if we reprocessed everything
-    # successfully and reprocessing is enabled
-    reprocessing_active = reprocessing.is_active(project_id)
-    if reprocessing_active and reprocessing.did_send_notification(project_id):
-        # XXX: We just `delete`d all the `ReprocessingReport`s a few lines above.
-        # The only way this can ever be true here is if we have a race?
-        if ReprocessingReport.objects.filter(project_id=project_id, event_id=event_id).exists():
-            reprocessing.mark_notification_sent(project_id, False)
-
-
-@sentry_sdk.tracing.trace
-def create_failed_event(
-    cache_key: str,
-    data: Mapping[str, Any],
-    project_id: int,
-    issues: list[dict[str, str]],
-    event_id: str | None,
-    start_time: float | None = None,
-    reprocessing_rev: Any = None,
-) -> bool:
-    """If processing failed we put the original data from the cache into a
-    raw event.  Returns `True` if a failed event was inserted
-    """
-    set_current_event_project(project_id)
-
-    # We can only create failed events for events that can potentially
-    # create failed events.
-    if not reprocessing.event_supports_reprocessing(data):
-        return False
-
-    # If this event has just been reprocessed with reprocessing-v2, we don't
-    # put it through reprocessing-v1 again. The value of reprocessing-v2 is
-    # partially that one sees the entire event even in its failed state, all
-    # the time.
-    if reprocessing2.is_reprocessed_event(data):
-        return False
-
-    reprocessing_active = reprocessing.is_active(project_id)
-
-    # In case there is reprocessing active but the current reprocessing
-    # revision is already different than when we started, we want to
-    # immediately retry the event.  This resolves the problem when
-    # otherwise a concurrent change of debug symbols might leave a
-    # reprocessing issue stuck in the project forever.
-    if (
-        reprocessing_active
-        and reprocessing.get_reprocessing_revision(project_id, cached=False) != reprocessing_rev
-    ):
-        raise RetryProcessing()
-
-    # The first time we encounter a failed event and the hint was cleared
-    # we send a notification.
-    if not reprocessing.did_send_notification(project_id):
-        Activity.objects.create(
-            type=ActivityType.NEW_PROCESSING_ISSUES.value,
-            project_id=project_id,
-            datetime=to_datetime(start_time),
-            data={"reprocessing_active": reprocessing_active, "issues": issues},
-        ).send_notification()
-        reprocessing.mark_notification_sent(project_id, True)
-
-    # If reprocessing is not active we bail now without creating the
-    # processing issues
-    if not reprocessing_active:
-        return False
-
-    # We need to get the original data here instead of passing the data in
-    # from the last processing step because we do not want any
-    # modifications to take place.
-    delete_raw_event(project_id, event_id)
-    original_data = processing.event_processing_store.get(cache_key)
-
-    if original_data is None:
-        metrics.incr("events.failed", tags={"reason": "cache", "stage": "raw"}, skip_internal=False)
-        error_logger.error("process.failed_raw.empty", extra={"cache_key": cache_key})
-        return True
-
-    original_data = CanonicalKeyDict(original_data)
-    from sentry.models.processingissue import ProcessingIssue
-    from sentry.models.rawevent import RawEvent
-
-    raw_event = RawEvent.objects.create(
-        project_id=project_id,
-        event_id=event_id,
-        datetime=datetime.fromtimestamp(original_data["timestamp"], timezone.utc),
-        data=original_data,
-    )
-
-    for issue in issues:
-        ProcessingIssue.objects.record_processing_issue(
-            raw_event=raw_event,
-            scope=issue["scope"],
-            object=issue["object"],
-            type=issue["type"],
-            data=issue["data"],
-        )
-
-    processing.event_processing_store.delete_by_key(cache_key)
-
-    return True
-
-
 def _do_save_event(
     cache_key: str | None = None,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project_id: int | None = None,
     has_attachments: bool = False,
+    consumer_type: str | None = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -708,29 +512,26 @@ def _do_save_event(
 
     event_type = "none"
 
+    if consumer_type and consumer_type == ConsumerType.Transactions:
+        processing_store = processing.transaction_processing_store
+    else:
+        processing_store = processing.event_processing_store
+
     if cache_key and data is None:
-        data = processing.event_processing_store.get(cache_key)
+        data = processing_store.get(cache_key)
         if data is not None:
             event_type = data.get("type") or "none"
 
     with metrics.global_tags(event_type=event_type):
-        if data is not None:
-            data = CanonicalKeyDict(data)
-
         if event_id is None and data is not None:
             event_id = data["event_id"]
 
         # only when we come from reprocessing we get a project_id sent into
         # the task.
         if project_id is None:
+            assert data is not None
             project_id = data.pop("project")
             set_current_event_project(project_id)
-
-        # We only need to delete raw events for events that support
-        # reprocessing.  If the data cannot be found we want to assume
-        # that we need to delete the raw event.
-        if not data or reprocessing.event_supports_reprocessing(data):
-            delete_raw_event(project_id, event_id)
 
         # This covers two cases: where data is None because we did not manage
         # to fetch it from the default cache or the empty dictionary was
@@ -770,19 +571,35 @@ def _do_save_event(
             )
             # Put the updated event back into the cache so that post_process
             # has the most recent data.
-            data = manager.get_data()
-            if isinstance(data, CANONICAL_TYPES):
-                data = dict(data.items())
-            processing.event_processing_store.store(data)
+
+            # We don't need to update the event in the processing_store for transaction events
+            # because they're not used in post_process.
+            if consumer_type != ConsumerType.Transactions:
+                data = manager.get_data()
+                if not isinstance(data, dict):
+                    data = dict(data.items())
+                processing_store.store(data)
+
         except HashDiscarded:
             # Delete the event payload from cache since it won't show up in post-processing.
             if cache_key:
-                processing.event_processing_store.delete_by_key(cache_key)
+                processing_store.delete_by_key(cache_key)
         except Exception:
             metrics.incr("events.save_event.exception", tags={"event_type": event_type})
             raise
 
         finally:
+            if consumer_type == ConsumerType.Transactions and event_id:
+                # we won't use the transaction data in post_process
+                # so we can delete it from the cache now.
+                if cache_key:
+                    processing_store.delete_by_key(cache_key)
+                    track_sampled_event(
+                        data["event_id"],
+                        ConsumerType.Transactions,
+                        TransactionStageStatus.REDIS_DELETED,
+                    )
+
             reprocessing2.mark_event_reprocessed(data)
             if cache_key and has_attachments:
                 attachment_cache.delete(cache_key)
@@ -799,56 +616,6 @@ def _do_save_event(
                     },
                 )
 
-            time_synthetic_monitoring_event(data, project_id, start_time)
-
-
-def time_synthetic_monitoring_event(data: Event, project_id: int, start_time: float | None) -> bool:
-    """
-    For special events produced by the recurring synthetic monitoring
-    functions, emit timing metrics for:
-
-    - "events.synthetic-monitoring.time-to-ingest-total" - Total time with
-    the client submission latency included. Rely on timestamp provided by
-    client as part of the event payload.
-
-    - "events.synthetic-monitoring.time-to-process" - Processing time inside
-    by sentry. `start_time` is added to the payload by the system entrypoint
-    (relay).
-
-    If an event was produced by synthetic monitoring and metrics emitted,
-    returns `True` otherwise returns `False`.
-    """
-    sm_project_id = getattr(settings, "SENTRY_SYNTHETIC_MONITORING_PROJECT_ID", None)
-    if sm_project_id is None or project_id != sm_project_id:
-        return False
-
-    extra = data.get("extra", {}).get("_sentry_synthetic_monitoring")
-    if not extra:
-        return False
-
-    now = time()
-    tags = {
-        "target": extra["target"],
-        "source_region": extra["source_region"],
-        "source": extra["source"],
-    }
-
-    metrics.timing(
-        "events.synthetic-monitoring.time-to-ingest-total",
-        now - data["timestamp"],
-        tags=tags,
-        sample_rate=1.0,
-    )
-
-    if start_time:
-        metrics.timing(
-            "events.synthetic-monitoring.time-to-process",
-            now - start_time,
-            tags=tags,
-            sample_rate=1.0,
-        )
-    return True
-
 
 @instrumented_task(
     name="sentry.tasks.store.save_event",
@@ -856,34 +623,65 @@ def time_synthetic_monitoring_event(data: Event, project_id: int, start_time: fl
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=ingest_errors_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def save_event(
     cache_key: str | None = None,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project_id: int | None = None,
     **kwargs: Any,
 ) -> None:
-    _do_save_event(cache_key, data, start_time, event_id, project_id, **kwargs)
+    _do_save_event(
+        cache_key,
+        data,
+        start_time,
+        event_id,
+        project_id,
+        consumer_type=ConsumerType.Events,
+        **kwargs,
+    )
 
 
 @instrumented_task(
     name="sentry.tasks.store.save_event_transaction",
-    queue="events.save_event_transaction",
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=ingest_transactions_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def save_event_transaction(
     cache_key: str | None = None,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project_id: int | None = None,
     **kwargs: Any,
 ) -> None:
-    _do_save_event(cache_key, data, start_time, event_id, project_id, **kwargs)
+    if event_id:
+        track_sampled_event(
+            event_id, ConsumerType.Transactions, TransactionStageStatus.SAVE_TXN_STARTED
+        )
+    _do_save_event(
+        cache_key,
+        data,
+        start_time,
+        event_id,
+        project_id,
+        consumer_type=ConsumerType.Transactions,
+        **kwargs,
+    )
+    if event_id:
+        track_sampled_event(
+            event_id, ConsumerType.Transactions, TransactionStageStatus.SAVE_TXN_FINISHED
+        )
 
 
 @instrumented_task(
@@ -891,6 +689,10 @@ def save_event_transaction(
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=issues_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def save_event_feedback(
     cache_key: str | None = None,
@@ -901,7 +703,7 @@ def save_event_feedback(
     project_id: int,
     **kwargs: Any,
 ) -> None:
-    create_feedback_issue(data, project_id, FeedbackCreationSource.NEW_FEEDBACK_ENVELOPE)
+    save_feedback_event(data, project_id)
 
 
 @instrumented_task(
@@ -910,33 +712,26 @@ def save_event_feedback(
     time_limit=65,
     soft_time_limit=60,
     silo_mode=SiloMode.REGION,
+    taskworker_config=TaskworkerConfig(
+        namespace=ingest_attachments_tasks,
+        processing_deadline_duration=65,
+    ),
 )
 def save_event_attachments(
     cache_key: str | None = None,
-    data: Event | None = None,
+    data: MutableMapping[str, Any] | None = None,
     start_time: float | None = None,
     event_id: str | None = None,
     project_id: int | None = None,
     **kwargs: Any,
 ) -> None:
     _do_save_event(
-        cache_key, data, start_time, event_id, project_id, has_attachments=True, **kwargs
+        cache_key,
+        data,
+        start_time,
+        event_id,
+        project_id,
+        consumer_type=ConsumerType.Attachments,
+        has_attachments=True,
+        **kwargs,
     )
-
-
-# TODO(swatinem): remove this (and related queue) once the backing worker deployment is gone
-@instrumented_task(
-    name="sentry.tasks.store.save_event_highcpu",
-    queue="events.save_event_highcpu",
-    time_limit=65,
-    soft_time_limit=60,
-)
-def save_event_highcpu(
-    cache_key: str | None = None,
-    data: Event | None = None,
-    start_time: float | None = None,
-    event_id: str | None = None,
-    project_id: int | None = None,
-    **kwargs: Any,
-) -> None:
-    _do_save_event(cache_key, data, start_time, event_id, project_id, **kwargs)

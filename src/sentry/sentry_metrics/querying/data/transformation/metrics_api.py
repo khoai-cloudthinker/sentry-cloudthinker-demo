@@ -133,7 +133,7 @@ class MetricsAPIQueryResultsTransformer(QueryResultsTransformer[Mapping[str, Any
     Represents a transformer that converts the query results into a format which is known by the Metrics API.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._start: datetime | None = None
         self._end: datetime | None = None
         self._interval: int | None = None
@@ -222,9 +222,9 @@ class MetricsAPIQueryResultsTransformer(QueryResultsTransformer[Mapping[str, Any
                     order=query_result.order.value if query_result.order else None,
                     limit=query_result.limit,
                     has_more=query_result.has_more,
-                    unit_family=query_result.unit_family.value
-                    if query_result.unit_family
-                    else None,
+                    unit_family=(
+                        query_result.unit_family.value if query_result.unit_family else None
+                    ),
                     unit=query_result.unit,
                     scaling_factor=query_result.scaling_factor,
                 )

@@ -1,11 +1,11 @@
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
 import replayInlineOnboarding from 'sentry-images/spot/replay-inline-onboarding-v2.svg';
 
 import {usePrompt} from 'sentry/actionCreators/prompts';
-import {Button} from 'sentry/components/button';
+import {Button} from 'sentry/components/core/button';
 import {DropdownMenu} from 'sentry/components/dropdownMenu';
-import {EventReplaySection} from 'sentry/components/events/eventReplay/eventReplaySection';
 import platforms, {otherPlatform} from 'sentry/data/platforms';
 import {IconClose} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
@@ -13,9 +13,10 @@ import {space} from 'sentry/styles/space';
 import type {PlatformKey} from 'sentry/types/project';
 import {trackAnalytics} from 'sentry/utils/analytics';
 import {useReplayOnboardingSidebarPanel} from 'sentry/utils/replays/hooks/useReplayOnboarding';
-import theme from 'sentry/utils/theme';
 import useMedia from 'sentry/utils/useMedia';
 import useOrganization from 'sentry/utils/useOrganization';
+import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
+import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
 
 type OnboardingCTAProps = {
   platform: PlatformKey;
@@ -26,8 +27,8 @@ export default function ReplayInlineOnboardingPanel({
   platform,
   projectId,
 }: OnboardingCTAProps) {
+  const theme = useTheme();
   const organization = useOrganization();
-
   const {activateSidebar} = useReplayOnboardingSidebarPanel();
 
   const platformKey = platforms.find(p => p.id === platform) ?? otherPlatform;
@@ -46,7 +47,7 @@ export default function ReplayInlineOnboardingPanel({
   }
 
   return (
-    <EventReplaySection>
+    <InterimSection type={SectionKey.REPLAY} title={t('Session Replay')}>
       <BannerWrapper>
         <div>
           <BannerTitle>
@@ -59,10 +60,11 @@ export default function ReplayInlineOnboardingPanel({
           </BannerDescription>
           <ActionButton>
             <Button
+              type="button"
               analyticsEventName="Clicked Replay Onboarding CTA Set Up Button in Issue Details"
               analyticsEventKey="issue_details.replay-onboarding-cta-set-up-button-clicked"
               analyticsParams={{platform}}
-              onClick={activateSidebar}
+              onClick={() => activateSidebar(projectId)}
             >
               {t('Set Up Now')}
             </Button>
@@ -103,13 +105,13 @@ export default function ReplayInlineOnboardingPanel({
           ]}
         />
       </BannerWrapper>
-    </EventReplaySection>
+    </InterimSection>
   );
 }
 
 const PurpleText = styled('span')`
   color: ${p => p.theme.purple300};
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
 `;
 
 const BannerWrapper = styled('div')`
@@ -129,7 +131,7 @@ const BannerWrapper = styled('div')`
 const BannerTitle = styled('div')`
   font-size: ${p => p.theme.fontSizeExtraLarge};
   margin-bottom: ${space(1)};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
 `;
 
 const BannerDescription = styled('div')`

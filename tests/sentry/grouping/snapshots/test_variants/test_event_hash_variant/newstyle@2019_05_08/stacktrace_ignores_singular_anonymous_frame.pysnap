@@ -1,22 +1,23 @@
 ---
-created: '2020-02-26T19:54:40.071450Z'
+created: '2025-04-25T21:22:46.354804+00:00'
 creator: sentry
 source: tests/sentry/grouping/test_variants.py
 ---
 app:
   hash: null
+  contributing component: null
   component:
     app (stacktrace of system takes precedence)
-      stacktrace
-        frame (non app frame)
+      stacktrace (ignored because it contains no in-app frames)
+        frame (marked out of app by the client)
           filename (anonymous filename discarded)
             "<anonymous>"
-        frame (non app frame)
+        frame (marked out of app by the client)
           filename*
             "dojo.js"
           function*
             "c"
-        frame (non app frame)
+        frame (marked out of app by the client)
           filename*
             "dojo.js"
           function* (trimmed javascript function)
@@ -24,6 +25,7 @@ app:
 --------------------------------------------------------------------------
 system:
   hash: "c5da56c71b31f34c5880d734cbc8f5bb"
+  contributing component: stacktrace
   component:
     system*
       stacktrace*

@@ -6,32 +6,35 @@ from typing import Any
 
 from django import forms
 
-from sentry.api.serializers import serialize
-from sentry.api.serializers.models.app_platform_event import AppPlatformEvent
 from sentry.eventstore.models import GroupEvent
-from sentry.incidents.endpoints.serializers.incident import IncidentSerializer
-from sentry.incidents.models.alert_rule import AlertRuleTriggerAction
-from sentry.incidents.models.incident import Incident, IncidentStatus
+from sentry.incidents.endpoints.serializers.incident import IncidentSerializerResponse
+from sentry.incidents.typings.metric_detector import (
+    AlertContext,
+    MetricIssueContext,
+    NotificationContext,
+)
 from sentry.integrations.metric_alerts import incident_attachment_info
+from sentry.integrations.services.integration import integration_service
+from sentry.models.organization import Organization
 from sentry.plugins.base import plugins
 from sentry.rules.actions.base import EventAction
 from sentry.rules.actions.services import PluginService
 from sentry.rules.base import CallbackFuture
-from sentry.services.hybrid_cloud.app import RpcSentryAppService, app_service
-from sentry.services.hybrid_cloud.integration import integration_service
-from sentry.services.hybrid_cloud.organization.serial import serialize_rpc_organization
-from sentry.tasks.sentry_apps import notify_sentry_app
+from sentry.sentry_apps.api.serializers.app_platform_event import AppPlatformEvent
+from sentry.sentry_apps.services.app import RpcSentryAppService, app_service
+from sentry.sentry_apps.tasks.sentry_apps import notify_sentry_app
 from sentry.utils import json, metrics
-from sentry.utils.safe import safe_execute
+from sentry.utils.forms import set_field_choices
 
 logger = logging.getLogger("sentry.integrations.sentry_app")
 PLUGINS_WITH_FIRST_PARTY_EQUIVALENTS = ["PagerDuty", "Slack", "Opsgenie"]
 
 
 def build_incident_attachment(
-    incident: Incident,
-    new_status: IncidentStatus,
-    metric_value: int | None = None,
+    alert_context: AlertContext,
+    metric_issue_context: MetricIssueContext,
+    incident_serialized_response: IncidentSerializerResponse,
+    organization: Organization,
     notification_uuid: str | None = None,
 ) -> dict[str, str]:
     from sentry.api.serializers.rest_framework.base import (
@@ -39,11 +42,16 @@ def build_incident_attachment(
         convert_dict_key_case,
     )
 
-    data = incident_attachment_info(incident, new_status, metric_value, notification_uuid)
+    data = incident_attachment_info(
+        organization=organization,
+        alert_context=alert_context,
+        metric_issue_context=metric_issue_context,
+        notification_uuid=notification_uuid,
+        referrer="metric_alert_sentry_app",
+    )
+
     return {
-        "metric_alert": convert_dict_key_case(
-            serialize(incident, serializer=IncidentSerializer()), camel_to_snake_case
-        ),
+        "metric_alert": convert_dict_key_case(incident_serialized_response, camel_to_snake_case),
         "description_text": data["text"],
         "description_title": data["title"],
         "web_url": data["title_link"],
@@ -51,10 +59,11 @@ def build_incident_attachment(
 
 
 def send_incident_alert_notification(
-    action: AlertRuleTriggerAction,
-    incident: Incident,
-    new_status: IncidentStatus,
-    metric_value: float | None = None,
+    notification_context: NotificationContext,
+    alert_context: AlertContext,
+    metric_issue_context: MetricIssueContext,
+    incident_serialized_response: IncidentSerializerResponse,
+    organization: Organization,
     notification_uuid: str | None = None,
 ) -> bool:
     """
@@ -62,22 +71,29 @@ def send_incident_alert_notification(
     :param action: The triggered `AlertRuleTriggerAction`.
     :param incident: The `Incident` for which to build a payload.
     :param metric_value: The value of the metric that triggered this alert to
-    fire. If not provided we'll attempt to calculate this ourselves.
+    fire.
     :return:
     """
-    organization = serialize_rpc_organization(incident.organization)
     incident_attachment = build_incident_attachment(
-        incident, new_status, metric_value, notification_uuid
+        alert_context,
+        metric_issue_context,
+        incident_serialized_response,
+        organization,
+        notification_uuid,
     )
 
+    if notification_context.sentry_app_id is None:
+        raise ValueError("Sentry app ID is required")
+
     success = integration_service.send_incident_alert_notification(
-        sentry_app_id=action.sentry_app_id,
-        action_id=action.id,
-        incident_id=incident.id,
-        organization_id=organization.id,
-        new_status=new_status.value,
+        sentry_app_id=notification_context.sentry_app_id,
+        new_status=metric_issue_context.new_status.value,
         incident_attachment_json=json.dumps(incident_attachment),
-        metric_value=metric_value,
+        organization_id=organization.id,
+        # TODO(iamrajjoshi): The rest of the params are unused
+        action_id=-1,
+        incident_id=-1,
+        metric_value=-1,
     )
     return success
 
@@ -112,15 +128,13 @@ class NotifyEventServiceForm(forms.Form):
 
         super().__init__(*args, **kwargs)
 
-        self.fields["service"].choices = service_choices
-        self.fields["service"].widget.choices = self.fields["service"].choices
+        set_field_choices(self.fields["service"], service_choices)
 
 
 class NotifyEventServiceAction(EventAction):
     """Used for notifying a *specific* plugin/sentry app with a generic webhook payload."""
 
     id = "sentry.rules.actions.notify_event_service.NotifyEventServiceAction"
-    form_cls = NotifyEventServiceForm
     label = "Send a notification via {service}"
     prompt = "Send a notification via an integration"
 
@@ -140,10 +154,10 @@ class NotifyEventServiceAction(EventAction):
 
     def after(
         self, event: GroupEvent, notification_uuid: str | None = None
-    ) -> Generator[CallbackFuture, None, None]:
+    ) -> Generator[CallbackFuture]:
         service = self.get_option("service")
 
-        extra = {"event_id": event.event_id}
+        extra: dict[str, object] = {"event_id": event.event_id}
         if not service:
             self.logger.info("rules.fail.is_configured", extra=extra)
             return
@@ -152,9 +166,15 @@ class NotifyEventServiceAction(EventAction):
         app = app_service.get_sentry_app_by_slug(slug=service)
 
         if app:
-            kwargs = {"sentry_app": app}
-            metrics.incr("notifications.sent", instance=app.slug, skip_internal=False)
-            yield self.future(notify_sentry_app, **kwargs)
+            metrics.incr(
+                "notifications.sent",
+                instance=app.slug,
+                tags={
+                    "issue_type": event.group.issue_type.slug,
+                },
+                skip_internal=False,
+            )
+            yield self.future(notify_sentry_app, sentry_app=app)
 
         try:
             plugin = plugins.get(service)
@@ -167,6 +187,7 @@ class NotifyEventServiceAction(EventAction):
                 return
 
         if plugin:
+            extra["plugin"] = service
             if not plugin.is_enabled(self.project):
                 extra["project_id"] = self.project.id
                 self.logger.info("rules.fail.is_enabled", extra=extra)
@@ -179,7 +200,18 @@ class NotifyEventServiceAction(EventAction):
                 self.logger.info("rule.fail.should_notify", extra=extra)
                 return
 
-            metrics.incr("notifications.sent", instance=plugin.slug, skip_internal=False)
+            extra["organization_id"] = self.project.organization_id
+            extra["project_id"] = self.project.id
+            self.logger.info("rules.plugin_notification_sent", extra=extra)
+
+            metrics.incr(
+                "notifications.sent",
+                instance=plugin.slug,
+                tags={
+                    "issue_type": event.group.issue_type.slug,
+                },
+                skip_internal=False,
+            )
             yield self.future(plugin.rule_notify)
 
     def get_sentry_app_services(self) -> Sequence[RpcSentryAppService]:
@@ -194,14 +226,10 @@ class NotifyEventServiceAction(EventAction):
                 continue
             results.append(PluginService(plugin))
 
-        for plugin in plugins.for_project(self.project, version=2):
-            for notifier in safe_execute(plugin.get_notifiers, _with_transaction=False) or ():
-                results.append(PluginService(notifier))
-
         return results
 
     def get_services(self) -> Sequence[Any]:
         return [*self.get_plugins(), *self.get_sentry_app_services()]
 
-    def get_form_instance(self) -> forms.Form:
-        return self.form_cls(self.data, services=self.get_services())
+    def get_form_instance(self) -> NotifyEventServiceForm:
+        return NotifyEventServiceForm(self.data, services=self.get_services())

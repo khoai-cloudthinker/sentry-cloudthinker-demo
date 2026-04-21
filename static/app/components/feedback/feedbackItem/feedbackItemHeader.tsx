@@ -1,14 +1,16 @@
 import {useRef} from 'react';
-import {css} from '@emotion/react';
 import styled from '@emotion/styled';
 
+import {Flex} from 'sentry/components/core/layout';
 import ErrorBoundary from 'sentry/components/errorBoundary';
 import FeedbackActions from 'sentry/components/feedback/feedbackItem/feedbackActions';
 import FeedbackShortId from 'sentry/components/feedback/feedbackItem/feedbackShortId';
-import IssueTrackingSection from 'sentry/components/feedback/feedbackItem/issueTrackingSection';
-import {Flex} from 'sentry/components/profiling/flex';
+import FeedbackViewers from 'sentry/components/feedback/feedbackItem/feedbackViewers';
+import {StreamlinedExternalIssueList} from 'sentry/components/group/externalIssuesList/streamlinedExternalIssueList';
+import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import type {Event, Group} from 'sentry/types';
+import type {Event} from 'sentry/types/event';
+import type {Group} from 'sentry/types/group';
 import type {FeedbackIssue} from 'sentry/utils/feedback/types';
 import {useDimensions} from 'sentry/utils/useDimensions';
 
@@ -16,14 +18,6 @@ interface Props {
   eventData: Event | undefined;
   feedbackItem: FeedbackIssue;
 }
-
-const fixIssueLinkSpacing = css`
-  gap: ${space(1)} ${space(2)};
-
-  & > span > div {
-    margin-bottom: 0;
-  }
-`;
 
 type Dimensions = ReturnType<typeof useDimensions>;
 function dimensionsToSize({width}: Dimensions) {
@@ -48,20 +42,29 @@ export default function FeedbackItemHeader({eventData, feedbackItem}: Props) {
           eventData={eventData}
           feedbackItem={feedbackItem}
           size={dimensionsToSize(dimensions)}
+          style={{lineHeight: 1}}
         />
       </Flex>
 
-      {eventData && (
-        <Flex wrap="wrap" justify="flex-start" css={fixIssueLinkSpacing}>
-          <ErrorBoundary mini>
-            <IssueTrackingSection
+      {eventData && feedbackItem.project ? (
+        <ErrorBoundary mini>
+          <Flex wrap="wrap" justify="space-between" align="center" gap={space(1)}>
+            <StreamlinedExternalIssueList
               group={feedbackItem as unknown as Group}
               project={feedbackItem.project}
               event={eventData}
             />
-          </ErrorBoundary>
-        </Flex>
-      )}
+            {feedbackItem.seenBy.length ? (
+              <Flex justify="flex-end">
+                <Flex gap={space(1)} align="center">
+                  <SeenBy>{t('Seen by')}</SeenBy>
+                  <FeedbackViewers feedbackItem={feedbackItem} />
+                </Flex>
+              </Flex>
+            ) : null}
+          </Flex>
+        </ErrorBoundary>
+      ) : null}
     </VerticalSpacing>
   );
 }
@@ -72,4 +75,9 @@ const VerticalSpacing = styled('div')`
   gap: ${space(1)};
   padding: ${space(1)} ${space(2)};
   border-bottom: 1px solid ${p => p.theme.innerBorder};
+`;
+
+const SeenBy = styled('span')`
+  color: ${p => p.theme.subText};
+  font-size: ${p => p.theme.fontSizeRelativeSmall};
 `;

@@ -51,7 +51,7 @@ const Wrapper = styled('div')`
 `;
 
 const Content = styled('div')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
   font-size: ${p => p.theme.fontSizeMedium};
   display: grid;
   gap: ${space(1.5)};
@@ -75,6 +75,6 @@ const Header = styled('div')`
 
 const Title = styled('h3')`
   font-size: ${p => p.theme.headerFontSize};
-  font-weight: 600;
+  font-weight: ${p => p.theme.fontWeightBold};
   margin-bottom: 0;
 `;

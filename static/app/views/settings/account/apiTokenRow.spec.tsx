@@ -11,25 +11,44 @@ import ApiTokenRow from 'sentry/views/settings/account/apiTokenRow';
 
 describe('ApiTokenRow', () => {
   it('renders', () => {
-    render(<ApiTokenRow onRemove={() => {}} token={ApiTokenFixture()} />);
+    render(
+      <ApiTokenRow
+        onRemove={() => {}}
+        token={ApiTokenFixture({id: '1', name: 'token1'})}
+        canEdit
+      />
+    );
+
+    screen.getByText(/token1/);
+    expect(screen.getByRole('button', {name: 'Edit'})).toBeInTheDocument();
   });
 
-  it('calls onRemove callback when trash can is clicked', async () => {
+  it('no button when not editable', () => {
+    render(
+      <ApiTokenRow
+        onRemove={() => {}}
+        token={ApiTokenFixture({id: '1', name: 'token1'})}
+      />
+    );
+    expect(screen.queryByRole('button', {name: 'Edit'})).not.toBeInTheDocument();
+  });
+
+  it('calls onRemove callback when remove is clicked', async () => {
     const cb = jest.fn();
-    render(<ApiTokenRow onRemove={cb} token={ApiTokenFixture()} />);
+    render(<ApiTokenRow onRemove={cb} token={ApiTokenFixture()} canEdit />);
     renderGlobalModal();
 
-    await userEvent.click(screen.getByLabelText('Remove'));
-    await userEvent.click(screen.getByLabelText('Confirm'));
+    await userEvent.click(screen.getByRole('button', {name: 'Revoke'}));
+    await userEvent.click(screen.getByRole('button', {name: 'Confirm'}));
     expect(cb).toHaveBeenCalled();
   });
 
-  it('uses NewTokenHandler when lastTokenCharacters field is found', () => {
+  it('displays token preview lastTokenCharacters field is found', () => {
     const token = ApiTokenFixture();
     token.tokenLastCharacters = 'a1b2c3d4';
 
     const cb = jest.fn();
-    render(<ApiTokenRow onRemove={cb} token={token} />);
-    expect(screen.queryByLabelText('Token preview')).toBeInTheDocument();
+    render(<ApiTokenRow onRemove={cb} token={token} canEdit />);
+    expect(screen.getByLabelText('Token preview')).toBeInTheDocument();
   });
 });

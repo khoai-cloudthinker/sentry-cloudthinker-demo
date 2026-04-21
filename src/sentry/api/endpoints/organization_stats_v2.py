@@ -8,7 +8,6 @@ from rest_framework.exceptions import ParseError
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from sentry import features
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import region_silo_endpoint
@@ -27,7 +26,6 @@ from sentry.snuba.outcomes import (
     GROUPBY_MAP,
     QueryDefinition,
     massage_outcomes_result,
-    run_metrics_outcomes_query,
     run_outcomes_query_timeseries,
     run_outcomes_query_totals,
 )
@@ -101,11 +99,31 @@ class OrgStatsQueryParamsSerializer(serializers.Serializer):
     )
 
     category = serializers.ChoiceField(
-        ("error", "transaction", "attachment", "replay", "profile", "monitor"),
+        (
+            "error",
+            "transaction",
+            "attachment",
+            "replay",
+            "profile",
+            "profile_duration",
+            "profile_duration_ui",
+            "profile_chunk",
+            "profile_chunk_ui",
+            "monitor",
+        ),
         required=False,
         help_text=(
-            "If filtering by attachments, you cannot filter by any other category due to quantity values becoming nonsensical (combining bytes and event counts).\n\n"
-            "If filtering by `error`, it will automatically add `default` and `security` as we currently roll those two categories into `error` for displaying."
+            "Filter by data category. Each category represents a different type of data:\n\n"
+            "- `error`: Error events (includes `default` and `security` categories)\n"
+            "- `transaction`: Transaction events\n"
+            "- `attachment`: File attachments (note: cannot be combined with other categories since quantity represents bytes)\n"
+            "- `replay`: Session replay events\n"
+            "- `profile`: Performance profiles\n"
+            "- `profile_duration`: Profile duration data (note: cannot be combined with other categories since quantity represents milliseconds)\n"
+            "- `profile_duration_ui`: Profile duration (UI) data (note: cannot be combined with other categories since quantity represents milliseconds)\n"
+            "- `profile_chunk`: Profile chunk data\n"
+            "- `profile_chunk_ui`: Profile chunk (UI) data\n"
+            "- `monitor`: Cron monitor events"
         ),
     )
     outcome = serializers.ChoiceField(
@@ -167,36 +185,20 @@ class OrganizationStatsEndpointV2(OrganizationEndpoint):
         """
         with self.handle_query_errors():
 
-            if features.has("organizations:custom-metrics", organization):
-                if (
-                    request.GET.get("category") == "metrics"
-                    or request.GET.get("category") == "metricSecond"
-                ):
-                    # TODO(metrics): align project resolution
-                    result = run_metrics_outcomes_query(
-                        request.GET,
-                        organization,
-                        self.get_projects(request, organization, include_all_accessible=True),
-                        self.get_environments(request, organization),
-                    )
-                    return Response(result, status=200)
-
             tenant_ids = {"organization_id": organization.id}
-            with sentry_sdk.start_span(op="outcomes.endpoint", description="build_outcomes_query"):
+            with sentry_sdk.start_span(op="outcomes.endpoint", name="build_outcomes_query"):
                 query = self.build_outcomes_query(
                     request,
                     organization,
                 )
-            with sentry_sdk.start_span(op="outcomes.endpoint", description="run_outcomes_query"):
+            with sentry_sdk.start_span(op="outcomes.endpoint", name="run_outcomes_query"):
                 result_totals = run_outcomes_query_totals(query, tenant_ids=tenant_ids)
                 result_timeseries = (
                     None
                     if "project_id" in query.query_groupby
                     else run_outcomes_query_timeseries(query, tenant_ids=tenant_ids)
                 )
-            with sentry_sdk.start_span(
-                op="outcomes.endpoint", description="massage_outcomes_result"
-            ):
+            with sentry_sdk.start_span(op="outcomes.endpoint", name="massage_outcomes_result"):
                 result = massage_outcomes_result(query, result_totals, result_timeseries)
             return Response(result, status=200)
 

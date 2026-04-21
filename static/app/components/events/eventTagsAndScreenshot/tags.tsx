@@ -1,57 +1,75 @@
 import {useCallback, useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
-import ButtonBar from 'sentry/components/buttonBar';
-import EventContextSummary from 'sentry/components/events/contextSummary';
-import {EventDataSection} from 'sentry/components/events/eventDataSection';
+import GuideAnchor from 'sentry/components/assistant/guideAnchor';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {SegmentedControl} from 'sentry/components/core/segmentedControl';
+import {EventTags} from 'sentry/components/events/eventTags';
 import {
+  associateTagsWithMeta,
   getSentryDefaultTags,
   TagFilter,
   TagFilterData,
   TAGS_DOCS_LINK,
-  useHasNewTagsUI,
 } from 'sentry/components/events/eventTags/util';
 import ExternalLink from 'sentry/components/links/externalLink';
-import {SegmentedControl} from 'sentry/components/segmentedControl';
 import {t, tct} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {Event} from 'sentry/types/event';
 import type {Project} from 'sentry/types/project';
-
-import {EventTags} from '../eventTags';
+import {SectionKey} from 'sentry/views/issueDetails/streamline/context';
+import {InterimSection} from 'sentry/views/issueDetails/streamline/interimSection';
 
 type Props = {
   event: Event;
   projectSlug: Project['slug'];
+  /**
+   * Additional buttons to render in the header of the section
+   */
+  additionalActions?: React.ReactNode;
+  disableCollapsePersistence?: boolean;
+  ref?: React.Ref<HTMLDivElement>;
 };
 
-function Tags({event, projectSlug}: Props) {
+export function EventTagsDataSection({
+  ref,
+  event,
+  projectSlug,
+  additionalActions,
+  disableCollapsePersistence,
+}: Props) {
   const sentryTags = getSentryDefaultTags();
 
   const [tagFilter, setTagFilter] = useState<TagFilter>(TagFilter.ALL);
-  const hasNewTagsUI = useHasNewTagsUI();
   const handleTagFilterChange = useCallback((value: TagFilter) => {
     setTagFilter(value);
   }, []);
-  const tags = useMemo(() => {
+
+  const tagsWithMeta = useMemo(() => {
+    return associateTagsWithMeta({tags: event.tags, meta: event._meta?.tags});
+  }, [event.tags, event._meta?.tags]);
+
+  const filteredTags = useMemo(() => {
     switch (tagFilter) {
       case TagFilter.ALL:
-        return event.tags;
+        return tagsWithMeta;
       case TagFilter.CUSTOM:
-        return event.tags.filter(tag => !sentryTags.has(tag.key));
+        return tagsWithMeta.filter(tag => !sentryTags.has(tag.key));
       default:
-        return event.tags.filter(tag => TagFilterData[tagFilter].has(tag.key));
+        return tagsWithMeta.filter(tag => TagFilterData[tagFilter].has(tag.key));
     }
-  }, [tagFilter, event.tags, sentryTags]);
+  }, [tagFilter, tagsWithMeta, sentryTags]);
 
   const availableFilters = useMemo(() => {
     return Object.keys(TagFilterData).filter(filter => {
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       return event.tags.some(tag => TagFilterData[filter].has(tag.key));
     });
   }, [event.tags]);
 
-  const actions = !hasNewTagsUI ? null : (
+  const actions = (
     <ButtonBar gap={1}>
+      {additionalActions}
       <SegmentedControl
         size="xs"
         aria-label={t('Filter tags')}
@@ -67,30 +85,32 @@ function Tags({event, projectSlug}: Props) {
 
   return (
     <StyledEventDataSection
-      title={t('Tags')}
+      disableCollapsePersistence={disableCollapsePersistence}
+      title={
+        <GuideAnchor target="tags" position="top">
+          {t('Tags')}
+        </GuideAnchor>
+      }
       help={tct('The searchable tags associated with this event. [link:Learn more]', {
         link: <ExternalLink openInNewTab href={TAGS_DOCS_LINK} />,
       })}
       isHelpHoverable
       actions={actions}
       data-test-id="event-tags"
-      guideTarget="tags"
-      type="tags"
+      type={SectionKey.TAGS}
+      ref={ref}
     >
-      {!hasNewTagsUI && <EventContextSummary event={event} />}
       <EventTags
         event={event}
         projectSlug={projectSlug}
         tagFilter={tagFilter}
-        filteredTags={tags ?? []}
+        filteredTags={filteredTags ?? []}
       />
     </StyledEventDataSection>
   );
 }
 
-export default Tags;
-
-const StyledEventDataSection = styled(EventDataSection)`
+const StyledEventDataSection = styled(InterimSection)`
   padding: ${space(0.5)} ${space(2)} ${space(1)};
 
   @media (min-width: ${p => p.theme.breakpoints.medium}) {

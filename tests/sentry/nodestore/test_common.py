@@ -2,6 +2,7 @@
 Testsuite of backend-independent nodestore tests. Add your backend to the
 `ns` fixture to have it tested.
 """
+
 from contextlib import nullcontext
 
 import pytest
@@ -40,6 +41,20 @@ def test_get_multi(ns):
 
     result = ns.get_multi([nodes[0][0], nodes[1][0]])
     assert result == {n[0]: n[1] for n in nodes}
+
+
+@override_options({"nodestore.set-subkeys.enable-set-cache-item": False})
+def test_get_multi_with_duplicates(ns):
+    key = "a" * 32
+    value = {"foo": "a"}
+
+    ns.set(key, value)
+    ns.set("unrelated", {"notfoo": "nota"})
+
+    assert ns.get_multi([key, key]) == {key: value}
+    # When the result is cached, improper duplicate handling can result in a full
+    # bigtable scan. Check that we only get the intended result.
+    assert ns.get_multi([key, key]) == {key: value}
 
 
 @override_options({"nodestore.set-subkeys.enable-set-cache-item": False})

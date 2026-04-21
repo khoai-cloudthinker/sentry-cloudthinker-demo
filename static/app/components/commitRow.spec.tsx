@@ -1,5 +1,3 @@
-import {RouterContextFixture} from 'sentry-fixture/routerContextFixture';
-
 import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import {textWithMarkupMatcher} from 'sentry-test/utils';
 
@@ -13,7 +11,7 @@ jest.mock('sentry/components/hovercard', () => {
   return {
     Header: ({children}: {children: React.ReactNode}) => children,
     Body: ({children}: {children: React.ReactNode}) => children,
-    Hovercard: ({body}) => {
+    Hovercard: ({body}: any) => {
       return body;
     },
   };
@@ -62,9 +60,10 @@ describe('commitRow', () => {
       },
     } as Commit;
 
-    render(<CommitRow commit={commit} />, {context: RouterContextFixture()});
+    render(<CommitRow commit={commit} />);
+    await userEvent.hover(screen.getByText('Author'));
     expect(
-      screen.getByText(
+      await screen.findByText(
         textWithMarkupMatcher(
           /The email author@commit.com is not a member of your organization./
         )
@@ -120,14 +119,9 @@ describe('commitRow', () => {
     const handlePullRequestClick = jest.fn();
     render(<CommitRow commit={commit} onPullRequestClick={handlePullRequestClick} />);
 
-    const pullRequestButton = screen.getByRole('button', {name: 'View Pull Request'});
-    expect(pullRequestButton).toBeInTheDocument();
-    expect(pullRequestButton).toHaveAttribute(
-      'href',
-      'https://github.com/getsentry/sentry/pull/1'
-    );
-
-    await userEvent.click(pullRequestButton);
-    expect(handlePullRequestClick).toHaveBeenCalledTimes(1);
+    const prLink = screen.getByRole('link', {name: /ref\(commitRow\):/i});
+    expect(prLink).toHaveAttribute('href', 'https://github.com/getsentry/sentry/pull/1');
+    await userEvent.click(prLink);
+    expect(handlePullRequestClick).toHaveBeenCalled();
   });
 });

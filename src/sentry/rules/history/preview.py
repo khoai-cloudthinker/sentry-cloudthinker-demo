@@ -12,6 +12,8 @@ from sentry.models.group import Group
 from sentry.models.organization import Organization
 from sentry.models.project import Project
 from sentry.rules import RuleBase, rules
+from sentry.rules.conditions.base import EventCondition
+from sentry.rules.conditions.event_frequency import BaseEventFrequencyCondition
 from sentry.rules.history.preview_strategy import (
     DATASET_TO_COLUMN_NAME,
     get_dataset_from_category,
@@ -41,12 +43,22 @@ ISSUE_STATE_CONDITIONS = [
     "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition",
     "sentry.rules.conditions.regression_event.RegressionEventCondition",
     "sentry.rules.conditions.reappeared_event.ReappearedEventCondition",
+    "sentry.rules.conditions.high_priority_issue.NewHighPriorityIssueCondition",
+    "sentry.rules.conditions.high_priority_issue.ExistingHighPriorityIssueCondition",
 ]
 FREQUENCY_CONDITIONS = [
     "sentry.rules.conditions.event_frequency.EventFrequencyCondition",
     "sentry.rules.conditions.event_frequency.EventUniqueUserFrequencyCondition",
     "sentry.rules.conditions.event_frequency.EventFrequencyPercentCondition",
 ]
+
+# Most of the ISSUE_STATE_CONDITIONS are mutually exclusive, except for the following pairs.
+VALID_CONDITION_PAIRS = {
+    "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition": "sentry.rules.conditions.high_priority_issue.NewHighPriorityIssueCondition",
+    "sentry.rules.conditions.high_priority_issue.NewHighPriorityIssueCondition": "sentry.rules.conditions.first_seen_event.FirstSeenEventCondition",
+    "sentry.rules.conditions.reappeared_event.ReappearedEventCondition": "sentry.rules.conditions.high_priority_issue.ExistingHighPriorityIssueCondition",
+    "sentry.rules.conditions.high_priority_issue.ExistingHighPriorityIssueCondition": "sentry.rules.conditions.reappeared_event.ReappearedEventCondition",
+}
 
 
 def preview(
@@ -62,13 +74,27 @@ def preview(
     Returns groups that would have triggered the given conditions and filters in the past 2 weeks
     """
     issue_state_conditions, frequency_conditions = categorize_conditions(conditions)
-
     # must have at least one condition to filter activity
     if not issue_state_conditions and not frequency_conditions:
         return None
-    # all the issue state conditions are mutually exclusive
     elif len(issue_state_conditions) > 1 and condition_match == "all":
-        return {}
+        # Of the supported conditions, any more than two would be mutually exclusive
+        if len(issue_state_conditions) > 2:
+            return {}
+
+        condition_ids = {condition["id"] for condition in issue_state_conditions}
+
+        # all the issue state conditions are mutually exclusive
+        if not any(condition in VALID_CONDITION_PAIRS for condition in condition_ids):
+            return {}
+
+        # if there are multiple issue state conditions, they must be one of the valid pairs
+        for condition in condition_ids:
+            if (
+                condition in VALID_CONDITION_PAIRS
+                and VALID_CONDITION_PAIRS[condition] not in condition_ids
+            ):
+                return {}
 
     if end is None:
         end = timezone.now()
@@ -146,6 +172,8 @@ def get_issue_state_activity(
             raise PreviewException
         # instantiates a EventCondition subclass and retrieves activities related to it
         condition_inst = condition_cls(project=project, data=condition)
+        assert isinstance(condition_inst, EventCondition)
+
         try:
             activities = condition_inst.get_activity(start, end, CONDITION_ACTIVITY_LIMIT)
             for activity in activities:
@@ -166,7 +194,7 @@ def get_filters(
     Returns instantiated filter objects, the filter match function, and relevant snuba columns used for answering event filters
     """
     filter_objects = []
-    event_columns = defaultdict(list)
+    event_columns: dict[Dataset, list[str]] = defaultdict(list)
     for filter in filters:
         filter_cls = rules.get(filter["id"])
         if filter_cls is None:
@@ -228,7 +256,7 @@ def get_top_groups(
     Since frequency conditions require snuba query(s), we need to limit the number groups we process.
     """
     if has_issue_state_condition:
-        datasets = {dataset_map.get(group) for group in condition_activity.keys()}
+        datasets = {dataset_map[group] for group in condition_activity.keys()}
     else:
         # condition_activity will be empty because there are no issue state conditions.
         # So, we look to find top groups over all datasets
@@ -414,6 +442,7 @@ def apply_frequency_conditions(
             passes = [True] * len(activities)
             for conditions in condition_types.values():
                 # reuse frequency buckets for conditions of the same type
+                assert isinstance(conditions[0], BaseEventFrequencyCondition)
                 try:
                     buckets = get_frequency_buckets(
                         project,
@@ -447,6 +476,7 @@ def apply_frequency_conditions(
                     passes = [True] * len(activities)
 
                 for condition in conditions[1:] if skip_first else conditions:
+                    assert isinstance(condition, BaseEventFrequencyCondition)
                     for i, activity in enumerate(activities):
                         try:
                             if passes[i] and not condition.passes_activity_frequency(
@@ -464,6 +494,7 @@ def apply_frequency_conditions(
         for group, activities in group_activity.items():
             pass_buckets = set()
             for conditions in condition_types.values():
+                assert isinstance(conditions[0], BaseEventFrequencyCondition)
                 try:
                     buckets = get_frequency_buckets(
                         project,
@@ -476,6 +507,7 @@ def apply_frequency_conditions(
                 except NotImplementedError:
                     raise PreviewException
                 for condition in conditions:
+                    assert isinstance(condition, BaseEventFrequencyCondition)
                     for bucket_time in buckets.keys():
                         activity = ConditionActivity(
                             group,

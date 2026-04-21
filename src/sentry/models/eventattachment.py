@@ -7,9 +7,7 @@ from io import BytesIO
 from typing import IO, Any
 
 import zstandard
-from django.conf import settings
 from django.core.cache import cache
-from django.core.exceptions import ObjectDoesNotExist
 from django.db import models
 from django.utils import timezone
 
@@ -17,6 +15,7 @@ from sentry.attachments.base import CachedAttachment
 from sentry.backup.scopes import RelocationScope
 from sentry.db.models import BoundedBigIntegerField, Model, region_silo_model, sane_repr
 from sentry.db.models.fields.bounded import BoundedIntegerField
+from sentry.db.models.manager.base_query_set import BaseQuerySet
 from sentry.models.files.utils import get_size_and_checksum, get_storage
 
 # Attachment file types that are considered a crash report (PII relevant)
@@ -32,15 +31,9 @@ def get_crashreport_key(group_id: int) -> str:
 
 
 def event_attachment_screenshot_filter(
-    queryset: models.QuerySet[EventAttachment],
-) -> models.QuerySet[EventAttachment]:
-    # Intentionally a hardcoded list instead of a regex since current usecases do not have more 3 screenshots
-    return queryset.filter(
-        name__in=[
-            *[f"screenshot{f'-{i}' if i > 0 else ''}.jpg" for i in range(4)],
-            *[f"screenshot{f'-{i}' if i > 0 else ''}.png" for i in range(4)],
-        ]
-    )
+    queryset: BaseQuerySet[EventAttachment],
+) -> BaseQuerySet[EventAttachment]:
+    return queryset.filter(models.Q(name__icontains="screenshot"))
 
 
 @dataclass(frozen=True)
@@ -48,8 +41,17 @@ class PutfileResult:
     content_type: str
     size: int
     sha1: str
-    file_id: int | None = None
     blob_path: str | None = None
+
+
+def can_store_inline(data: bytes) -> bool:
+    """
+    Determines whether `data` can be stored inline
+
+    That is the case when it is shorter than 192 bytes,
+    and all the bytes are non-NULL ASCII.
+    """
+    return len(data) < 192 and all(byte > 0x00 and byte < 0x7F for byte in data)
 
 
 @region_silo_model
@@ -57,8 +59,10 @@ class EventAttachment(Model):
     """Attachment Metadata and Storage
 
     The actual attachment data can be saved in different backing stores:
-    - Using the :class:`File` model using the `file_id` field.
-      This stores attachments chunked and deduplicated.
+    - When the attachment is empty (0-size), `blob_path is None`.
+    - When the `blob_path` field has a `:` prefix:
+      It is saved inline in `blob_path` following the `:` prefix.
+      This happens for "small" and ASCII-only (see `can_store_inline`) attachments.
     - When the `blob_path` field has a `eventattachments/v1/` prefix:
       In this case, the default :func:`get_storage` is used as the backing store.
       The attachment data is not chunked or deduplicated in this case.
@@ -81,8 +85,7 @@ class EventAttachment(Model):
 
     date_added = models.DateTimeField(default=timezone.now, db_index=True)
 
-    # the backing blob, either going through the `File` model,
-    # or directly to a backing blob store
+    # The `file_id` will be removed in a multi-part migration soon.
     file_id = BoundedBigIntegerField(null=True, db_index=True)
     blob_path = models.TextField(null=True)
 
@@ -106,82 +109,55 @@ class EventAttachment(Model):
             cache.delete(get_crashreport_key(self.group_id))
 
         if self.blob_path:
-            if self.blob_path.startswith("eventattachments/v1/"):
+            if self.blob_path.startswith(":"):
+                pass  # nothing to do for inline-stored attachments
+            elif self.blob_path.startswith("eventattachments/v1/"):
                 storage = get_storage()
+                storage.delete(self.blob_path)
             else:
                 raise NotImplementedError()
-
-            storage.delete(self.blob_path)
-            return rv
-
-        try:
-            from sentry.models.files.file import File
-
-            file = File.objects.get(id=self.file_id)
-        except ObjectDoesNotExist:
-            # It's possible that the File itself was deleted
-            # before we were deleted when the object is in memory
-            # This seems to be a case that happens during deletion
-            # code.
-            pass
-        else:
-            file.delete()
 
         return rv
 
     def getfile(self) -> IO[bytes]:
-        if self.size == 0:
+        if not self.blob_path:
             return BytesIO(b"")
 
-        if self.blob_path:
-            if self.blob_path.startswith("eventattachments/v1/"):
-                storage = get_storage()
-                compressed_blob = storage.open(self.blob_path)
-                dctx = zstandard.ZstdDecompressor()
-                return dctx.stream_reader(compressed_blob, read_across_frames=True)
-            else:
-                raise NotImplementedError()
+        if self.blob_path.startswith(":"):
+            return BytesIO(self.blob_path[1:].encode())
 
-        from sentry.models.files.file import File
+        elif self.blob_path.startswith("eventattachments/v1/"):
+            storage = get_storage()
+            compressed_blob = storage.open(self.blob_path)
+            dctx = zstandard.ZstdDecompressor()
+            return dctx.stream_reader(compressed_blob, read_across_frames=True)
 
-        file = File.objects.get(id=self.file_id)
-        return file.getfile()
+        raise NotImplementedError()
 
     @classmethod
     def putfile(cls, project_id: int, attachment: CachedAttachment) -> PutfileResult:
-        from sentry.models.files import File, FileBlob
+        from sentry.models.files import FileBlob
 
         content_type = normalize_content_type(attachment.content_type, attachment.name)
+        data = attachment.data
 
-        if len(attachment.data) == 0:
+        if len(data) == 0:
             return PutfileResult(content_type=content_type, size=0, sha1=sha1().hexdigest())
 
-        blob = BytesIO(attachment.data)
+        blob = BytesIO(data)
+        size, checksum = get_size_and_checksum(blob)
 
-        # NOTE: we still keep the old code around for a while before complete removing it
-        store_blobs = True
-
-        if store_blobs:
-            size, checksum = get_size_and_checksum(blob)
+        if can_store_inline(data):
+            blob_path = ":" + data.decode()
+        else:
             blob_path = "eventattachments/v1/" + FileBlob.generate_unique_path()
 
             storage = get_storage()
-            compressed_blob = BytesIO(zstandard.compress(attachment.data))
+            compressed_blob = BytesIO(zstandard.compress(data))
             storage.save(blob_path, compressed_blob)
 
-            return PutfileResult(
-                content_type=content_type, size=size, sha1=checksum, blob_path=blob_path
-            )
-
-        file = File.objects.create(
-            name=attachment.name,
-            type=attachment.type,
-            headers={"Content-Type": content_type},
-        )
-        file.putfile(blob, blob_size=settings.SENTRY_ATTACHMENT_BLOB_SIZE)
-
         return PutfileResult(
-            content_type=content_type, size=file.size, sha1=file.checksum, file_id=file.id
+            content_type=content_type, size=size, sha1=checksum, blob_path=blob_path
         )
 
 

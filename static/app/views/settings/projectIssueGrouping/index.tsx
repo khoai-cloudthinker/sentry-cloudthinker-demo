@@ -1,7 +1,4 @@
-import type {RouteComponentProps} from 'react-router';
-
 import {hasEveryAccess} from 'sentry/components/acl/access';
-import Feature from 'sentry/components/acl/feature';
 import Form from 'sentry/components/forms/form';
 import JsonForm from 'sentry/components/forms/jsonForm';
 import ExternalLink from 'sentry/components/links/externalLink';
@@ -11,37 +8,32 @@ import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import {fields} from 'sentry/data/forms/projectIssueGrouping';
 import {t, tct} from 'sentry/locale';
 import ProjectsStore from 'sentry/stores/projectsStore';
-import type {EventGroupingConfig, Organization, Project} from 'sentry/types';
+import type {EventGroupingConfig} from 'sentry/types/event';
+import type {RouteComponentProps} from 'sentry/types/legacyReactRouter';
+import type {Organization} from 'sentry/types/organization';
+import type {Project} from 'sentry/types/project';
+import {isActiveSuperuser} from 'sentry/utils/isActiveSuperuser';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import routeTitleGen from 'sentry/utils/routeTitle';
-import useApi from 'sentry/utils/useApi';
 import SettingsPageHeader from 'sentry/views/settings/components/settingsPageHeader';
 import TextBlock from 'sentry/views/settings/components/text/textBlock';
-import PermissionAlert from 'sentry/views/settings/project/permissionAlert';
+import {ProjectPermissionAlert} from 'sentry/views/settings/project/projectPermissionAlert';
 
-import UpgradeGrouping from './upgradeGrouping';
-
-type Props = RouteComponentProps<{}, {projectId: string}> & {
+type Props = RouteComponentProps<{projectId: string}> & {
   organization: Organization;
   project: Project;
 };
 
-export default function ProjectIssueGrouping({
-  organization,
-  project,
-  params,
-  location,
-}: Props) {
-  const api = useApi();
+export default function ProjectIssueGrouping({organization, project, params}: Props) {
   const queryKey = `/projects/${organization.slug}/${project.slug}/grouping-configs/`;
   const {
     data: groupingConfigs,
-    isLoading,
+    isPending,
     isError,
     refetch,
-  } = useApiQuery<EventGroupingConfig[]>([queryKey], {staleTime: 0, cacheTime: 0});
+  } = useApiQuery<EventGroupingConfig[]>([queryKey], {staleTime: 0, gcTime: 0});
 
-  if (isLoading) {
+  if (isPending) {
     return <LoadingIndicator />;
   }
 
@@ -59,6 +51,7 @@ export default function ProjectIssueGrouping({
   const endpoint = `/projects/${organization.slug}/${project.slug}/`;
 
   const access = new Set(organization.access.concat(project.access));
+  const activeSuperUser = isActiveSuperuser();
   const hasAccess = hasEveryAccess(['project:write'], {organization, project});
 
   const jsonFormProps = {
@@ -88,7 +81,7 @@ export default function ProjectIssueGrouping({
         )}
       </TextBlock>
 
-      <PermissionAlert project={project} />
+      <ProjectPermissionAlert project={project} />
 
       <Form
         saveOnBlur
@@ -110,33 +103,14 @@ export default function ProjectIssueGrouping({
           fields={[fields.groupingEnhancements]}
         />
 
-        <Feature features="set-grouping-config" organization={organization}>
+        {activeSuperUser && (
           <JsonForm
             {...jsonFormProps}
-            title={t('Change defaults')}
-            fields={[
-              fields.groupingConfig,
-              fields.secondaryGroupingConfig,
-              fields.secondaryGroupingExpiry,
-            ]}
+            title={t('Derived Grouping Enhancements')}
+            fields={[fields.derivedGroupingEnhancements]}
+            disabled
           />
-        </Feature>
-
-        <JsonForm
-          {...jsonFormProps}
-          title={t('Automatic Grouping Updates')}
-          fields={[fields.groupingAutoUpdate]}
-        />
-
-        <UpgradeGrouping
-          groupingConfigs={groupingConfigs ?? []}
-          organization={organization}
-          projectId={params.projectId}
-          project={project}
-          api={api}
-          onUpgrade={refetch}
-          location={location}
-        />
+        )}
       </Form>
     </SentryDocumentTitle>
   );

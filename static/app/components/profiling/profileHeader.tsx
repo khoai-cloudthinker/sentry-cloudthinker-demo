@@ -1,7 +1,7 @@
 import {useCallback, useMemo} from 'react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import FeedbackWidgetButton from 'sentry/components/feedback/widget/feedbackWidgetButton';
 import * as Layout from 'sentry/components/layouts/thirds';
 import type {ProfilingBreadcrumbsProps} from 'sentry/components/profiling/profilingBreadcrumbs';
@@ -51,14 +51,13 @@ function ProfileHeader({transaction, projectId, eventId}: ProfileHeaderProps) {
         traceSlug: transaction.contexts?.trace?.trace_id ?? '',
         location,
         organization,
-        transactionName: transactionName,
+        transactionName,
       })
     : null;
 
   const handleGoToTransaction = useCallback(() => {
     trackAnalytics('profiling_views.go_to_transaction', {
       organization,
-      source: 'transaction_details',
     });
   }, [organization]);
 
@@ -95,9 +94,9 @@ function ProfileHeader({transaction, projectId, eventId}: ProfileHeaderProps) {
       <StyledHeaderActions>
         <FeedbackWidgetButton />
         {transactionTarget && (
-          <Button size="sm" onClick={handleGoToTransaction} to={transactionTarget}>
-            {t('Go to Transaction')}
-          </Button>
+          <LinkButton size="sm" onClick={handleGoToTransaction} to={transactionTarget}>
+            {t('Go to Trace')}
+          </LinkButton>
         )}
       </StyledHeaderActions>
     </SmallerLayoutHeader>
@@ -121,7 +120,7 @@ const SmallerProfilingBreadcrumbsWrapper = styled('div')`
 `;
 
 const SmallerLayoutHeader = styled(Layout.Header)`
-  padding: ${space(1)} ${space(2)} ${space(0)} ${space(2)} !important;
+  padding: ${space(1)} ${space(2)} 0 ${space(2)} !important;
 `;
 
 export {ProfileHeader};

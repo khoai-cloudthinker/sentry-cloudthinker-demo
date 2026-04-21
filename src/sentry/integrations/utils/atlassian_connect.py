@@ -6,12 +6,11 @@ from collections.abc import Mapping, Sequence
 import requests
 from django.http import HttpRequest
 from jwt import ExpiredSignatureError, InvalidSignatureError
-from rest_framework.request import Request
 
-from sentry.models.integrations.integration import Integration
-from sentry.services.hybrid_cloud.integration.model import RpcIntegration
-from sentry.services.hybrid_cloud.integration.service import integration_service
-from sentry.services.hybrid_cloud.util import control_silo_function
+from sentry.integrations.models.integration import Integration
+from sentry.integrations.services.integration.model import RpcIntegration
+from sentry.integrations.services.integration.service import integration_service
+from sentry.silo.base import control_silo_function
 from sentry.utils import jwt
 from sentry.utils.http import absolute_uri, percent_encode
 
@@ -134,7 +133,7 @@ def authenticate_asymmetric_jwt(token: str | None, key_id: str) -> dict[str, str
     return decoded_claims
 
 
-def get_integration_from_request(request: Request, provider: str) -> RpcIntegration:
+def get_integration_from_request(request: HttpRequest, provider: str) -> RpcIntegration:
     return get_integration_from_jwt(request.GET.get("jwt"), request.path, provider, request.GET)
 
 

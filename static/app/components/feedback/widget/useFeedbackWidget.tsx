@@ -1,19 +1,26 @@
 import type {RefObject} from 'react';
 import {useEffect} from 'react';
-import * as Sentry from '@sentry/react';
 
-import {t} from 'sentry/locale';
-import ConfigStore from 'sentry/stores/configStore';
-import {useLegacyStore} from 'sentry/stores/useLegacyStore';
+import type {UseFeedbackOptions} from 'sentry/components/feedback/widget/useFeedback';
+import {useFeedback} from 'sentry/components/feedback/widget/useFeedback';
 
 interface Props {
-  buttonRef?: RefObject<HTMLButtonElement> | RefObject<HTMLAnchorElement>;
+  buttonRef?: RefObject<HTMLButtonElement | null> | RefObject<HTMLAnchorElement | null>;
+  formTitle?: string;
   messagePlaceholder?: string;
+  optionOverrides?: UseFeedbackOptions;
 }
 
-export default function useFeedbackWidget({buttonRef, messagePlaceholder}: Props) {
-  const config = useLegacyStore(ConfigStore);
-  const feedback = Sentry.getFeedback();
+export default function useFeedbackWidget({
+  buttonRef,
+  formTitle,
+  messagePlaceholder,
+  optionOverrides,
+}: Props) {
+  const {feedback, options: defaultOptions} = useFeedback({
+    formTitle,
+    messagePlaceholder,
+  });
 
   useEffect(() => {
     if (!feedback) {
@@ -21,11 +28,12 @@ export default function useFeedbackWidget({buttonRef, messagePlaceholder}: Props
     }
 
     const options = {
-      colorScheme: config.theme === 'dark' ? ('dark' as const) : ('light' as const),
-      buttonLabel: t('Give Feedback'),
-      submitButtonLabel: t('Send Feedback'),
-      messagePlaceholder: messagePlaceholder ?? t('What did you expect?'),
-      formTitle: t('Give Feedback'),
+      ...defaultOptions,
+      ...optionOverrides,
+      tags: {
+        ...defaultOptions.tags,
+        ...optionOverrides?.tags,
+      },
     };
 
     if (buttonRef) {
@@ -40,7 +48,7 @@ export default function useFeedbackWidget({buttonRef, messagePlaceholder}: Props
     }
 
     return undefined;
-  }, [buttonRef, config.theme, feedback, messagePlaceholder]);
+  }, [buttonRef, feedback, defaultOptions, optionOverrides]);
 
   return feedback;
 }

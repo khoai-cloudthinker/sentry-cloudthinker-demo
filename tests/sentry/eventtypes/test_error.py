@@ -4,6 +4,7 @@ from typing import Any
 from unittest import TestCase
 
 from sentry.eventtypes.error import ErrorEvent
+from sentry.testutils.pytest.fixtures import django_db_all
 
 
 class GetMetadataTest(TestCase):
@@ -13,7 +14,6 @@ class GetMetadataTest(TestCase):
         assert inst.get_metadata(data) == {
             "type": "Exception",
             "value": "Foo",
-            "display_title_with_tree_label": False,
         }
 
     def test_no_exception_type_or_value(self):
@@ -24,7 +24,6 @@ class GetMetadataTest(TestCase):
         assert inst.get_metadata(data) == {
             "type": "Error",
             "value": "",
-            "display_title_with_tree_label": False,
         }
 
     def test_pulls_top_function(self):
@@ -49,7 +48,6 @@ class GetMetadataTest(TestCase):
             "type": "Error",
             "value": "",
             "function": "top_func",
-            "display_title_with_tree_label": True,  # native!
         }
 
     def test_none_frame(self):
@@ -58,7 +56,6 @@ class GetMetadataTest(TestCase):
         assert inst.get_metadata(data) == {
             "type": "Error",
             "value": "",
-            "display_title_with_tree_label": False,
         }
 
     def test_multiple_exceptions_default(self):
@@ -74,7 +71,6 @@ class GetMetadataTest(TestCase):
         assert inst.get_metadata(data) == {
             "type": "Exception",
             "value": "Foo",
-            "display_title_with_tree_label": False,
         }
 
     def test_multiple_exceptions_main_indicated(self):
@@ -91,10 +87,10 @@ class GetMetadataTest(TestCase):
         assert inst.get_metadata(data) == {
             "type": "Exception",
             "value": "Bar",
-            "display_title_with_tree_label": False,
         }
 
 
+@django_db_all
 class GetTitleTest(TestCase):
     def test_none_value(self):
         inst = ErrorEvent()

@@ -1,8 +1,9 @@
+import logging
+
 from django.core.signing import BadSignature, SignatureExpired
 from django.http import Http404
 from django.utils.encoding import force_str
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
@@ -10,14 +11,21 @@ from sentry import audit_log, roles
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, region_silo_endpoint
 from sentry.api.decorators import sudo_required
+from sentry.api.endpoints.project_transfer import SALT
+from sentry.api.permissions import SentryIsAuthenticated
 from sentry.api.serializers import serialize
 from sentry.api.serializers.models.organization import (
     DetailedOrganizationSerializerWithProjectsAndTeams,
 )
+from sentry.models.options.project_option import ProjectOption
 from sentry.models.organization import Organization
 from sentry.models.project import Project
+from sentry.signals import project_transferred
+from sentry.users.models.user import User
 from sentry.utils import metrics
 from sentry.utils.signing import unsign
+
+logger = logging.getLogger(__name__)
 
 
 class InvalidPayload(Exception):
@@ -27,15 +35,15 @@ class InvalidPayload(Exception):
 @region_silo_endpoint
 class AcceptProjectTransferEndpoint(Endpoint):
     publish_status = {
-        "GET": ApiPublishStatus.UNKNOWN,
-        "POST": ApiPublishStatus.UNKNOWN,
+        "GET": ApiPublishStatus.PRIVATE,
+        "POST": ApiPublishStatus.PRIVATE,
     }
     authentication_classes = (SessionAuthentication,)
-    permission_classes = (IsAuthenticated,)
+    permission_classes = (SentryIsAuthenticated,)
 
-    def get_validated_data(self, data, user):
+    def get_validated_data(self, data, user: User):
         try:
-            data = unsign(force_str(data))
+            data = unsign(force_str(data), salt=SALT)
         except SignatureExpired:
             raise InvalidPayload("Project transfer link has expired.")
         except BadSignature:
@@ -51,10 +59,19 @@ class AcceptProjectTransferEndpoint(Endpoint):
         except Project.DoesNotExist:
             raise InvalidPayload("Project no longer exists")
 
+        expected_transaction_id = ProjectOption.objects.get_value(
+            project, "sentry:project-transfer-transaction-id"
+        )
+        if data["transaction_id"] != expected_transaction_id:
+            raise InvalidPayload("Invalid transaction id")
+
         return data, project
 
     @sudo_required
     def get(self, request: Request) -> Response:
+        if not request.user.is_authenticated:
+            return Response(status=400)
+
         try:
             data = request.GET["data"]
         except KeyError:
@@ -83,6 +100,9 @@ class AcceptProjectTransferEndpoint(Endpoint):
 
     @sudo_required
     def post(self, request: Request) -> Response:
+        if not request.user.is_authenticated:
+            return Response(status=400)
+
         try:
             data = request.data["data"]
         except KeyError:
@@ -116,14 +136,37 @@ class AcceptProjectTransferEndpoint(Endpoint):
         if not is_org_owner:
             return Response({"detail": "Invalid organization"}, status=400)
 
+        old_organization = project.organization
         project.transfer_to(organization=organization)
+        ProjectOption.objects.unset_value(project, "sentry:project-transfer-transaction-id")
+
+        project.refresh_from_db()
+
+        project_transferred.send_robust(
+            old_org_id=old_organization.id,
+            project=project,
+            sender=self,
+        )
+
+        logger.info(
+            "project_transferred",
+            extra={
+                "old_organization_id": old_organization.id,
+                "new_organization_id": organization.id,
+                "project_id": project.id,
+            },
+        )
 
         self.create_audit_entry(
             request=request,
             organization=project.organization,
             target_object=project.id,
             event=audit_log.get_event_id("PROJECT_ACCEPT_TRANSFER"),
-            data=project.get_audit_log_data(),
+            data={
+                "old_organization_slug": old_organization.slug,
+                "new_organization_slug": organization.slug,
+                "project_slug": project.slug,
+            },
             transaction_id=transaction_id,
         )
 

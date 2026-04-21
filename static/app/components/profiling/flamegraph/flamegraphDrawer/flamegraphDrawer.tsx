@@ -1,9 +1,11 @@
 import type {MouseEventHandler} from 'react';
 import {memo, useCallback, useMemo, useState} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
-import {Button} from 'sentry/components/button';
-import Checkbox from 'sentry/components/checkbox';
+import {Button} from 'sentry/components/core/button';
+import {Checkbox} from 'sentry/components/core/checkbox';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import {ExportProfileButton} from 'sentry/components/profiling/exportProfileButton';
 import {IconPanel} from 'sentry/icons';
 import {t} from 'sentry/locale';
@@ -20,10 +22,11 @@ import {useDispatchFlamegraphState} from 'sentry/utils/profiling/flamegraph/hook
 import type {FlamegraphFrame} from 'sentry/utils/profiling/flamegraphFrame';
 import type {ProfileGroup} from 'sentry/utils/profiling/profile/importProfile';
 import {invertCallTree} from 'sentry/utils/profiling/profile/utils';
+import {withChonk} from 'sentry/utils/theme/withChonk';
 import {useLocalStorageState} from 'sentry/utils/useLocalStorageState';
 import useOrganization from 'sentry/utils/useOrganization';
 import {useParams} from 'sentry/utils/useParams';
-import {useProfileTransaction} from 'sentry/views/profiling/profilesProvider';
+import type {useProfileTransaction} from 'sentry/views/profiling/profilesProvider';
 
 import {FlamegraphTreeTable} from './flamegraphTreeTable';
 import {ProfileDetails} from './profileDetails';
@@ -35,6 +38,7 @@ interface FlamegraphDrawerProps {
   formatDuration: Flamegraph['formatter'];
   getFrameColor: (frame: FlamegraphFrame) => string;
   profileGroup: ProfileGroup;
+  profileTransaction: ReturnType<typeof useProfileTransaction> | null;
   referenceNode: FlamegraphFrame;
   rootNodes: FlamegraphFrame[];
   onResize?: MouseEventHandler<HTMLElement>;
@@ -44,9 +48,9 @@ interface FlamegraphDrawerProps {
 const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerProps) {
   const params = useParams();
   const orgSlug = useOrganization().slug;
+  const theme = useTheme();
   const flamegraphPreferences = useFlamegraphPreferences();
   const dispatch = useDispatchFlamegraphState();
-  const profileTransaction = useProfileTransaction();
 
   const [tab, setTab] = useLocalStorageState<'bottom up' | 'top down'>(
     'profiling-drawer-view',
@@ -64,9 +68,9 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
           : () => false;
 
     const maybeFilteredRoots =
-      treeType !== 'all'
-        ? filterFlamegraphTree(props.rootNodes, skipFunction)
-        : props.rootNodes;
+      treeType === 'all'
+        ? props.rootNodes
+        : filterFlamegraphTree(props.rootNodes, skipFunction);
 
     if (tab === 'top down') {
       return maybeFilteredRoots;
@@ -180,7 +184,7 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         <ProfilingDetailsListItem>
           <FrameDrawerLabel>
             <Checkbox
-              size="xs"
+              size="sm"
               checked={recursion === 'collapsed'}
               onChange={handleRecursionChange}
             />
@@ -204,7 +208,8 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         />
         <ProfilingDetailsListItem margin="none">
           <ExportProfileButton
-            variant="xs"
+            size="zero"
+            priority={theme.isChonk ? 'transparent' : undefined}
             eventId={params.eventId}
             projectId={params.projectId}
             orgId={orgSlug}
@@ -214,30 +219,39 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         <Separator />
         <ProfilingDetailsListItem>
           <LayoutSelectionContainer>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table left'}
-              onClick={onTableLeftClick}
-              size="xs"
-              title={t('Table left')}
-            >
-              <IconPanel size="xs" direction="left" />
-            </StyledButton>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table bottom'}
-              onClick={onTableBottomClick}
-              size="xs"
-              title={t('Table bottom')}
-            >
-              <IconPanel size="xs" direction="down" />
-            </StyledButton>
-            <StyledButton
-              active={flamegraphPreferences.layout === 'table right'}
-              onClick={onTableRightClick}
-              size="xs"
-              title={t('Table right')}
-            >
-              <IconPanel size="xs" direction="right" />
-            </StyledButton>
+            <Tooltip title={t('Table left')} skipWrapper>
+              <StyledButton
+                priority={theme.isChonk ? 'transparent' : undefined}
+                active={flamegraphPreferences.layout === 'table left'}
+                onClick={onTableLeftClick}
+                title={t('Table left')}
+                aria-label={t('Table left')}
+                size="xs"
+                icon={<IconPanel direction="left" />}
+              />
+            </Tooltip>
+            <Tooltip title={t('Table bottom')} skipWrapper>
+              <StyledButton
+                priority={theme.isChonk ? 'transparent' : undefined}
+                active={flamegraphPreferences.layout === 'table bottom'}
+                onClick={onTableBottomClick}
+                title={t('Table bottom')}
+                aria-label={t('Table bottom')}
+                size="xs"
+                icon={<IconPanel direction="down" />}
+              />
+            </Tooltip>
+            <Tooltip title={t('Table right')} skipWrapper>
+              <StyledButton
+                priority={theme.isChonk ? 'transparent' : undefined}
+                active={flamegraphPreferences.layout === 'table right'}
+                onClick={onTableRightClick}
+                title={t('Table right')}
+                aria-label={t('Table right')}
+                size="xs"
+                icon={<IconPanel direction="right" />}
+              />
+            </Tooltip>
           </LayoutSelectionContainer>
         </ProfilingDetailsListItem>
       </ProfilingDetailsFrameTabs>
@@ -254,14 +268,17 @@ const FlamegraphDrawer = memo(function FlamegraphDrawer(props: FlamegraphDrawerP
         canvasScheduler={props.canvasScheduler}
         canvasPoolManager={props.canvasPoolManager}
       />
-
-      <ProfileDetails
-        transaction={
-          profileTransaction.type === 'resolved' ? profileTransaction.data : null
-        }
-        projectId={params.projectId}
-        profileGroup={props.profileGroup}
-      />
+      {props.profileGroup.type === 'transaction' ? (
+        <ProfileDetails
+          transaction={
+            props.profileTransaction && props.profileTransaction.type === 'resolved'
+              ? props.profileTransaction.data
+              : null
+          }
+          projectId={params.projectId!}
+          profileGroup={props.profileGroup}
+        />
+      ) : null}
 
       {flamegraphPreferences.layout === 'table left' ||
       flamegraphPreferences.layout === 'table right' ? (
@@ -301,7 +318,7 @@ const FrameDrawerLabel = styled('label')`
   white-space: nowrap;
   margin-bottom: 0;
   height: 100%;
-  font-weight: normal;
+  font-weight: ${p => p.theme.fontWeightNormal};
   gap: ${space(0.5)};
 `;
 
@@ -356,23 +373,29 @@ export const ProfilingDetailsListItem = styled('li')<{
   margin?: 'none';
   size?: 'sm';
 }>`
+  height: 100%;
+  display: flex;
+  align-items: center;
   font-size: ${p => p.theme.fontSizeSmall};
   margin-right: ${p => (p.margin === 'none' ? 0 : space(1))};
 
   button {
+    height: 100%;
     border: none;
     border-top: 2px solid transparent;
     border-bottom: 2px solid transparent;
     border-radius: 0;
+    font-weight: ${p => p.theme.fontWeightNormal};
     margin: 0;
-    padding: ${p => (p.size === 'sm' ? space(0.25) : space(0.5))} 0;
+
     color: ${p => p.theme.textColor};
-    max-height: ${p => (p.size === 'sm' ? '24px' : 'auto')};
+
+    display: inline-block;
 
     &::after {
       display: block;
       content: attr(data-title);
-      font-weight: bold;
+      font-weight: ${p => p.theme.fontWeightBold};
       height: 1px;
       color: transparent;
       overflow: hidden;
@@ -386,33 +409,33 @@ export const ProfilingDetailsListItem = styled('li')<{
   }
 
   &.active button {
-    font-weight: bold;
+    font-weight: ${p => p.theme.fontWeightBold};
     border-bottom: 2px solid ${prop => prop.theme.active};
   }
 `;
 
-const StyledButton = styled(Button)<{active: boolean}>`
-  border: none;
-  background-color: transparent;
-  box-shadow: none;
-  transition: none !important;
-  opacity: ${p => (p.active ? 0.7 : 0.5)};
-
-  &:not(:last-child) {
-    margin-right: ${space(1)};
-  }
-
-  &:hover {
-    border: none;
+const StyledButton = withChonk(
+  styled(Button)<{active: boolean}>`
+    opacity: ${p => (p.active ? 0.7 : 0.5)};
+    padding: ${space(0.5)} ${space(0.5)};
     background-color: transparent;
-    box-shadow: none;
-    opacity: ${p => (p.active ? 0.6 : 0.5)};
-  }
-`;
+
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+
+    &:hover {
+      opacity: ${p => (p.active ? 0.6 : 0.5)};
+    }
+  `,
+  Button
+);
 
 const LayoutSelectionContainer = styled('div')`
   display: flex;
   align-items: center;
+  height: 100%;
+  gap: ${space(0.25)};
 `;
 
 export {FlamegraphDrawer};

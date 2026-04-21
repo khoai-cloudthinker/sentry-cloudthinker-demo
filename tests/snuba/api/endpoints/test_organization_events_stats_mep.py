@@ -6,14 +6,14 @@ from unittest import mock
 
 import pytest
 from django.urls import reverse
-from rest_framework.response import Response
 
+from sentry.discover.models import DatasetSourcesTypes
 from sentry.models.dashboard_widget import DashboardWidget, DashboardWidgetTypes
 from sentry.models.environment import Environment
 from sentry.sentry_metrics.use_case_id_registry import UseCaseID
 from sentry.snuba.metrics.extraction import MetricSpecType, OnDemandMetricSpec
 from sentry.testutils.cases import MetricsEnhancedPerformanceTestCase
-from sentry.testutils.helpers.datetime import before_now, iso_format
+from sentry.testutils.helpers.datetime import before_now
 from sentry.testutils.helpers.on_demand import create_widget
 from sentry.utils.samples import load_data
 
@@ -46,6 +46,7 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         self.additional_params = dict()
 
     # These throughput tests should roughly match the ones in OrganizationEventsStatsEndpointTest
+    @pytest.mark.querybuilder
     def test_throughput_epm_hour_rollup(self):
         # Each of these denotes how many events to create in each hour
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -58,8 +59,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         for axis in ["epm()", "tpm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=6)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=6),
                     "interval": "1h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -76,6 +77,39 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
             for test in zip(event_counts, rows):
                 assert test[1][1][0]["count"] == test[0] / (3600.0 / 60.0)
 
+    @pytest.mark.querybuilder
+    def test_throughput_spm_hour_rollup(self):
+        # Each of these denotes how many events to create in each hour
+        event_counts = [6, 0, 6, 3, 0, 3]
+        for hour, count in enumerate(event_counts):
+            for minute in range(count):
+                self.store_span_metric(
+                    1,
+                    timestamp=self.day_ago + timedelta(hours=hour, minutes=minute),
+                )
+
+        response = self.do_request(
+            data={
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=6),
+                "interval": "1h",
+                "yAxis": "spm()",
+                "project": self.project.id,
+                "dataset": "metrics",
+                **self.additional_params,
+            },
+        )
+
+        assert response.status_code == 200, response.content
+        data = response.data["data"]
+        assert len(data) == 6
+        assert response.data["meta"]["dataset"] == "metrics"
+
+        rows = data[0:6]
+
+        for test in zip(event_counts, rows):
+            assert test[1][1][0]["count"] == test[0] / (3600.0 / 60.0)
+
     def test_throughput_epm_day_rollup(self):
         # Each of these denotes how many events to create in each minute
         event_counts = [6, 0, 6, 3, 0, 3]
@@ -88,8 +122,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         for axis in ["epm()", "tpm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=24)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=24),
                     "interval": "24h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -116,8 +150,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         for axis in ["tpm()", "epm()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago + timedelta(minutes=30)),
-                    "end": iso_format(self.day_ago + timedelta(hours=6, minutes=30)),
+                    "start": self.day_ago + timedelta(minutes=30),
+                    "end": self.day_ago + timedelta(hours=6, minutes=30),
                     "interval": "1h",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -146,8 +180,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         for axis in ["eps()", "tps()"]:
             response = self.do_request(
                 data={
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(minutes=6)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(minutes=6),
                     "interval": "1m",
                     "yAxis": axis,
                     "project": self.project.id,
@@ -175,8 +209,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=6),
                 "interval": "1h",
                 "yAxis": ["failure_rate()"],
                 "project": self.project.id,
@@ -205,8 +239,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=6),
                 "interval": "1h",
                 "yAxis": ["p75(measurements.lcp)", "p75(transaction.duration)"],
                 "project": self.project.id,
@@ -231,8 +265,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": ["epm()", "eps()", "tpm()", "p50(transaction.duration)"],
                 "dataset": "metricsEnhanced",
@@ -251,8 +285,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "count_unique(user)",
                 "dataset": "metricsEnhanced",
@@ -270,8 +304,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
             response = self.do_request(
                 data={
                     "project": self.project.id,
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=2)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=2),
                     "interval": "1h",
                     "query": query,
                     "yAxis": ["epm()"],
@@ -298,8 +332,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "query": "p95():<5s",
                 "yAxis": ["epm()"],
@@ -317,8 +351,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 # Should be a mep able query
                 "query": "",
@@ -338,8 +372,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         self.store_transaction_metric(789, timestamp=self.day_ago + timedelta(hours=1, minutes=30))
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "sum(transaction.duration)",
                 "dataset": "metricsEnhanced",
@@ -370,8 +404,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         self.store_transaction_metric(456, timestamp=self.day_ago + timedelta(minutes=30))
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(days=1)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(days=1),
                 "interval": "1d",
                 "yAxis": "sum(transaction.duration)",
                 "comparisonDelta": 86400,
@@ -419,8 +453,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "sum(measurements.datacenter_memory)",
                 "dataset": "metricsEnhanced",
@@ -447,8 +481,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "p99(measurements.custom)",
                 "dataset": "metricsEnhanced",
@@ -489,8 +523,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": [
                     "sum(measurements.datacenter_memory)",
@@ -546,8 +580,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         self.store_transaction_metric(789, timestamp=self.day_ago + timedelta(hours=1, minutes=30))
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "query": "transaction.duration:<5s",
                 "yAxis": "sum(transaction.duration)",
@@ -565,8 +599,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "query": "title:foo_transaction",
                 "yAxis": [
@@ -591,8 +625,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "query": "transaction.status:unknown_error",
                 "yAxis": [
@@ -618,8 +652,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "p99(measurements.custom)",
                 "query": "",
@@ -647,8 +681,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         )
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": [
                     "p95(measurements.custom)",
@@ -683,8 +717,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
             data={
                 # make sure to query the project with 0 events
                 "project": project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "yAxis": "count()",
                 "orderby": ["-count()"],
@@ -715,8 +749,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
             data={
                 # make sure to query the project with 0 events
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "interval": "1h",
                 "yAxis": "p75(transaction.duration)",
                 "orderby": ["-p75(transaction.duration)"],
@@ -744,8 +778,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
             data={
                 # make sure to query the project with 0 events
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "interval": "1h",
                 "yAxis": "p75(transaction.duration)",
                 "orderby": ["-p75(transaction.duration)"],
@@ -760,197 +794,329 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest(
         data = response.data[f"{self.project.slug}"]
         assert data["order"] == 0
 
+    def test_split_decision_for_errors_widget(self):
+        error_data = load_data("python", timestamp=before_now(minutes=1))
+        self.store_event(
+            data={
+                **error_data,
+                "exception": {"values": [{"type": "blah", "data": {"values": []}}]},
+            },
+            project_id=self.project.id,
+        )
+        _, widget, __ = create_widget(
+            ["count()", "error.type"], "error.type:blah", self.project, discover_widget_split=None
+        )
 
-class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithMetricLayer(
-    OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTest
-):
-    def setUp(self):
-        super().setUp()
-        self.features["organizations:use-metrics-layer"] = True
-        self.additional_params = {"forceMetricsLayer": "true"}
+        response = self.do_request(
+            {
+                "field": ["count()", "error.type"],
+                "query": "error.type:blah",
+                "dataset": "metricsEnhanced",
+                "per_page": 50,
+                "dashboardWidgetId": widget.id,
+            }
+        )
 
-    def test_counter_standard_metric(self):
-        mri = "c:transactions/usage@none"
-        for index, value in enumerate((10, 20, 30, 40, 50, 60)):
+        assert response.status_code == 200, response.content
+        assert response.data.get("meta").get(
+            "discoverSplitDecision"
+        ) is DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.ERROR_EVENTS)
+
+        widget.refresh_from_db()
+        assert widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS
+        assert widget.dataset_source == DatasetSourcesTypes.INFERRED.value
+
+    def test_split_decision_for_transactions_widget(self):
+        self.store_transaction_metric(
+            100,
+            timestamp=self.day_ago + timedelta(hours=1, minutes=30),
+        )
+        _, widget, __ = create_widget(
+            ["count()", "transaction.name"], "", self.project, discover_widget_split=None
+        )
+
+        assert widget.discover_widget_split is None
+
+        response = self.do_request(
+            {
+                "field": ["count()", "transaction.name"],
+                "query": "",
+                "dataset": "metricsEnhanced",
+                "per_page": 50,
+                "dashboardWidgetId": widget.id,
+            }
+        )
+
+        assert response.status_code == 200, response.content
+        assert response.data.get("meta").get(
+            "discoverSplitDecision"
+        ) is DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.TRANSACTION_LIKE)
+
+        widget.refresh_from_db()
+        assert widget.discover_widget_split == DashboardWidgetTypes.TRANSACTION_LIKE
+        assert widget.dataset_source == DatasetSourcesTypes.INFERRED.value
+
+    def test_split_decision_for_top_events_errors_widget(self):
+        error_data = load_data("python", timestamp=before_now(minutes=1))
+        self.store_event(
+            data={
+                **error_data,
+                "exception": {"values": [{"type": "test_error", "data": {"values": []}}]},
+            },
+            project_id=self.project.id,
+        )
+        _, widget, __ = create_widget(
+            ["count()", "error.type"],
+            "error.type:test_error",
+            self.project,
+            discover_widget_split=None,
+        )
+
+        response = self.do_request(
+            {
+                "field": ["count()", "error.type"],
+                "query": "error.type:test_error",
+                "dataset": "metricsEnhanced",
+                "per_page": 50,
+                "dashboardWidgetId": widget.id,
+                "topEvents": 5,
+            }
+        )
+
+        assert response.status_code == 200, response.content
+
+        # Only a singular result for the test_error event
+        assert len(response.data) == 1
+
+        # Results are grouped by the error type
+        assert response.data.get("test_error").get("meta").get(
+            "discoverSplitDecision"
+        ) is DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.ERROR_EVENTS)
+
+        widget.refresh_from_db()
+        assert widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS
+        assert widget.dataset_source == DatasetSourcesTypes.INFERRED.value
+
+    def test_split_decision_for_top_events_transactions_widget(self):
+        self.store_transaction_metric(
+            100,
+            timestamp=self.day_ago + timedelta(hours=1, minutes=30),
+            tags={"transaction": "foo_transaction"},
+        )
+        _, widget, __ = create_widget(
+            ["count()", "transaction"], "", self.project, discover_widget_split=None
+        )
+
+        assert widget.discover_widget_split is None
+
+        response = self.do_request(
+            {
+                "field": ["count()", "transaction"],
+                "query": "",
+                "dataset": "metricsEnhanced",
+                "per_page": 50,
+                "dashboardWidgetId": widget.id,
+                "topEvents": 5,
+            }
+        )
+
+        assert response.status_code == 200, response.content
+
+        # Only a singular result for the transaction
+        assert len(response.data) == 1
+
+        # Results are grouped by the transaction
+        assert response.data.get("foo_transaction").get("meta").get(
+            "discoverSplitDecision"
+        ) is DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.TRANSACTION_LIKE)
+
+        widget.refresh_from_db()
+        assert widget.discover_widget_split == DashboardWidgetTypes.TRANSACTION_LIKE
+        assert widget.dataset_source == DatasetSourcesTypes.INFERRED.value
+
+    def test_split_decision_for_ambiguous_widget_without_data(self):
+        _, widget, __ = create_widget(
+            ["count()", "transaction.name", "error.type"],
+            "",
+            self.project,
+            discover_widget_split=None,
+        )
+        assert widget.discover_widget_split is None
+
+        response = self.do_request(
+            {
+                "field": ["count()", "transaction.name", "error.type"],
+                "query": "",
+                "dataset": "metricsEnhanced",
+                "per_page": 50,
+                "dashboardWidgetId": widget.id,
+            },
+        )
+
+        assert response.status_code == 200, response.content
+        assert response.data.get("meta").get(
+            "discoverSplitDecision"
+        ) == DashboardWidgetTypes.get_type_name(DashboardWidgetTypes.ERROR_EVENTS)
+
+        widget.refresh_from_db()
+        assert widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS
+        assert widget.dataset_source == DatasetSourcesTypes.FORCED.value
+
+    def test_inp_percentile(self):
+        for hour in range(6):
+            timestamp = self.day_ago + timedelta(hours=hour, minutes=30)
             self.store_transaction_metric(
-                value,
-                metric=mri,
-                internal_metric=mri,
-                entity="metrics_counters",
-                timestamp=self.day_ago + timedelta(minutes=index),
-                use_case_id=UseCaseID.CUSTOM,
+                111,
+                metric="measurements.inp",
+                timestamp=timestamp,
+                use_case_id=UseCaseID.TRANSACTIONS,
             )
 
         response = self.do_request(
             data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
-                "interval": "1m",
-                "yAxis": [f"sum({mri})"],
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=6),
+                "interval": "1h",
+                "yAxis": ["p75(measurements.inp)"],
                 "project": self.project.id,
-                "dataset": "metricsEnhanced",
+                "dataset": "metrics",
                 **self.additional_params,
             },
         )
+        assert response.status_code == 200, response.content
+        data = response.data
+        assert len(data["data"]) == 6
+        assert data["isMetricsData"]
+        assert data["meta"]["fields"]["p75_measurements_inp"] == "duration"
+        for item in data["data"]:
+            assert item[1][0]["count"] == 111
+
+    def test_metrics_enhanced_defaults_to_transactions_with_feature_flag(self):
+        # Store an error
+        self.store_event(
+            data={
+                "event_id": "a" * 32,
+                "message": "poof",
+                "user": {"email": self.user.email},
+                "timestamp": before_now(days=1, minutes=1).isoformat(),
+                "tags": {"notMetrics": "this makes it not metrics"},
+            },
+            project_id=self.project.id,
+        )
+
+        # Store a transaction
+        transaction_data = load_data("transaction")
+        self.store_event(
+            {
+                **transaction_data,
+                "tags": {"notMetrics": "this makes it not metrics"},
+                "start_timestamp": before_now(days=1, minutes=1).isoformat(),
+                "timestamp": before_now(days=1).isoformat(),
+            },
+            project_id=self.project.id,
+        )
+        features = {
+            "organizations:discover-basic": True,
+            "organizations:global-views": True,
+        }
+        query = {
+            "field": ["count()"],
+            "query": 'notMetrics:"this makes it not metrics"',
+            "statsPeriod": "1d",
+            "interval": "1d",
+            "dataset": "metricsEnhanced",
+        }
+        response = self.do_request(query, features=features)
 
         assert response.status_code == 200, response.content
-        data = response.data["data"]
-        for (_, value), expected_value in zip(data, [10, 20, 30, 40, 50, 60]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
+        assert len(response.data["data"]) == 2
 
-    def test_counter_custom_metric(self):
-        mri = "c:custom/sentry.process_profile.track_outcome@second"
-        for index, value in enumerate((10, 20, 30, 40, 50, 60)):
+        # First bucket, where the transaction should be
+        assert response.data["data"][0][1][0]["count"] == 1
+
+    def test_metrics_enhanced_with_has_filter_falls_back_to_indexed_data(self):
+        transaction_data = load_data("transaction")
+        self.store_event(
+            {
+                **transaction_data,
+                "tags": {"existingTag": "true"},
+                "start_timestamp": before_now(days=1, minutes=1).isoformat(),
+                "timestamp": before_now(days=1).isoformat(),
+                "measurements": {"time_to_initial_display": {"value": 222}},
+            },
+            project_id=self.project.id,
+        )
+
+        for hour in range(6):
+            timestamp = self.day_ago + timedelta(hours=hour, minutes=30)
             self.store_transaction_metric(
-                value,
-                metric=mri,
-                internal_metric=mri,
-                entity="metrics_counters",
-                timestamp=self.day_ago + timedelta(hours=index),
-                use_case_id=UseCaseID.CUSTOM,
+                111,
+                metric="measurements.time_to_initial_display",
+                timestamp=timestamp,
+                tags={"existingTag": "true"},
             )
-
-        response = self.do_request(
-            data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
-                "interval": "1h",
-                "yAxis": [f"sum({mri})"],
-                "project": self.project.id,
-                "dataset": "metricsEnhanced",
-                **self.additional_params,
-            },
-        )
+        query = {
+            "field": ["avg(measurements.time_to_initial_display)"],
+            "query": "has:existingTag !has:nonExistingTag",
+            "statsPeriod": "1d",
+            "interval": "1d",
+            "dataset": "metricsEnhanced",
+            "yAxis": ["avg(measurements.time_to_initial_display)"],
+        }
+        response = self.do_request(query, **self.additional_params)
 
         assert response.status_code == 200, response.content
-        data = response.data["data"]
-        for (_, value), expected_value in zip(data, [10, 20, 30, 40, 50, 60]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
+        assert len(response.data["data"]) == 2
 
-    def test_distribution_custom_metric(self):
-        mri = "d:custom/sentry.process_profile.track_outcome@second"
-        for index, value in enumerate((10, 20, 30, 40, 50, 60)):
-            for multiplier in (1, 2, 3):
-                self.store_transaction_metric(
-                    value * multiplier,
-                    metric=mri,
-                    internal_metric=mri,
-                    entity="metrics_distributions",
-                    timestamp=self.day_ago + timedelta(hours=index),
-                    use_case_id=UseCaseID.CUSTOM,
-                )
+        # The request fell back to indexed data because the tag doesn't exist in the metrics indexer
+        assert response.data["meta"]["isMetricsData"] is False
 
-        response = self.do_request(
-            data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
-                "interval": "1h",
-                "yAxis": [f"min({mri})", f"max({mri})", f"p90({mri})"],
-                "project": self.project.id,
-                "dataset": "metricsEnhanced",
-                **self.additional_params,
+        # First bucket, where the transaction should be
+        assert response.data["data"][0][1][0]["count"] == 222
+
+    def test_top_events_with_metrics_enhanced_with_has_filter_falls_back_to_indexed_data(self):
+        transaction_data = load_data("transaction")
+        self.store_event(
+            {
+                **transaction_data,
+                "tags": {"existingTag": "true"},
+                "start_timestamp": before_now(days=1, minutes=1).isoformat(),
+                "timestamp": before_now(days=1).isoformat(),
+                "measurements": {"time_to_initial_display": {"value": 222}},
+                "transaction": "foo_transaction",
             },
+            project_id=self.project.id,
         )
 
-        assert response.status_code == 200, response.content
-        data = response.data
-        min = data[f"min({mri})"]["data"]
-        for (_, value), expected_value in zip(min, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        max = data[f"max({mri})"]["data"]
-        for (_, value), expected_value in zip(max, [30.0, 60.0, 90.0, 120.0, 150.0, 180.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        p90 = data[f"p90({mri})"]["data"]
-        for (_, value), expected_value in zip(p90, [28.0, 56.0, 84.0, 112.0, 140.0, 168.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-    def test_set_custom_metric(self):
-        mri = "s:custom/sentry.process_profile.track_outcome@second"
-        for index, value in enumerate((10, 20, 30, 40, 50, 60)):
-            # We store each value a second time, since we want to check the de-duplication of sets.
-            for i in range(0, 2):
-                self.store_transaction_metric(
-                    value,
-                    metric=mri,
-                    internal_metric=mri,
-                    entity="metrics_sets",
-                    timestamp=self.day_ago + timedelta(hours=index),
-                    use_case_id=UseCaseID.CUSTOM,
-                )
-
-        response = self.do_request(
-            data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
-                "interval": "1h",
-                "yAxis": [f"count_unique({mri})"],
-                "project": self.project.id,
-                "dataset": "metricsEnhanced",
-                **self.additional_params,
-            },
-        )
+        for hour in range(6):
+            timestamp = self.day_ago + timedelta(hours=hour, minutes=30)
+            self.store_transaction_metric(
+                111,
+                metric="measurements.time_to_initial_display",
+                timestamp=timestamp,
+                tags={"existingTag": "true"},
+            )
+        query = {
+            "field": ["avg(measurements.time_to_initial_display)", "transaction"],
+            "query": "has:existingTag !has:nonExistingTag",
+            "statsPeriod": "1d",
+            "interval": "1d",
+            "dataset": "metricsEnhanced",
+            "yAxis": ["avg(measurements.time_to_initial_display)"],
+            "topEvents": 1,
+        }
+        response = self.do_request(query, **self.additional_params)
 
         assert response.status_code == 200, response.content
-        data = response.data["data"]
-        for (_, value), expected_value in zip(data, [1, 1, 1, 1, 1, 1]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
+        assert len(response.data["foo_transaction"]["data"]) == 2
 
-    def test_gauge_custom_metric(self):
-        mri = "g:custom/sentry.process_profile.track_outcome@second"
-        for index, value in enumerate((10, 20, 30, 40, 50, 60)):
-            for multiplier in (1, 3):
-                self.store_transaction_metric(
-                    value * multiplier,
-                    metric=mri,
-                    internal_metric=mri,
-                    entity="metrics_gauges",
-                    # When multiple gauges are merged, in order to make the `last` merge work deterministically it's
-                    # better to have the gauges with different timestamps so that the last value is always the same.
-                    timestamp=self.day_ago + timedelta(hours=index, minutes=multiplier),
-                    use_case_id=UseCaseID.CUSTOM,
-                )
+        data_series = response.data["foo_transaction"]
 
-        response = self.do_request(
-            data={
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=6)),
-                "interval": "1h",
-                "yAxis": [
-                    f"min({mri})",
-                    f"max({mri})",
-                    f"last({mri})",
-                    f"sum({mri})",
-                    f"count({mri})",
-                ],
-                "project": self.project.id,
-                "dataset": "metricsEnhanced",
-                **self.additional_params,
-            },
-        )
+        # The request fell back to indexed data because the tag doesn't exist in the metrics indexer
+        assert data_series["meta"]["isMetricsData"] is False
 
-        assert response.status_code == 200, response.content
-        data = response.data
-        min = data[f"min({mri})"]["data"]
-        for (_, value), expected_value in zip(min, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        max = data[f"max({mri})"]["data"]
-        for (_, value), expected_value in zip(max, [30.0, 60.0, 90.0, 120.0, 150.0, 180.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        last = data[f"last({mri})"]["data"]
-        for (_, value), expected_value in zip(last, [30.0, 60.0, 90.0, 120.0, 150.0, 180.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        sum = data[f"sum({mri})"]["data"]
-        for (_, value), expected_value in zip(sum, [40.0, 80.0, 120.0, 160.0, 200.0, 240.0]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
-
-        count = data[f"count({mri})"]["data"]
-        for (_, value), expected_value in zip(count, [40, 80, 120, 160, 200, 240]):
-            assert value[0]["count"] == expected_value  # type: ignore[index]
+        # First bucket, where the transaction should be
+        assert data_series["data"][0][1][0]["count"] == 222
 
 
 class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandWidgets(
@@ -974,25 +1140,14 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             "organizations:on-demand-metrics-extraction": True,
         }
 
-    def _make_on_demand_request(
-        self, params: dict[str, Any], extra_features: dict[str, bool] | None = None
-    ) -> Response:
-        """Ensures that the required parameters for an on-demand request are included."""
-        # Expected parameters for this helper function
-        params["dataset"] = "metricsEnhanced"
-        params["useOnDemandMetrics"] = "true"
-        params["onDemandType"] = "dynamic_query"
-        _features = {**self.features, **(extra_features or {})}
-        return self.do_request(params, features=_features)
-
     def test_top_events_wrong_on_demand_type(self):
         query = "transaction.duration:>=100"
         yAxis = ["count()", "count_web_vitals(measurements.lcp, good)"]
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "environment": "production",
@@ -1016,8 +1171,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "environment": "production",
@@ -1073,8 +1228,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "environment": "production",
@@ -1149,8 +1304,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "query": query,
@@ -1231,8 +1386,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "query": query,
@@ -1276,8 +1431,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
                 "event_id": "a" * 32,
                 "message": "very bad",
                 "type": "error",
-                "start_timestamp": iso_format(self.day_ago + timedelta(hours=1)),
-                "timestamp": iso_format(self.day_ago + timedelta(hours=1)),
+                "start_timestamp": (self.day_ago + timedelta(hours=1)).isoformat(),
+                "timestamp": (self.day_ago + timedelta(hours=1)).isoformat(),
                 "tags": {"customtag1": "error_value", "query.dataset": "foo"},
             },
             project_id=self.project.id,
@@ -1287,8 +1442,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
                 "event_id": "b" * 32,
                 "message": "very bad 2",
                 "type": "error",
-                "start_timestamp": iso_format(self.day_ago + timedelta(hours=1)),
-                "timestamp": iso_format(self.day_ago + timedelta(hours=1)),
+                "start_timestamp": (self.day_ago + timedelta(hours=1)).isoformat(),
+                "timestamp": (self.day_ago + timedelta(hours=1)).isoformat(),
                 "tags": {"customtag1": "error_value2", "query.dataset": "foo"},
             },
             project_id=self.project.id,
@@ -1299,8 +1454,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "query": query,
@@ -1348,15 +1503,15 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
                 "event_id": "a" * 32,
                 "message": "very bad",
                 "type": "error",
-                "timestamp": iso_format(self.day_ago + timedelta(hours=1)),
+                "timestamp": (self.day_ago + timedelta(hours=1)).isoformat(),
                 "tags": {"customtag1": "error_value", "query.dataset": "foo"},
             },
             project_id=self.project.id,
         )
 
         transaction = load_data("transaction")
-        transaction["timestamp"] = iso_format(self.day_ago + timedelta(hours=1))
-        transaction["start_timestamp"] = iso_format(self.day_ago + timedelta(hours=1))
+        transaction["timestamp"] = (self.day_ago + timedelta(hours=1)).isoformat()
+        transaction["start_timestamp"] = (self.day_ago + timedelta(hours=1)).isoformat()
         transaction["tags"] = {"customtag1": "transaction_value", "query.dataset": "foo"}
 
         self.store_event(
@@ -1391,8 +1546,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "query": query,
@@ -1407,15 +1562,16 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         )
 
         saved_widget = DashboardWidget.objects.get(id=widget.id)
-        assert saved_widget.discover_widget_split == DashboardWidgetTypes.DISCOVER
+        assert (
+            saved_widget.discover_widget_split == DashboardWidgetTypes.ERROR_EVENTS
+        )  # we default to errors
 
         assert response.status_code == 200, response.content
 
         assert response.status_code == 200, response.content
         # Fell back to discover data which is empty for this test (empty group of '').
-        assert len(response.data.keys()) == 2
+        assert len(response.data.keys()) == 1
         assert bool(response.data["error_value,"])
-        assert bool(response.data["transaction_value,"])
 
     def test_top_events_with_transaction_on_demand_passing_widget_id_saved(self):
         field = "count()"
@@ -1464,8 +1620,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             response = self.do_request(
                 data={
                     "project": self.project.id,
-                    "start": iso_format(self.day_ago),
-                    "end": iso_format(self.day_ago + timedelta(hours=2)),
+                    "start": self.day_ago,
+                    "end": self.day_ago + timedelta(hours=2),
                     "interval": "1h",
                     "orderby": ["-count()"],
                     "query": query,
@@ -1537,8 +1693,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": [field],
                 "query": query,
@@ -1603,8 +1759,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
                 "environment": "production",
                 "excludeOther": 1,
                 "field": [field, "group_tag"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": f"-{field}",
                 "partial": 1,
@@ -1679,8 +1835,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metricsEnhanced",
                 "field": [network_id_tag, agg],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": f"-{agg}",
                 "interval": "1d",
@@ -1697,13 +1853,14 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         assert response.status_code == 200, response.content
         for datum in response.data.values():
             assert datum["meta"] == {
+                "dataScanned": "full",
                 "dataset": "metricsEnhanced",
                 "datasetReason": "unchanged",
-                "fields": {},
+                "fields": {"count": "integer", "networkId": "string", "time": "date"},
                 "isMetricsData": False,
                 "isMetricsExtractedData": True,
                 "tips": {},
-                "units": {},
+                "units": {"count": None, "networkId": None, "time": None},
             }
 
     def _test_is_metrics_extracted_data(
@@ -1753,8 +1910,9 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
 
         assert response.status_code == 200, response.content
         assert response.data["meta"] == {
-            "fields": {"time": "date", "epm_900": "rate"},
-            "units": {"time": None, "epm_900": None},
+            "dataScanned": "full",
+            "fields": {"time": "date", "epm": "rate"},
+            "units": {"time": None, "epm": None},
             "isMetricsData": True,
             "isMetricsExtractedData": False,
             "tips": {},
@@ -1790,8 +1948,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
                 "environment": "production",
                 "excludeOther": 1,
                 "field": [field, "transaction"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": f"-{field}",
                 "partial": 1,
@@ -1860,8 +2018,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metricsEnhanced",
                 "field": ["networkId", "count()"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": "-count()",
                 "interval": "1d",
@@ -1885,13 +2043,14 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         assert data2["data"][0][1][0]["count"] == 5
         for datum in response.data.values():
             assert datum["meta"] == {
+                "dataScanned": "full",
                 "dataset": "metricsEnhanced",
                 "datasetReason": "unchanged",
-                "fields": {},
+                "fields": {"count": "integer", "networkId": "string", "time": "date"},
                 "isMetricsData": False,
                 "isMetricsExtractedData": True,
                 "tips": {},
-                "units": {},
+                "units": {"count": None, "networkId": None, "time": None},
             }
 
     def test_order_by_aggregate_top_events_asc(self):
@@ -1902,8 +2061,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metricsEnhanced",
                 "field": ["networkId", "count()"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": "count()",
                 "interval": "1d",
@@ -1927,13 +2086,14 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         assert data2["data"][0][1][0]["count"] == 10
         for datum in response.data.values():
             assert datum["meta"] == {
+                "dataScanned": "full",
                 "dataset": "metricsEnhanced",
                 "datasetReason": "unchanged",
-                "fields": {},
+                "fields": {"count": "integer", "networkId": "string", "time": "date"},
                 "isMetricsData": False,
                 "isMetricsExtractedData": True,
                 "tips": {},
-                "units": {},
+                "units": {"count": None, "networkId": None, "time": None},
             }
 
     def test_order_by_aggregate_top_events_graph_different_aggregate(self):
@@ -1944,8 +2104,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metricsEnhanced",
                 "field": ["networkId", "count()"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": "count()",
                 "interval": "1d",
@@ -1969,13 +2129,22 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         assert data2["data"][0][1][0]["count"] == 200
         for datum in response.data.values():
             assert datum["meta"] == {
+                "dataScanned": "full",
                 "dataset": "metricsEnhanced",
                 "datasetReason": "unchanged",
-                "fields": {},
+                "fields": {
+                    "networkId": "string",
+                    "p95_transaction_duration": "duration",
+                    "time": "date",
+                },
                 "isMetricsData": False,
                 "isMetricsExtractedData": True,
                 "tips": {},
-                "units": {},
+                "units": {
+                    "networkId": None,
+                    "p95_transaction_duration": "millisecond",
+                    "time": None,
+                },
             }
 
     def test_cannot_order_by_tag(self):
@@ -1986,8 +2155,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metrics",
                 "field": ["networkId", "count()"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": "-networkId",
                 "interval": "1d",
@@ -2011,8 +2180,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
             data={
                 "dataset": "metrics",
                 "field": ["networkId", "count()", "p95(transaction.duration)"],
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=5)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=5),
                 "onDemandType": "dynamic_query",
                 "orderby": ["count()", "p95(transaction.duration)"],
                 "interval": "1d",
@@ -2048,8 +2217,8 @@ class OrganizationEventsStatsMetricsEnhancedPerformanceEndpointTestWithOnDemandW
         response = self.do_request(
             data={
                 "project": self.project.id,
-                "start": iso_format(self.day_ago),
-                "end": iso_format(self.day_ago + timedelta(hours=2)),
+                "start": self.day_ago,
+                "end": self.day_ago + timedelta(hours=2),
                 "interval": "1h",
                 "orderby": ["-count()"],
                 "environment": "production",

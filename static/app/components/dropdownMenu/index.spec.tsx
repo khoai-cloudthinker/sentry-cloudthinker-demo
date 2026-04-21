@@ -1,6 +1,6 @@
 import {Fragment} from 'react';
 
-import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
+import {render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
 
 import {DropdownMenu} from 'sentry/components/dropdownMenu';
 
@@ -93,29 +93,41 @@ describe('DropdownMenu', function () {
 
     // Can be dismissed by clicking outside
     await userEvent.click(screen.getByRole('button', {name: 'Menu A'}));
-    expect(screen.getByRole('menuitemradio', {name: 'Item One'})).toBeInTheDocument();
-    await userEvent.click(document.body);
     expect(
-      screen.queryByRole('menuitemradio', {name: 'Item One'})
-    ).not.toBeInTheDocument();
+      await screen.findByRole('menuitemradio', {name: 'Item One'})
+    ).toBeInTheDocument();
+    await userEvent.click(document.body);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Item One'})
+      ).not.toBeInTheDocument();
+    });
 
     // Can be dismissed by pressing Escape
     await userEvent.click(screen.getByRole('button', {name: 'Menu A'}));
-    expect(screen.getByRole('menuitemradio', {name: 'Item One'})).toBeInTheDocument();
-    await userEvent.keyboard('{Escape}');
     expect(
-      screen.queryByRole('menuitemradio', {name: 'Item One'})
-    ).not.toBeInTheDocument();
+      await screen.findByRole('menuitemradio', {name: 'Item One'})
+    ).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Item One'})
+      ).not.toBeInTheDocument();
+    });
 
     // When menu A is open, clicking once on menu B's trigger button closes menu A and
     // then opens menu B
     await userEvent.click(screen.getByRole('button', {name: 'Menu A'}));
     expect(screen.getByRole('menuitemradio', {name: 'Item One'})).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', {name: 'Menu B'}));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('menuitemradio', {name: 'Item One'})
+      ).not.toBeInTheDocument();
+    });
     expect(
-      screen.queryByRole('menuitemradio', {name: 'Item One'})
-    ).not.toBeInTheDocument();
-    expect(screen.getByRole('menuitemradio', {name: 'Item Two'})).toBeInTheDocument();
+      await screen.findByRole('menuitemradio', {name: 'Item Two'})
+    ).toBeInTheDocument();
   });
 
   it('renders submenus', async function () {
@@ -147,14 +159,13 @@ describe('DropdownMenu', function () {
 
     await userEvent.click(screen.getByRole('button', {name: 'Menu'}));
 
-    // Sub item won't be visible until we hover over it's parent
+    // Sub item won't be visible until we hover over its parent
     expect(
       screen.queryByRole('menuitemradio', {name: 'Sub Item'})
     ).not.toBeInTheDocument();
 
     const parentItem = screen.getByRole('menuitemradio', {name: 'Item'});
 
-    expect(parentItem).toHaveAttribute('aria-haspopup', 'true');
     expect(parentItem).toHaveAttribute('aria-expanded', 'false');
 
     await userEvent.hover(parentItem);
@@ -203,5 +214,182 @@ describe('DropdownMenu', function () {
       'aria-expanded',
       'false'
     );
+  });
+
+  it('renders disabled', async function () {
+    const onAction = jest.fn();
+
+    render(
+      <DropdownMenu
+        isDisabled
+        items={[
+          {
+            key: 'item1',
+            label: 'Item',
+            isSubmenu: true,
+            children: [
+              {
+                key: 'subitem',
+                label: 'Sub Item',
+                onAction,
+              },
+            ],
+          },
+          {
+            key: 'item2',
+            label: 'Item Two',
+          },
+        ]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await userEvent.click(screen.getByRole('button', {name: 'Menu'}));
+
+    // Items should not appear
+    expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument();
+  });
+
+  it('closes after clicking link', async function () {
+    render(
+      <DropdownMenu
+        items={[{key: 'item1', label: 'Item One', to: '/test'}]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await userEvent.click(screen.getByRole('button', {name: 'Menu'}));
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Item One'}));
+    await waitFor(() => {
+      expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument();
+    });
+  });
+
+  it('closes after clicking external link', async function () {
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    render(
+      <DropdownMenu
+        items={[{key: 'item1', label: 'Item One', externalHref: 'https://example.com'}]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await userEvent.click(screen.getByRole('button', {name: 'Menu'}));
+    await userEvent.click(screen.getByRole('menuitemradio', {name: 'Item One'}));
+    await waitFor(() => {
+      expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument();
+    });
+
+    // JSDOM throws an error on navigation to random urls
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('navigates to link on enter', async function () {
+    const onAction = jest.fn();
+    const {router} = render(
+      <DropdownMenu
+        items={[
+          {key: 'item1', label: 'Item One', to: '/test'},
+          {key: 'item2', label: 'Item Two', to: '/test2', onAction},
+        ]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await userEvent.click(screen.getByRole('button', {name: 'Menu'}));
+    await userEvent.keyboard('{ArrowDown}');
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(router.location.pathname).toBe('/test2');
+    });
+    expect(onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('navigates to link on meta key', async function () {
+    const onAction = jest.fn();
+    const user = userEvent.setup();
+
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    render(
+      <DropdownMenu
+        items={[
+          {key: 'item1', label: 'Item One', to: '/test'},
+          {key: 'item2', label: 'Item Two', to: '/test2', onAction},
+        ]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await user.click(screen.getByRole('button', {name: 'Menu'}));
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('[MetaLeft>]'); // Press meta key without releasing
+    await user.keyboard('{Enter}');
+    await user.keyboard('[/MetaLeft]'); // Release meta key
+
+    expect(onAction).toHaveBeenCalledTimes(1);
+    // JSDOM throws an error on navigation to random urls
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    errorSpy.mockRestore();
+  });
+
+  it('navigates to external link enter', async function () {
+    const onAction = jest.fn();
+    const user = userEvent.setup();
+
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    render(
+      <DropdownMenu
+        items={[
+          {key: 'item1', label: 'Item One', externalHref: 'https://example.com/foo'},
+          {
+            key: 'item2',
+            label: 'Item Two',
+            externalHref: 'https://example.com/bar',
+            onAction,
+          },
+        ]}
+        triggerLabel="Menu"
+      />
+    );
+
+    await user.click(screen.getByRole('button', {name: 'Menu'}));
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('{Enter}');
+
+    expect(onAction).toHaveBeenCalledTimes(1);
+    // JSDOM throws an error on navigation
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('should allow opening of a nearby menu', async function () {
+    // render two menus
+    render(
+      <Fragment>
+        <DropdownMenu items={[{key: 'item1', label: 'Item One'}]} triggerLabel="Menu A" />
+        <DropdownMenu items={[{key: 'item2', label: 'Item Two'}]} triggerLabel="Menu B" />
+      </Fragment>
+    );
+
+    // Open menu A
+    await userEvent.click(screen.getByRole('button', {name: 'Menu A'}));
+
+    // Open menu B
+    await userEvent.click(screen.getByRole('button', {name: 'Menu B'}));
+
+    // Menu B should be open
+    const menuB = await screen.findByRole('menuitemradio', {name: 'Item Two'});
+    expect(menuB).toBeInTheDocument();
+    await waitFor(() => {
+      expect(menuB).toHaveFocus();
+    });
+
+    // Menu A should be closed
+    expect(
+      screen.queryByRole('menuitemradio', {name: 'Item One'})
+    ).not.toBeInTheDocument();
   });
 });

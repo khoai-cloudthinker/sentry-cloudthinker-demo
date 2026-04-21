@@ -9,7 +9,6 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
     ScheduleType,
 )
 from sentry.testutils.cases import AcceptanceTestCase
@@ -20,8 +19,7 @@ from sentry.testutils.silo import no_silo_test
 class OrganizationMontorsTest(AcceptanceTestCase):
     def setUp(self):
         super().setUp()
-        self.features = ["organizations:issue-platform"]
-        self.path = f"/organizations/{self.organization.slug}/crons/"
+        self.path = f"/organizations/{self.organization.slug}/insights/crons/"
         self.team = self.create_team(organization=self.organization, name="Mariachi Band")
 
         self.project = self.create_project(
@@ -38,6 +36,7 @@ class OrganizationMontorsTest(AcceptanceTestCase):
         self.browser.get(self.path)
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
         self.browser.click_when_visible("[aria-label='Create php Monitor']")
+
         self.browser.click_when_visible(xpath="//li[@role='tab']//*[text()='Manual']")
 
         self.browser.wait_until('[name="name"]')
@@ -80,7 +79,6 @@ class OrganizationMontorsTest(AcceptanceTestCase):
         monitor = Monitor.objects.create(
             organization_id=self.organization.id,
             project_id=self.project.id,
-            type=MonitorType.CRON_JOB,
             name="My Monitor",
             config={
                 "schedule": "0 0 * * *",
@@ -113,14 +111,12 @@ class OrganizationMontorsTest(AcceptanceTestCase):
         self.browser.get(self.path)
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
         self.browser.wait_until(xpath="//a//*[text()='My Monitor']")
-
-        assert self.browser.element_exists_by_test_id("monitor-checkin-tick")
+        self.browser.wait_until('[data-test-id="monitor-checkin-tick"]')
 
     def test_edit_monitor(self):
         Monitor.objects.create(
             organization_id=self.organization.id,
             project_id=self.project.id,
-            type=MonitorType.CRON_JOB,
             name="My Monitor",
             config={
                 "schedule": "0 0 * * *",
@@ -133,7 +129,7 @@ class OrganizationMontorsTest(AcceptanceTestCase):
         self.browser.get(self.path)
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
         self.browser.click_when_visible(xpath="//a//*[text()='My Monitor']")
-        self.browser.click_when_visible('a[aria-label="Edit"]')
+        self.browser.click_when_visible('a[aria-label="Edit Monitor"]')
         self.browser.wait_until_not('[data-test-id="loading-indicator"]')
 
         name_input = self.browser.find_element_by_name("name")

@@ -5,29 +5,34 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any
 
 from django import forms
-from django.http import HttpResponse
+from django.http.request import HttpRequest
+from django.http.response import HttpResponseBase
 from django.utils.translation import gettext_lazy as _
-from rest_framework.request import Request
 from rest_framework.serializers import ValidationError
 
+from sentry.constants import ObjectStatus
 from sentry.integrations.base import (
     FeatureDescription,
+    IntegrationData,
     IntegrationFeatures,
     IntegrationInstallation,
     IntegrationMetadata,
     IntegrationProvider,
 )
-from sentry.models.integrations.integration import Integration
-from sentry.models.integrations.organization_integration import OrganizationIntegration
-from sentry.pipeline import PipelineView
-from sentry.services.hybrid_cloud.organization import RpcOrganizationSummary
+from sentry.integrations.models.integration import Integration
+from sentry.integrations.models.organization_integration import OrganizationIntegration
+from sentry.integrations.on_call.metrics import OnCallIntegrationsHaltReason, OnCallInteractionType
+from sentry.integrations.opsgenie.metrics import record_event
+from sentry.integrations.opsgenie.tasks import migrate_opsgenie_plugin
+from sentry.integrations.pipeline_types import IntegrationPipelineT, IntegrationPipelineViewT
+from sentry.integrations.types import IntegrationProviderSlug
+from sentry.organizations.services.organization.model import RpcOrganization
 from sentry.shared_integrations.exceptions import (
     ApiError,
     ApiRateLimitedError,
     ApiUnauthorized,
     IntegrationError,
 )
-from sentry.tasks.integrations import migrate_opsgenie_plugin
 from sentry.web.helpers import render_to_response
 
 from .client import OpsgenieClient
@@ -98,8 +103,8 @@ class InstallationForm(forms.Form):
     )
 
 
-class InstallationConfigView(PipelineView):
-    def dispatch(self, request: Request, pipeline) -> HttpResponse:  # type: ignore[explicit-override, override]
+class InstallationConfigView(IntegrationPipelineViewT):
+    def dispatch(self, request: HttpRequest, pipeline: IntegrationPipelineT) -> HttpResponseBase:
         if request.method == "POST":
             form = InstallationForm(request.POST)
             if form.is_valid():
@@ -119,7 +124,7 @@ class InstallationConfigView(PipelineView):
 
 
 class OpsgenieIntegration(IntegrationInstallation):
-    def get_keyring_client(self, keyid: str) -> OpsgenieClient:
+    def get_keyring_client(self, keyid: int | str) -> OpsgenieClient:
         org_integration = self.org_integration
         assert org_integration, "OrganizationIntegration is required"
         team = get_team(team_id=keyid, org_integration=org_integration)
@@ -153,7 +158,7 @@ class OpsgenieIntegration(IntegrationInstallation):
         return fields
 
     def update_organization_config(self, data: MutableMapping[str, Any]) -> None:
-        from sentry.services.hybrid_cloud.integration import integration_service
+        from sentry.integrations.services.integration import integration_service
 
         # add the integration ID to a newly added row
         if not self.org_integration:
@@ -169,7 +174,7 @@ class OpsgenieIntegration(IntegrationInstallation):
         }
 
         integration = integration_service.get_integration(
-            organization_integration_id=self.org_integration.id
+            organization_integration_id=self.org_integration.id, status=ObjectStatus.ACTIVE
         )
         if not integration:
             raise IntegrationError("Integration does not exist")
@@ -180,40 +185,40 @@ class OpsgenieIntegration(IntegrationInstallation):
             team["id"] = str(self.org_integration.id) + "-" + team["team"]
 
         invalid_keys = []
-        for team in teams:
-            # skip if team, key pair already exist in config
-            if (team["team"], team["integration_key"]) in existing_team_key_pairs:
-                continue
+        with record_event(OnCallInteractionType.VERIFY_KEYS).capture() as lifecycle:
+            for team in teams:
+                # skip if team, key pair already exist in config
+                if (team["team"], team["integration_key"]) in existing_team_key_pairs:
+                    continue
 
-            integration_key = team["integration_key"]
+                integration_key = team["integration_key"]
 
-            # validate integration keys
-            client = OpsgenieClient(
-                integration=integration,
-                integration_key=integration_key,
-            )
-            # call an API to test the integration key
-            try:
-                client.get_alerts()
-            except ApiError as e:
-                logger.info(
-                    "opsgenie.authorization_error",
-                    extra={"error": str(e), "status_code": e.code},
+                # validate integration keys
+                client = OpsgenieClient(
+                    integration=integration,
+                    integration_key=integration_key,
                 )
-                if e.code == 429:
-                    raise ApiRateLimitedError(
-                        "Too many requests. Please try updating one team/key at a time."
-                    )
-                elif e.code == 401:
-                    invalid_keys.append(integration_key)
-                    pass
-                elif e.json and e.json.get("message"):
-                    raise ApiError(e.json["message"])
-                else:
-                    raise
+                # call an API to test the integration key
+                try:
+                    client.get_alerts()
+                except ApiError as e:
+                    if e.code == 429:
+                        raise ApiRateLimitedError(
+                            "Too many requests. Please try updating one team/key at a time."
+                        )
+                    elif e.code == 401:
+                        invalid_keys.append(integration_key)
+                    elif e.json and e.json.get("message"):
+                        raise ApiError(e.json["message"])
+                    else:
+                        raise
 
-        if invalid_keys:
-            raise ApiUnauthorized(f"Invalid integration key: {str(invalid_keys)}")
+            if invalid_keys:
+                lifecycle.record_halt(
+                    OnCallIntegrationsHaltReason.INVALID_KEY,
+                    extra={"invalid_keys": invalid_keys, "integration_id": integration.id},
+                )
+                raise ApiUnauthorized(f"Invalid integration key: {str(invalid_keys)}")
 
         return super().update_organization_config(data)
 
@@ -227,16 +232,21 @@ class OpsgenieIntegration(IntegrationInstallation):
 
 
 class OpsgenieIntegrationProvider(IntegrationProvider):
-    key = "opsgenie"
+    key = IntegrationProviderSlug.OPSGENIE.value
     name = "Opsgenie"
     metadata = metadata
     integration_cls = OpsgenieIntegration
-    features = frozenset([IntegrationFeatures.INCIDENT_MANAGEMENT, IntegrationFeatures.ALERT_RULE])
+    features = frozenset(
+        [
+            IntegrationFeatures.ENTERPRISE_INCIDENT_MANAGEMENT,
+            IntegrationFeatures.ENTERPRISE_ALERT_RULE,
+        ]
+    )
 
-    def get_pipeline_views(self) -> Sequence[PipelineView]:
+    def get_pipeline_views(self) -> Sequence[IntegrationPipelineViewT]:
         return [InstallationConfigView()]
 
-    def build_integration(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
+    def build_integration(self, state: Mapping[str, Any]) -> IntegrationData:
         api_key = state["installation_data"]["api_key"]
         base_url = state["installation_data"]["base_url"]
         name = state["installation_data"]["provider"]
@@ -253,24 +263,26 @@ class OpsgenieIntegrationProvider(IntegrationProvider):
     def post_install(
         self,
         integration: Integration,
-        organization: RpcOrganizationSummary,
-        extra: Any | None = None,
+        organization: RpcOrganization,
+        *,
+        extra: dict[str, Any],
     ) -> None:
-        try:
-            org_integration = OrganizationIntegration.objects.get(
-                integration=integration, organization_id=organization.id
-            )
+        with record_event(OnCallInteractionType.POST_INSTALL).capture():
+            try:
+                org_integration = OrganizationIntegration.objects.get(
+                    integration=integration, organization_id=organization.id
+                )
 
-        except OrganizationIntegration.DoesNotExist:
-            logger.exception("The Opsgenie post_install step failed.")
-            return
+            except OrganizationIntegration.DoesNotExist:
+                logger.exception("The Opsgenie post_install step failed.")
+                return
 
-        key = integration.metadata["api_key"]
-        team_table = []
-        if key:
-            team_name = "my-first-key"
-            team_id = f"{org_integration.id}-{team_name}"
-            team_table.append({"team": team_name, "id": team_id, "integration_key": key})
+            key = integration.metadata["api_key"]
+            team_table = []
+            if key:
+                team_name = "my-first-key"
+                team_id = f"{org_integration.id}-{team_name}"
+                team_table.append({"team": team_name, "id": team_id, "integration_key": key})
 
-        org_integration.config.update({"team_table": team_table})
-        org_integration.update(config=org_integration.config)
+            org_integration.config.update({"team_table": team_table})
+            org_integration.update(config=org_integration.config)

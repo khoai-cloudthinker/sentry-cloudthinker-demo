@@ -4,13 +4,13 @@ import color from 'color';
 import sortBy from 'lodash/sortBy';
 import startCase from 'lodash/startCase';
 
-import {LinkButton} from 'sentry/components/button';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import {DateTime} from 'sentry/components/dateTime';
 import List from 'sentry/components/list';
 import ListItem from 'sentry/components/list/listItem';
 import Text from 'sentry/components/text';
 import TimeSince from 'sentry/components/timeSince';
-import {Tooltip} from 'sentry/components/tooltip';
 import {
   IconCheckmark,
   IconFatal,
@@ -25,8 +25,8 @@ import type {
   StatuspageIncident,
   StatusPageIncidentUpdate,
   StatusPageServiceStatus,
-} from 'sentry/types';
-import marked from 'sentry/utils/marked';
+} from 'sentry/types/system';
+import {sanitizedMarked} from 'sentry/utils/marked/marked';
 import type {ColorOrAlias} from 'sentry/utils/theme';
 
 interface Props {
@@ -111,7 +111,7 @@ export function ServiceIncidentDetails({incident}: Props) {
                 })}
               </StatusDate>
             </UpdateHeading>
-            <Text dangerouslySetInnerHTML={{__html: marked(body)}} />
+            <Text dangerouslySetInnerHTML={{__html: sanitizedMarked(body)}} />
           </ListItem>
         ))}
       </UpdatesList>
@@ -181,6 +181,7 @@ type UpdateStatus = StatusPageIncidentUpdate['status'];
 
 const indicatorColor: Record<UpdateStatus, ColorOrAlias> = {
   investigating: 'red200',
+  identified: 'blue200',
   monitoring: 'yellow200',
   resolved: 'green200',
 };
@@ -206,7 +207,7 @@ const UpdateHeading = styled('div')<{status: UpdateStatus}>`
 
 const StatusTitle = styled('div')`
   color: ${p => p.theme.headingColor};
-  font-weight: bold;
+  font-weight: ${p => p.theme.fontWeightBold};
 `;
 
 const StatusDate = styled('div')`

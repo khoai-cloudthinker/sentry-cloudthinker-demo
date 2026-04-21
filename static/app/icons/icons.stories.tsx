@@ -2,12 +2,17 @@ import {Fragment, useState} from 'react';
 import styled from '@emotion/styled';
 import {PlatformIcon, platforms} from 'platformicons';
 
-import Input from 'sentry/components/input';
+import {Input} from 'sentry/components/core/input';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import {Sticky} from 'sentry/components/sticky';
-import JSXNode from 'sentry/components/stories/jsxNode';
-import {Tooltip} from 'sentry/components/tooltip';
 import * as Icons from 'sentry/icons';
+import {PluginIcon, type PluginIconProps} from 'sentry/plugins/components/pluginIcon';
+import * as Storybook from 'sentry/stories';
 import {space} from 'sentry/styles/space';
+import {
+  IdentityIcon,
+  type IdentityIconProps,
+} from 'sentry/views/settings/components/identityIcon';
 
 type TIcon = {
   id: string;
@@ -89,13 +94,33 @@ const SECTIONS: TSection[] = [
         groups: ['product'],
         keywords: ['experiment', 'test'],
         name: 'Lab',
-        defaultProps: {},
+        additionalProps: ['isSolid'],
+        defaultProps: {
+          isSolid: false,
+        },
+      },
+      {
+        id: 'lab-isSolid',
+        groups: ['product'],
+        keywords: ['experiment', 'test'],
+        name: 'Lab',
+        additionalProps: ['isSolid'],
+        defaultProps: {
+          isSolid: true,
+        },
       },
       {
         id: 'broadcast',
         groups: ['product'],
         keywords: ['stream'],
         name: 'Broadcast',
+        defaultProps: {},
+      },
+      {
+        id: 'wifi',
+        groups: ['product'],
+        keywords: ['internet'],
+        name: 'Wifi',
         defaultProps: {},
       },
       {
@@ -139,6 +164,27 @@ const SECTIONS: TSection[] = [
         keywords: ['cron', 'monitors', 'clock', 'cycle'],
         name: 'Timer',
         defaultProps: {},
+      },
+      {
+        id: 'seer',
+        groups: ['product', 'seer'],
+        keywords: ['seer', 'ai', 'eye'],
+        name: 'Seer',
+        defaultProps: {},
+      },
+      {
+        id: 'seer-waiting',
+        groups: ['product', 'seer'],
+        keywords: ['seer', 'ai', 'eye'],
+        name: 'Seer',
+        defaultProps: {variant: 'waiting'},
+      },
+      {
+        id: 'seer-loading',
+        groups: ['product', 'seer'],
+        keywords: ['seer', 'ai', 'eye'],
+        name: 'Seer',
+        defaultProps: {variant: 'loading'},
       },
     ],
   },
@@ -264,12 +310,14 @@ const SECTIONS: TSection[] = [
           'expand',
           'collapse',
           'arrow',
+          'double',
         ],
-        additionalProps: ['isCircled', 'direction'],
+        additionalProps: ['isCircled', 'direction', 'isDouble'],
         name: 'Chevron',
         defaultProps: {
           isCircled: false,
           direction: 'left',
+          isDouble: false,
         },
       },
       {
@@ -325,6 +373,38 @@ const SECTIONS: TSection[] = [
         name: 'Chevron',
         defaultProps: {
           isCircled: true,
+          direction: 'down',
+        },
+      },
+      {
+        id: 'chevron-isDouble-direction-left',
+        name: 'Chevron',
+        defaultProps: {
+          isDouble: true,
+          direction: 'left',
+        },
+      },
+      {
+        id: 'chevron-isDouble-direction-right',
+        name: 'Chevron',
+        defaultProps: {
+          isDouble: true,
+          direction: 'right',
+        },
+      },
+      {
+        id: 'chevron-isDouble-direction-up',
+        name: 'Chevron',
+        defaultProps: {
+          isDouble: true,
+          direction: 'up',
+        },
+      },
+      {
+        id: 'chevron-isDouble-direction-down',
+        name: 'Chevron',
+        defaultProps: {
+          isDouble: true,
           direction: 'down',
         },
       },
@@ -400,17 +480,17 @@ const SECTIONS: TSection[] = [
         id: 'lock',
         groups: ['action', 'status'],
         keywords: ['secure'],
-        additionalProps: ['isSolid'],
+        additionalProps: ['locked'],
         name: 'Lock',
         defaultProps: {
-          isSolid: false,
+          locked: false,
         },
       },
       {
-        id: 'lock-isSolid',
+        id: 'lock-locked',
         name: 'Lock',
         defaultProps: {
-          isSolid: true,
+          locked: true,
         },
       },
       {
@@ -498,13 +578,6 @@ const SECTIONS: TSection[] = [
         defaultProps: {},
       },
       {
-        id: 'frozen',
-        groups: ['status'],
-        keywords: ['frame', 'mobile'],
-        name: 'Frozen',
-        defaultProps: {},
-      },
-      {
         id: 'slow',
         groups: ['status'],
         keywords: ['frame', 'mobile'],
@@ -584,6 +657,13 @@ const SECTIONS: TSection[] = [
         defaultProps: {
           isCircled: true,
         },
+      },
+      {
+        id: 'divide',
+        groups: ['action'],
+        keywords: ['divided', 'math'],
+        name: 'Divide',
+        defaultProps: {},
       },
       {
         id: 'upload',
@@ -716,7 +796,7 @@ const SECTIONS: TSection[] = [
       {
         id: 'previous',
         groups: ['action'],
-        keywords: ['video', 'audio', 'back', 'return', 'rewind'],
+        keywords: ['video', 'audio', 'back', 'rewind'],
         name: 'Previous',
         defaultProps: {},
       },
@@ -892,13 +972,6 @@ const SECTIONS: TSection[] = [
         },
       },
       {
-        id: 'toggle',
-        groups: ['action'],
-        keywords: ['switch', 'form', 'disable', 'enable'],
-        name: 'Toggle',
-        defaultProps: {},
-      },
-      {
         id: 'fix',
         groups: ['action'],
         keywords: ['wrench', 'resolve'],
@@ -1011,11 +1084,45 @@ const SECTIONS: TSection[] = [
         name: 'Zoom',
         defaultProps: {isZoomIn: true},
       },
+      {
+        id: 'focus',
+        keywords: ['foreground'],
+        name: 'Focus',
+        defaultProps: {isFocused: true},
+      },
+      {
+        id: 'blur',
+        keywords: ['background'],
+        name: 'Focus',
+        defaultProps: {isFocused: false},
+      },
+      {
+        id: 'tap',
+        keywords: ['finger', 'hand', 'cursor'],
+        name: 'Tap',
+        defaultProps: {},
+      },
+      {
+        id: 'thumb',
+        keywords: ['feedback', 'good'],
+        additionalProps: ['direction'],
+        name: 'Thumb',
+        defaultProps: {},
+      },
+      {
+        id: 'thumb',
+        keywords: ['feedback', 'bad', 'poor'],
+        additionalProps: ['direction'],
+        name: 'Thumb',
+        defaultProps: {
+          direction: ['down'],
+        },
+      },
     ],
   },
   {
     id: 'chart',
-    label: 'Chart',
+    label: 'Visualizations',
     icons: [
       {
         id: 'graph-type-line',
@@ -1049,6 +1156,13 @@ const SECTIONS: TSection[] = [
         },
       },
       {
+        id: 'graph-type-scatter',
+        name: 'Graph',
+        defaultProps: {
+          type: 'scatter',
+        },
+      },
+      {
         id: 'stack',
         groups: ['chart'],
         keywords: ['group', 'combine', 'view'],
@@ -1074,19 +1188,29 @@ const SECTIONS: TSection[] = [
         name: 'Profiling',
         defaultProps: {},
       },
+      {
+        id: 'table',
+        name: 'Table',
+        defaultProps: {},
+      },
+      {
+        id: 'grid',
+        name: 'Grid',
+        keywords: ['squares', 'layout'],
+        defaultProps: {},
+      },
+      {
+        id: 'globe',
+        name: 'Globe',
+        keywords: ['map', 'international'],
+        defaultProps: {},
+      },
     ],
   },
   {
     id: 'device',
     label: 'Device',
     icons: [
-      {
-        id: 'return',
-        groups: ['device'],
-        keywords: ['enter'],
-        name: 'Return',
-        defaultProps: {},
-      },
       {
         id: 'file',
         groups: ['device'],
@@ -1179,17 +1303,17 @@ const SECTIONS: TSection[] = [
         defaultProps: {},
       },
       {
-        id: 'option',
-        groups: ['device'],
-        keywords: [''],
-        name: 'Option',
-        defaultProps: {},
-      },
-      {
         id: 'fileBroken',
         groups: ['device'],
         keywords: ['file', 'missing', 'error'],
         name: 'FileBroken',
+        defaultProps: {},
+      },
+      {
+        id: 'image',
+        groups: ['device'],
+        keywords: ['image', 'photo', 'screenshot'],
+        name: 'Image',
         defaultProps: {},
       },
     ],
@@ -1200,9 +1324,11 @@ export default function IconsStories() {
   const [searchTerm, setSearchTerm] = useState('');
 
   const definedWithPrefix = new Set<string>();
+
   SECTIONS.forEach(section =>
     section.icons.forEach(icon => definedWithPrefix.add(`Icon${icon.name}`))
   );
+
   const unclassifiedSection = {
     id: 'other',
     label: 'Unclassified',
@@ -1242,6 +1368,8 @@ export default function IconsStories() {
         <Section key={section.id} section={section} />
       ))}
 
+      <PluginIconsSection searchTerm={searchTerm} />
+      <IdentityIconsSection searchTerm={searchTerm} />
       <PlatformIconsSection searchTerm={searchTerm} />
     </Fragment>
   );
@@ -1261,7 +1389,15 @@ function Section({section}: {section: TSection}) {
       <Grid style={{gridTemplateColumns: 'repeat(4, 1fr)'}}>
         {section.icons.map(icon => {
           const name = icon.name.startsWith('Icon') ? icon.name : `Icon${icon.name}`;
+          // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
           const Component = Icons[name];
+
+          if (!Component) {
+            // The definition is not type safe, so lets log the icon instead of throwing an error
+            // eslint-disable-next-line no-console
+            console.log('Missing icon', name);
+            return null;
+          }
 
           const props = {color: 'gray500', size: 'sm', ...icon.defaultProps};
           return (
@@ -1269,7 +1405,7 @@ function Section({section}: {section: TSection}) {
               key={icon.id}
               isHoverable
               overlayStyle={{maxWidth: 440}}
-              title={<JSXNode name={name} props={props} />}
+              title={<Storybook.JSXNode name={name} props={props} />}
             >
               <Cell>
                 <Component {...props} />
@@ -1305,12 +1441,165 @@ function PlatformIconsSection({searchTerm}: {searchTerm: string}) {
             overlayStyle={{maxWidth: 440}}
             title={
               <Fragment>
-                <JSXNode name="PlatformIcon" props={{platform}} />
+                <Storybook.JSXNode name="PlatformIcon" props={{platform}} />
               </Fragment>
             }
           >
             <Cell>
               <PlatformIcon platform={platform} /> {platform}
+            </Cell>
+          </Tooltip>
+        ))}
+      </Grid>
+    </section>
+  );
+}
+
+const PLUGIN_ICON_KEYS: Array<PluginIconProps['pluginId']> = [
+  'placeholder',
+  'sentry',
+  'browsers',
+  'device',
+  'interface_types',
+  'os',
+  'urls',
+  'webhooks',
+  'amazon-sqs',
+  'aws_lambda',
+  'asana',
+  'bitbucket',
+  'bitbucket_pipelines',
+  'bitbucket_server',
+  'discord',
+  'github',
+  'github_enterprise',
+  'gitlab',
+  'heroku',
+  'jira',
+  'jira_server',
+  'jumpcloud',
+  'msteams',
+  'opsgenie',
+  'pagerduty',
+  'pivotal',
+  'pushover',
+  'redmine',
+  'segment',
+  'slack',
+  'trello',
+  'twilio',
+  'visualstudio',
+  'vsts',
+  'vercel',
+  'victorops',
+];
+
+const PLUGIN_ICONS = PLUGIN_ICON_KEYS.map(key => ({
+  id: key,
+  name: key,
+  keywords: [key],
+  icons: [{id: key, name: key}],
+}));
+
+function PluginIconsSection({searchTerm}: {searchTerm: string}) {
+  const filteredPlatforms = PLUGIN_ICONS.filter(icon => icon.name.includes(searchTerm));
+
+  return (
+    <section>
+      <SectionHeader>PluginIcons</SectionHeader>
+      <p>
+        <code>{"import {PluginIcon} from 'sentry/plugins/components/pluginIcon';"}</code>
+      </p>
+      <Grid
+        style={{
+          gridAutoFlow: 'column',
+          gridTemplateRows: `repeat(${Math.ceil(filteredPlatforms.length / 4)}, 1fr)`,
+        }}
+      >
+        {filteredPlatforms.map(platform => (
+          <Tooltip
+            key={platform.id}
+            isHoverable
+            overlayStyle={{maxWidth: 440}}
+            title={
+              <Fragment>
+                <Storybook.JSXNode name="PluginIcon" props={{pluginId: platform.id}} />
+              </Fragment>
+            }
+          >
+            <Cell>
+              <PluginIcon pluginId={platform.id} /> {platform.name}
+            </Cell>
+          </Tooltip>
+        ))}
+      </Grid>
+    </section>
+  );
+}
+
+const IDENTITY_ICON_KEYS: Array<IdentityIconProps['providerId']> = [
+  'placeholder',
+  'active-directory',
+  'asana',
+  'auth0',
+  'bitbucket',
+  'bitbucket_server',
+  'github',
+  'github_enterprise',
+  'gitlab',
+  'google',
+  'jira_server',
+  'jumpcloud',
+  'msteams',
+  'okta',
+  'onelogin',
+  'rippling',
+  'saml2',
+  'slack',
+  'visualstudio',
+  'vsts',
+];
+
+const IDENTITY_ICONS = IDENTITY_ICON_KEYS.map(key => ({
+  id: key,
+  name: key,
+  keywords: [key],
+  icons: [{id: key, name: key}],
+}));
+
+function IdentityIconsSection({searchTerm}: {searchTerm: string}) {
+  const filteredPlatforms = IDENTITY_ICONS.filter(icon => icon.name.includes(searchTerm));
+
+  return (
+    <section>
+      <SectionHeader>IdentityIcons</SectionHeader>
+      <p>
+        <code>
+          {"import {IdentityIcon} from 'sentry/views/settings/components/identityIcon';"}
+        </code>
+      </p>
+      <Grid
+        style={{
+          gridAutoFlow: 'column',
+          gridTemplateRows: `repeat(${Math.ceil(filteredPlatforms.length / 4)}, 1fr)`,
+        }}
+      >
+        {filteredPlatforms.map(platform => (
+          <Tooltip
+            key={platform.id}
+            isHoverable
+            overlayStyle={{maxWidth: 440}}
+            title={
+              <Fragment>
+                <Storybook.JSXNode
+                  name="IdentityIcon"
+                  props={{providerId: platform.id}}
+                />
+              </Fragment>
+            }
+          >
+            <Cell>
+              <IdentityIcon providerId={platform.id} /> {platform.name}
             </Cell>
           </Tooltip>
         ))}
@@ -1327,8 +1616,10 @@ const StyledSticky = styled(Sticky)`
   }
 `;
 
+// Large scroll margin top due to sticky header
 const SectionHeader = styled('h5')`
   margin-block: ${space(2)};
+  scroll-margin-top: 96px;
 `;
 
 const Grid = styled('div')`

@@ -2,7 +2,6 @@ import uuid
 from datetime import UTC, datetime
 from unittest import mock
 from unittest.mock import patch
-from urllib.parse import parse_qs
 
 import orjson
 import responses
@@ -11,30 +10,30 @@ import sentry
 from sentry.constants import ObjectStatus
 from sentry.digests.backends.redis import RedisBackend
 from sentry.digests.notifications import event_to_record
+from sentry.integrations.models.external_actor import ExternalActor
+from sentry.integrations.models.organization_integration import OrganizationIntegration
 from sentry.integrations.slack.message_builder.issues import get_tags
+from sentry.integrations.types import ExternalProviders
 from sentry.issues.grouptype import MonitorIncidentType
 from sentry.issues.issue_occurrence import IssueEvidence, IssueOccurrence
-from sentry.models.identity import Identity, IdentityStatus
-from sentry.models.integrations.external_actor import ExternalActor
-from sentry.models.integrations.organization_integration import OrganizationIntegration
-from sentry.models.notificationsettingoption import NotificationSettingOption
-from sentry.models.notificationsettingprovider import NotificationSettingProvider
+from sentry.issues.ownership.grammar import Matcher, Owner
+from sentry.issues.ownership.grammar import Rule as GrammarRule
+from sentry.issues.ownership.grammar import dump_schema
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.rule import Rule
+from sentry.notifications.models.notificationsettingoption import NotificationSettingOption
+from sentry.notifications.models.notificationsettingprovider import NotificationSettingProvider
 from sentry.notifications.notifications.rules import AlertRuleNotification
 from sentry.notifications.types import ActionTargetType, FallthroughChoiceType, FineTuningAPIKey
-from sentry.ownership.grammar import Matcher, Owner
-from sentry.ownership.grammar import Rule as GrammarRule
-from sentry.ownership.grammar import dump_schema
 from sentry.plugins.base import Notification
 from sentry.silo.base import SiloMode
 from sentry.tasks.digests import deliver_digest
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest
+from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.helpers.notifications import TEST_ISSUE_OCCURRENCE, TEST_PERF_ISSUE_OCCURRENCE
-from sentry.testutils.helpers.slack import get_blocks_and_fallback_text
 from sentry.testutils.silo import assume_test_silo_mode
 from sentry.testutils.skips import requires_snuba
-from sentry.types.integrations import ExternalProviders
+from sentry.users.models.identity import Identity, IdentityStatus
 
 pytestmark = [requires_snuba]
 
@@ -42,8 +41,8 @@ pytestmark = [requires_snuba]
 old_get_tags = get_tags
 
 
-def fake_get_tags(group, event_for_tags, tags):
-    return old_get_tags(group, event_for_tags, None)
+def fake_get_tags(event_for_tags, tags):
+    return old_get_tags(event_for_tags, None)
 
 
 class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, PerformanceIssueTestCase):
@@ -63,7 +62,6 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
             },
         )
 
-    @responses.activate
     def test_issue_alert_user_block(self):
         """
         Test that issues alert are sent to a Slack user with the proper payload when block kit is
@@ -83,17 +81,20 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         assert (
             fallback_text
             == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{self.rule.id}/details/|ja rule>"
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
-        assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={self.rule.id}&alert_type=issue|*Hello world*>"
-        )
+        emoji = "red_circle"
+        url = f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={self.rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[4]["elements"][0]["text"]
             == f"{event.project.slug} | <http://testserver/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"
@@ -120,13 +121,14 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         assert (
             fallback_text
             == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{self.rule.id}/details/|ja rule>"
         )
         assert blocks[0]["text"]["text"] == fallback_text
-        self.assert_performance_issue_blocks(
+        self.assert_performance_issue_blocks_with_culprit_blocks(
             blocks,
             event.organization,
             event.project.slug,
@@ -172,15 +174,15 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         assert (
             fallback_text
             == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{self.rule.id}/details/|ja rule>"
         )
         assert len(blocks) == 5
 
-    @responses.activate
-    @mock.patch(
+    @patch(
         "sentry.eventstore.models.GroupEvent.occurrence",
         return_value=TEST_ISSUE_OCCURRENCE,
         new_callable=mock.PropertyMock,
@@ -201,7 +203,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         assert (
             fallback_text
             == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{self.rule.id}/details/|ja rule>"
@@ -218,7 +221,99 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
             issue_link_extra_params=f"&alert_rule_id={self.rule.id}&alert_type=issue",
         )
 
-    @responses.activate
+    @patch(
+        "sentry.eventstore.models.GroupEvent.occurrence",
+        return_value=TEST_ISSUE_OCCURRENCE,
+        new_callable=mock.PropertyMock,
+    )
+    @with_feature("organizations:workflow-engine-trigger-actions")
+    def test_generic_issue_alert_user_block_workflow_engine_dual_write(self, occurrence):
+        """
+        Tests that we build links correctly when dual writing
+        """
+        event = self.store_event(
+            data={"message": "Hellboy's world", "level": "error"}, project_id=self.project.id
+        )
+        group_event = event.for_group(event.groups[0])
+
+        # Create a rule with the legacy rule id being another rule
+        rule = self.create_project_rule(
+            project=self.project,
+            action_data=[{"legacy_rule_id": self.rule.id}],
+            name="ja rule",
+        )
+
+        notification = AlertRuleNotification(
+            Notification(event=group_event, rule=rule), ActionTargetType.MEMBER, self.user.id
+        )
+        with self.tasks():
+            notification.send()
+
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
+        # Assert we are using the legacy rule id
+        assert (
+            fallback_text
+            == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{self.rule.id}/details/|ja rule>"
+        )
+        assert blocks[0]["text"]["text"] == fallback_text
+
+        self.assert_generic_issue_blocks(
+            blocks,
+            group_event.organization,
+            event.project.slug,
+            event.group,
+            "issue_alert-slack",
+            alert_type="alerts",
+            issue_link_extra_params=f"&alert_rule_id={self.rule.id}&alert_type=issue",
+        )
+
+    @patch(
+        "sentry.eventstore.models.GroupEvent.occurrence",
+        return_value=TEST_ISSUE_OCCURRENCE,
+        new_callable=mock.PropertyMock,
+    )
+    @with_feature("organizations:workflow-engine-ui-links")
+    def test_generic_issue_alert_user_block_workflow_engine_ui_links(self, occurrence):
+        """
+        Tests that we build links correctly when dual writing
+        """
+        event = self.store_event(
+            data={"message": "Hellboy's world", "level": "error"}, project_id=self.project.id
+        )
+        group_event = event.for_group(event.groups[0])
+
+        rule = self.create_project_rule(
+            project=self.project,
+            action_data=[{"workflow_id": "1234567890"}],
+            name="ja rule",
+        )
+
+        notification = AlertRuleNotification(
+            Notification(event=group_event, rule=rule), ActionTargetType.MEMBER, self.user.id
+        )
+        with self.tasks():
+            notification.send()
+
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
+        # Assert we are using the workflow id and created a link to the workflow
+        assert (
+            fallback_text
+            == f"Alert triggered <http://testserver/organizations/{event.organization.id}/issues/automations/1234567890/|ja rule>"
+        )
+        assert blocks[0]["text"]["text"] == fallback_text
+
+        self.assert_generic_issue_blocks(
+            blocks,
+            group_event.organization,
+            event.project.slug,
+            event.group,
+            "issue_alert-slack",
+            alert_type="alerts",
+            issue_link_extra_params="&workflow_id=1234567890&alert_type=issue",
+        )
+
     def test_disabled_org_integration_for_user(self):
         with assume_test_silo_mode(SiloMode.CONTROL):
             OrganizationIntegration.objects.get(integration=self.integration).update(
@@ -236,9 +331,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        assert len(responses.calls) == 0
+        assert not self.mock_post.called
 
-    @responses.activate
     def test_issue_alert_issue_owners_block(self):
         """
         Test that issue alerts are sent to issue owners in Slack with the proper payload when block
@@ -273,7 +367,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         notification_uuid = notification.notification_uuid
         assert (
             fallback_text
@@ -281,16 +376,17 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
-        assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*Hello world*>"
-        )
+        emoji = "red_circle"
+        url = f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[4]["elements"][0]["text"]
             == f"{event.project.slug} | <http://testserver/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"
         )
 
-    @responses.activate
     def test_issue_alert_issue_owners_environment_block(self):
         """
         Test that issue alerts are sent to issue owners in Slack with the environment in the query
@@ -317,7 +413,7 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         )
         rule = self.create_project_rule(
             project=self.project,
-            action_match=[action_data],
+            action_data=[action_data],
             name="ja rule",
             environment_id=environment.id,
         )
@@ -333,7 +429,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             notification.send()
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
         notification_uuid = notification.notification_uuid
         assert (
             fallback_text
@@ -341,10 +438,12 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
-        assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&environment={environment.name}&alert_rule_id={rule.id}&alert_type=issue|*Hello world*>"
-        )
+        emoji = "red_circle"
+        url = f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&environment={environment.name}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[4]["elements"][0]["text"]
             == f"{event.project.slug} | {environment.name} | <http://testserver/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"
@@ -425,15 +524,13 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
 
         # check that only one was sent out - more would mean each user is being notified
         # rather than the team
-        assert len(responses.calls) == 1
+        assert self.mock_post.call_count == 1
 
         # check that the team got a notification
-        data = parse_qs(responses.calls[0].request.body)
-        assert data["channel"] == ["CXXXXXXX2"]
-        assert "blocks" in data
-        assert "text" in data
-        blocks = orjson.loads(data["blocks"][0])
-        fallback_text = data["text"][0]
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
+        channel = self.mock_post.call_args.kwargs["channel"]
+        assert channel == "CXXXXXXX2"
         notification_uuid = notification.notification_uuid
 
         assert (
@@ -442,13 +539,15 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
+        emoji = "red_circle"
+        url = f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
+        assert blocks[6]["elements"][0]["text"] == f"Suggested Assignees: #{self.team.slug}"
         assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*Hello world*>"
-        )
-        assert blocks[5]["elements"][0]["text"] == f"Suggested Assignees: #{self.team.slug}"
-        assert (
-            blocks[6]["elements"][0]["text"]
+            blocks[7]["elements"][0]["text"]
             == f"{event.project.slug} | <http://testserver/settings/{event.organization.slug}/teams/{self.team.slug}/notifications/?referrer=issue_alert-slack-team&notification_uuid={notification_uuid}|Notification Settings>"
         )
 
@@ -469,8 +568,10 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
                 status=ObjectStatus.DISABLED
             )
 
-        rule = GrammarRule(Matcher("path", "*"), [Owner("team", self.team.slug)])
-        ProjectOwnership.objects.create(project_id=self.project.id, schema=dump_schema([rule]))
+        grammar_rule = GrammarRule(Matcher("path", "*"), [Owner("team", self.team.slug)])
+        ProjectOwnership.objects.create(
+            project_id=self.project.id, schema=dump_schema([grammar_rule])
+        )
 
         event = self.store_event(
             data={
@@ -503,9 +604,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
             notification.send()
 
         # org integrationon disabled
-        assert len(responses.calls) == 0
+        assert self.mock_post.call_count == 0
 
-    @responses.activate
     @patch.object(sentry, "digests")
     def test_issue_alert_team_issue_owners_user_settings_off_digests(self, digests):
         """Test that issue alerts are sent to a team in Slack via an Issue Owners rule action
@@ -592,22 +692,26 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
 
         # check that only one was sent out - more would mean each user is being notified
         # rather than the team
-        assert len(responses.calls) == 1
 
         # check that the team got a notification
-        data = parse_qs(responses.calls[0].request.body)
-        assert data["channel"] == ["CXXXXXXX2"]
-        assert "blocks" in data
-        blocks = orjson.loads(data["blocks"][0])
-        assert "Hello world" in blocks[1]["text"]["text"]
-        title_link = blocks[1]["text"]["text"][13:][1:-1]
-        notification_uuid = self.get_notification_uuid(title_link)
+        assert self.mock_post.call_args.kwargs["channel"] == "CXXXXXXX2"
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
+        assert event.group
+        emoji = "red_circle"
+        url = f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[-2]["elements"][0]["text"]
             == f"{self.project.slug} | <http://testserver/settings/{self.organization.slug}/teams/{self.team.slug}/notifications/?referrer=issue_alert-slack-team&notification_uuid={notification_uuid}|Notification Settings>"
         )
 
-    @responses.activate
     def test_issue_alert_team_block(self):
         """Test that issue alerts are sent to a team in Slack when block kit is enabled."""
         # add a second organization
@@ -672,16 +776,16 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
 
         # check that only one was sent out - more would mean each user is being notified
         # rather than the team
-        assert len(responses.calls) == 1
+        assert self.mock_post.call_count == 1
 
         # check that the team got a notification
-        data = parse_qs(responses.calls[0].request.body)
-        assert data["channel"] == ["CXXXXXXX2"]
-        assert "blocks" in data
-        assert "text" in data
-        blocks = orjson.loads(data["blocks"][0])
-        fallback_text = data["text"][0]
-        notification_uuid = self.get_notification_uuid(blocks[1]["text"]["text"])
+        assert self.mock_post.call_args.kwargs["channel"] == "CXXXXXXX2"
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
+
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
 
         assert (
             fallback_text
@@ -689,16 +793,17 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
-        assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://example.com/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*Hello world*>"
-        )
+        emoji = "red_circle"
+        url = f"http://example.com/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[5]["elements"][0]["text"]
             == f"{event.project.slug} | <http://example.com/settings/{event.organization.slug}/teams/{self.team.slug}/notifications/?referrer=issue_alert-slack-team&notification_uuid={notification_uuid}|Notification Settings>"
         )
 
-    @responses.activate
     def test_issue_alert_team_new_project(self):
         """Test that issue alerts are sent to a team in Slack when the team has added a new project"""
 
@@ -761,22 +866,27 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
 
         # check that only one was sent out - more would mean each user is being notified
         # rather than the team
-        assert len(responses.calls) == 1
+        assert self.mock_post.call_count == 1
 
         # check that the team got a notification
-        data = parse_qs(responses.calls[0].request.body)
-        assert data["channel"] == ["CXXXXXXX2"]
-        assert "blocks" in data
-        blocks = orjson.loads(data["blocks"][0])
-        assert "Hello world" in blocks[1]["text"]["text"]
-        title_link = blocks[1]["text"]["text"][13:][1:-1]
-        notification_uuid = self.get_notification_uuid(title_link)
+
+        assert self.mock_post.call_args.kwargs["channel"] == "CXXXXXXX2"
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
+        assert event.group
+        emoji = "red_circle"
+        url = f"http://example.com/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[-2]["elements"][0]["text"]
             == f"{project2.slug} | <http://example.com/settings/{self.organization.slug}/teams/{self.team.slug}/notifications/?referrer=issue_alert-slack-team&notification_uuid={notification_uuid}|Notification Settings>"
         )
 
-    @responses.activate
     def test_not_issue_alert_team_removed_project(self):
         """Test that issue alerts are not sent to a team in Slack when the team has removed the project the issue belongs to"""
 
@@ -822,9 +932,8 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(notification, ActionTargetType.TEAM, self.team.id)
 
-        assert len(responses.calls) == 0
+        assert self.mock_post.call_count == 0
 
-    @responses.activate
     def test_issue_alert_team_fallback(self):
         """Test that issue alerts are sent to each member of a team in Slack."""
 
@@ -860,38 +969,52 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.options({"system.url-prefix": "http://example.com"}), self.tasks():
             self.adapter.notify(notification, ActionTargetType.TEAM, self.team.id)
 
-        assert len(responses.calls) == 2
+        assert self.mock_post.call_count == 2
 
         # check that self.user got a notification
-        call1 = parse_qs(responses.calls[0].request.body)
-        call2 = parse_qs(responses.calls[1].request.body)
+        call1 = self.mock_post.call_args_list[0].kwargs
+        call2 = self.mock_post.call_args_list[1].kwargs
 
         # don't assume a particular order
-        data = call1 if call1["channel"] == ["UXXXXXXX1"] else call2
-        data2 = call2 if call2["channel"] == ["UXXXXXXX2"] else call1
+        data = call1 if call1["channel"] == "UXXXXXXX1" else call2
+        data2 = call2 if call2["channel"] == "UXXXXXXX2" else call1
 
-        assert data["channel"] == ["UXXXXXXX1"]
-        assert "blocks" in data
-        blocks = orjson.loads(data["blocks"][0])
-        assert "Hello world" in blocks[1]["text"]["text"]
-        title_link = blocks[1]["text"]["text"]
-        notification_uuid = self.get_notification_uuid(title_link)
+        assert data["channel"] == "UXXXXXXX1"
+        blocks = orjson.loads(data["blocks"])
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
+        assert event.group
+        emoji = "red_circle"
+        url = f"http://example.com/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[-2]["elements"][0]["text"]
             == f"{self.project.slug} | <http://example.com/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"
         )
 
         # check that user2 got a notification as well
-        assert data2["channel"] == ["UXXXXXXX2"]
+        assert data2["channel"] == "UXXXXXXX2"
         assert "blocks" in data2
-        blocks = orjson.loads(data2["blocks"][0])
-        assert "Hello world" in blocks[1]["text"]["text"]
+        blocks = orjson.loads(data2["blocks"])
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
+        assert event.group
+        emoji = "red_circle"
+        url = f"http://example.com/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
+        text = "Hello world"
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+        assert blocks[1]["elements"][0]["elements"][-1]["url"] == url
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == text
         assert (
             blocks[-2]["elements"][0]["text"]
             == f"{self.project.slug} | <http://example.com/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"
         )
 
-    @responses.activate
     @patch.object(sentry, "digests")
     def test_digest_enabled_block(self, digests):
         """
@@ -915,18 +1038,24 @@ class SlackIssueAlertNotificationTest(SlackActivityNotificationTest, Performance
         with self.tasks():
             deliver_digest(key)
 
-        blocks, fallback_text = get_blocks_and_fallback_text()
-        notification_uuid = self.get_notification_uuid(blocks[1]["text"]["text"])
+        blocks = orjson.loads(self.mock_post.call_args.kwargs["blocks"])
+        fallback_text = self.mock_post.call_args.kwargs["text"]
+
+        notification_uuid = self.get_notification_uuid(
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+        )
         assert (
             fallback_text
             == f"Alert triggered <http://testserver/organizations/{event.organization.slug}/alerts/rules/{event.project.slug}/{rule.id}/details/|my rule>"
         )
         assert blocks[0]["text"]["text"] == fallback_text
         assert event.group
+        assert blocks[1]["elements"][0]["elements"][-1]["text"] == "Hello world"
         assert (
-            blocks[1]["text"]["text"]
-            == f":red_circle: <http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*Hello world*>"
+            blocks[1]["elements"][0]["elements"][-1]["url"]
+            == f"http://testserver/organizations/{event.organization.slug}/issues/{event.group.id}/?referrer=issue_alert-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue"
         )
+        assert blocks[1]["elements"][0]["elements"][0]["name"] == "red_circle"
         assert (
             blocks[4]["elements"][0]["text"]
             == f"{event.project.slug} | <http://testserver/settings/account/notifications/alerts/?referrer=issue_alert-slack-user&notification_uuid={notification_uuid}&organizationId={event.organization.id}|Notification Settings>"

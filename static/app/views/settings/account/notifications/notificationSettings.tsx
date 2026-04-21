@@ -1,8 +1,8 @@
 import {Fragment} from 'react';
 import styled from '@emotion/styled';
 
-import AlertLink from 'sentry/components/alertLink';
-import {LinkButton} from 'sentry/components/button';
+import {AlertLink} from 'sentry/components/core/alert/alertLink';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import Form from 'sentry/components/forms/form';
 import JsonForm from 'sentry/components/forms/jsonForm';
 import type {FieldObject} from 'sentry/components/forms/types';
@@ -15,9 +15,11 @@ import Placeholder from 'sentry/components/placeholder';
 import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import {IconMail, IconSettings} from 'sentry/icons';
 import {t} from 'sentry/locale';
+import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import {useApiQuery} from 'sentry/utils/queryClient';
 import withOrganizations from 'sentry/utils/withOrganizations';
+import type {NotificationSettingsType} from 'sentry/views/settings/account/notifications/constants';
 import {
   NOTIFICATION_FEATURE_MAP,
   NOTIFICATION_SETTINGS_PATHNAMES,
@@ -38,13 +40,16 @@ function NotificationSettings({organizations}: NotificationSettingsProps) {
   };
   const notificationFields = NOTIFICATION_SETTINGS_TYPES.filter(type => {
     const notificationFlag = NOTIFICATION_FEATURE_MAP[type];
+    if (Array.isArray(notificationFlag)) {
+      return notificationFlag.some(flag => checkFeatureFlag(flag));
+    }
     if (notificationFlag) {
       return checkFeatureFlag(notificationFlag);
     }
     return true;
   });
 
-  const renderOneSetting = (type: string) => {
+  const renderOneSetting = (type: NotificationSettingsType) => {
     // TODO(isabella): Once GA, remove this
     const field = NOTIFICATION_SETTING_FIELDS[type];
     if (type === 'quota' && checkFeatureFlag('spend-visibility-notifications')) {
@@ -78,11 +83,11 @@ function NotificationSettings({organizations}: NotificationSettingsProps) {
   // use 0 as stale time because we change the values elsewhere
   const {
     data: initialLegacyData,
-    isLoading,
+    isPending,
     isError,
     isSuccess,
     refetch,
-  } = useApiQuery<{[key: string]: string}>(['/users/me/notifications/'], {
+  } = useApiQuery<Record<string, string>>(['/users/me/notifications/'], {
     staleTime: 0,
   });
 
@@ -99,7 +104,7 @@ function NotificationSettings({organizations}: NotificationSettingsProps) {
         <PanelBody>{notificationFields.map(renderOneSetting)}</PanelBody>
       </PanelNoBottomMargin>
       <BottomFormWrapper>
-        {isLoading && (
+        {isPending && (
           <Panel>
             {new Array(2).fill(0).map((_, idx) => (
               <PanelItem key={idx}>
@@ -119,9 +124,11 @@ function NotificationSettings({organizations}: NotificationSettingsProps) {
           </Form>
         )}
       </BottomFormWrapper>
-      <AlertLink to="/settings/account/emails" icon={<IconMail />}>
-        {t('Looking to add or remove an email address? Use the emails panel.')}
-      </AlertLink>
+      <AlertLink.Container>
+        <AlertLink type="info" to="/settings/account/emails" trailingItems={<IconMail />}>
+          {t('Looking to add or remove an email address? Use the emails panel.')}
+        </AlertLink>
+      </AlertLink.Container>
     </Fragment>
   );
 }
@@ -133,13 +140,13 @@ const FieldLabel = styled('div')`
 
 const FieldHelp = styled('div')`
   font-size: ${p => p.theme.fontSizeSmall};
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
 `;
 
 const FieldWrapper = styled('div')`
   display: grid;
   grid-template-columns: 1fr min-content;
-  padding: ${p => p.theme.grid * 2}px;
+  padding: ${space(2)};
   border-bottom: 1px solid ${p => p.theme.border};
 `;
 

@@ -9,8 +9,10 @@ import difflib
 import os
 import re
 import sys
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from string import Template
+from typing import Any, Protocol, overload
 
 import pytest
 import requests
@@ -30,116 +32,26 @@ UNSAFE_PATH_CHARS = ("<", ">", ":", '"', " | ", "?", "*")
 DIRECTORY_GROUPING_CHARS = ("::", "-", "[", "]", "\\")
 
 
-DEFAULT_EVENT_DATA = {
-    "extra": {
-        "loadavg": [0.97607421875, 0.88330078125, 0.833984375],
-        "sys.argv": [
-            "/Users/dcramer/.virtualenvs/sentry/bin/raven",
-            "test",
-            "https://ebc35f33e151401f9deac549978bda11:f3403f81e12e4c24942d505f086b2cad@sentry.io/1",
-        ],
-        "user": "dcramer",
-    },
-    "modules": {"raven": "3.1.13"},
-    "request": {
-        "cookies": {},
-        "data": {},
-        "env": {},
-        "headers": {},
-        "method": "GET",
-        "query_string": "",
-        "url": "http://example.com",
-    },
-    "stacktrace": {
-        "frames": [
-            {
-                "abs_path": "www/src/sentry/models/foo.py",
-                "context_line": "                        string_max_length=self.string_max_length)",
-                "filename": "sentry/models/foo.py",
-                "function": "build_msg",
-                "in_app": True,
-                "lineno": 29,
-                "module": "raven.base",
-                "post_context": [
-                    "                },",
-                    "            })",
-                    "",
-                    "        if 'stacktrace' in data:",
-                    "            if self.include_paths:",
-                ],
-                "pre_context": [
-                    "",
-                    "            data.update({",
-                    "                'stacktrace': {",
-                    "                    'frames': get_stack_info(frames,",
-                    "                        list_max_length=self.list_max_length,",
-                ],
-                "vars": {
-                    "culprit": "raven.scripts.runner",
-                    "date": "datetime.datetime(2013, 2, 14, 20, 6, 33, 479471)",
-                    "event_id": "598fb19363e745ec8be665e6ba88b1b2",
-                    "event_type": "raven.events.Message",
-                    "frames": "<generator object iter_stack_frames at 0x103fef050>",
-                    "handler": "<raven.events.Message object at 0x103feb710>",
-                    "k": "logentry",
-                    "public_key": None,
-                    "result": {
-                        "logentry": "{'message': 'This is a test message generated using ``raven test``', 'params': []}"
-                    },
-                    "self": "<raven.base.Client object at 0x104397f10>",
-                    "stack": True,
-                    "tags": None,
-                    "time_spent": None,
-                },
-            },
-            {
-                "abs_path": "/Users/dcramer/.virtualenvs/sentry/lib/python2.7/site-packages/raven/base.py",
-                "context_line": "                        string_max_length=self.string_max_length)",
-                "filename": "raven/base.py",
-                "function": "build_msg",
-                "in_app": False,
-                "lineno": 290,
-                "module": "raven.base",
-                "post_context": [
-                    "                },",
-                    "            })",
-                    "",
-                    "        if 'stacktrace' in data:",
-                    "            if self.include_paths:",
-                ],
-                "pre_context": [
-                    "",
-                    "            data.update({",
-                    "                'stacktrace': {",
-                    "                    'frames': get_stack_info(frames,",
-                    "                        list_max_length=self.list_max_length,",
-                ],
-                "vars": {
-                    "culprit": "raven.scripts.runner",
-                    "date": "datetime.datetime(2013, 2, 14, 20, 6, 33, 479471)",
-                    "event_id": "598fb19363e745ec8be665e6ba88b1b2",
-                    "event_type": "raven.events.Message",
-                    "frames": "<generator object iter_stack_frames at 0x103fef050>",
-                    "handler": "<raven.events.Message object at 0x103feb710>",
-                    "k": "logentry",
-                    "public_key": None,
-                    "result": {
-                        "logentry": "{'message': 'This is a test message generated using ``raven test``', 'params': []}"
-                    },
-                    "self": "<raven.base.Client object at 0x104397f10>",
-                    "stack": True,
-                    "tags": None,
-                    "time_spent": None,
-                },
-            },
-        ]
-    },
-    "tags": [],
-    "platform": "python",
-}
+@overload
+def django_db_all[R, **P](func: Callable[P, R]) -> Callable[P, R]: ...
 
 
-def django_db_all(func=None, *, transaction=None, reset_sequences=None, **kwargs):
+@overload
+def django_db_all[
+    R, **P
+](*, transaction: bool | None = None, reset_sequences: bool | None = None) -> Callable[
+    [Callable[P, R]], Callable[P, R]
+]: ...
+
+
+def django_db_all[
+    R, **P
+](
+    func: Callable[P, R] | None = None,
+    *,
+    transaction: bool | None = None,
+    reset_sequences: bool | None = None,
+) -> (Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]):
     """Pytest decorator for resetting all databases"""
 
     if func is not None:
@@ -147,7 +59,7 @@ def django_db_all(func=None, *, transaction=None, reset_sequences=None, **kwargs
             transaction=transaction, reset_sequences=reset_sequences, databases="__all__"
         )(func)
 
-    def decorator(function):
+    def decorator(function: Callable[P, R]) -> Callable[P, R]:
         return pytest.mark.django_db(
             transaction=transaction, reset_sequences=reset_sequences, databases="__all__"
         )(function)
@@ -175,26 +87,11 @@ def task_runner():
     return TaskRunner
 
 
-@pytest.fixture
-def burst_task_runner():
-    """Context manager that queues up Celery tasks until called.
-
-    The yielded value which can be assigned by the ``as`` clause is callable and will
-    execute all queued up tasks. It takes a ``max_jobs`` argument to limit the number of
-    jobs to process.
-
-    The queue itself can be inspected via the ``queue`` attribute of the yielded value.
-    """
-    from sentry.testutils.helpers.task_runner import BurstTaskRunner
-
-    return BurstTaskRunner
-
-
 @pytest.fixture(scope="function")
 def default_user(factories):
     """A default (super)user with email ``admin@localhost`` and password ``admin``.
 
-    :returns: A :class:`sentry.models.user.User` instance.
+    :returns: A :class:`sentry.users.models.user.User` instance.
     """
     return factories.create_user(email="admin@localhost", is_superuser=True)
 
@@ -317,14 +214,28 @@ def read_snapshot_file(reference_file: str) -> tuple[str, str]:
         return (header, refval)
 
 
+InequalityComparator = Callable[[str, str], bool | str]
+default_comparator = lambda refval, output: refval != output
+
+
+class InstaSnapshotter(Protocol):
+    def __call__(
+        self,
+        output: str | Any,
+        reference_file: str | None = None,
+        subname: str | None = None,
+        inequality_comparator: InequalityComparator = default_comparator,
+    ) -> None: ...
+
+
 @pytest.fixture
-def insta_snapshot(request, log):
+def insta_snapshot(request: pytest.FixtureRequest) -> Generator[InstaSnapshotter]:
     def inner(
-        output,
-        reference_file=None,
-        subname=None,
-        inequality_comparator=lambda refval, output: refval != output,
-    ):
+        output: str | Any,
+        reference_file: str | None = None,
+        subname: str | None = None,
+        inequality_comparator: InequalityComparator = default_comparator,
+    ) -> None:
         from sentry.testutils.silo import strip_silo_mode_test_suffix
 
         if reference_file is None:
@@ -443,15 +354,16 @@ def call_snuba(settings):
 @pytest.fixture
 def reset_snuba(call_snuba):
     init_endpoints = [
+        "/tests/events_analytics_platform/drop",
         "/tests/spans/drop",
         "/tests/events/drop",
+        "/tests/functions/drop",
         "/tests/groupedmessage/drop",
         "/tests/transactions/drop",
         "/tests/metrics/drop",
         "/tests/generic_metrics/drop",
         "/tests/search_issues/drop",
         "/tests/group_attributes/drop",
-        "/tests/spans/drop",
     ]
 
     assert all(

@@ -1,4 +1,5 @@
-from typing import Any
+from enum import StrEnum
+from typing import Any, Literal
 
 from django.db import models
 from django.db.models import Q, UniqueConstraint
@@ -14,7 +15,7 @@ from sentry.db.models.fields.text import CharField
 from sentry.models.search_common import SearchType
 
 
-class SortOptions:
+class SortOptions(StrEnum):
     DATE = "date"
     NEW = "new"
     TRENDS = "trends"
@@ -32,6 +33,9 @@ class SortOptions:
             (cls.USER, _("Users")),
             (cls.INBOX, _("Date Added")),
         )
+
+
+SORT_LITERALS = Literal["date", "new", "trends", "freq", "user", "inbox"]
 
 
 class Visibility:
@@ -59,7 +63,7 @@ class SavedSearch(Model):
 
     __relocation_scope__ = RelocationScope.Organization
     organization = FlexibleForeignKey("sentry.Organization", null=True)
-    type = models.PositiveSmallIntegerField(default=SearchType.ISSUE.value, null=True)
+    type = models.PositiveSmallIntegerField(default=SearchType.ISSUE.value)
     name = models.CharField(max_length=128)
     query = models.TextField()
     sort = CharField(

@@ -1,7 +1,7 @@
 import contextlib
 import uuid
 from collections.abc import Generator, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest import mock
 
@@ -14,7 +14,7 @@ from django.test.utils import override_settings
 from rest_framework.exceptions import ErrorDetail
 from sentry_kafka_schemas.schema_types.ingest_monitors_v1 import CheckIn
 
-from sentry import killswitches
+from sentry import audit_log, killswitches
 from sentry.constants import ObjectStatus
 from sentry.db.models import BoundedPositiveIntegerField
 from sentry.models.environment import Environment
@@ -26,14 +26,19 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
     ScheduleType,
 )
 from sentry.monitors.processing_errors.errors import ProcessingErrorsException, ProcessingErrorType
 from sentry.monitors.types import CheckinItem
+from sentry.testutils.asserts import assert_org_audit_log_exists
 from sentry.testutils.cases import TestCase
+from sentry.testutils.outbox import outbox_runner
 from sentry.utils import json
 from sentry.utils.outcomes import Outcome
+
+
+class ExpectNoProcessingError:
+    pass
 
 
 class MonitorConsumerTest(TestCase):
@@ -45,7 +50,6 @@ class MonitorConsumerTest(TestCase):
         return Monitor.objects.create(
             organization_id=self.organization.id,
             project_id=self.project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule": "* * * * *",
                 "schedule_type": ScheduleType.CRONTAB,
@@ -68,13 +72,16 @@ class MonitorConsumerTest(TestCase):
         monitor_slug: str,
         guid: str | None = None,
         ts: datetime | None = None,
+        item_ts: datetime | None = None,
         consumer: ProcessingStrategy | None = None,
-        expected_error: ProcessingErrorsException | None = None,
+        expected_error: ProcessingErrorsException | ExpectNoProcessingError | None = None,
         expected_monitor_slug: str | None = None,
         **overrides: Any,
     ) -> None:
         if ts is None:
             ts = datetime.now()
+        if item_ts is None:
+            item_ts = ts
         if consumer is None:
             consumer = self.create_consumer()
 
@@ -84,7 +91,6 @@ class MonitorConsumerTest(TestCase):
         payload = {
             "monitor_slug": monitor_slug,
             "status": "ok",
-            "duration": None,
             "check_in_id": self.guid,
             "environment": "production",
             "contexts": {"trace": {"trace_id": self.trace_id}},
@@ -95,7 +101,7 @@ class MonitorConsumerTest(TestCase):
             "message_type": "check_in",
             "start_time": ts.timestamp(),
             "project_id": self.project.id,
-            "payload": json.dumps(payload),
+            "payload": json.dumps(payload).encode(),
             "sdk": "test/1.0",
             "retention_days": 90,
         }
@@ -107,7 +113,7 @@ class MonitorConsumerTest(TestCase):
                         KafkaPayload(b"fake-key", msgpack.packb(wrapper), []),
                         self.partition,
                         1,
-                        ts,
+                        item_ts,
                     )
                 )
             )
@@ -116,7 +122,7 @@ class MonitorConsumerTest(TestCase):
     def check_processing_errors(
         self,
         expected_checkin: CheckIn,
-        expected_error: ProcessingErrorsException | None,
+        expected_error: ProcessingErrorsException | ExpectNoProcessingError | None,
         expected_monitor_slug: str | None,
     ) -> Generator:
         if expected_error is None:
@@ -129,6 +135,10 @@ class MonitorConsumerTest(TestCase):
             yield
 
             args_list = handle_processing_errors.call_args_list
+            if isinstance(expected_error, ExpectNoProcessingError):
+                assert len(args_list) == 0
+                return
+
             assert len(args_list) == 1
 
             checkin_item, error = args_list[0][0]
@@ -136,7 +146,7 @@ class MonitorConsumerTest(TestCase):
                 datetime.fromtimestamp(expected_checkin["start_time"]),
                 self.partition.index,
                 expected_checkin,
-                json.loads(expected_checkin["payload"]),  # type: ignore[arg-type]
+                json.loads(expected_checkin["payload"]),
             )
             if expected_monitor_slug:
                 expected_error.monitor = Monitor.objects.get(
@@ -201,7 +211,7 @@ class MonitorConsumerTest(TestCase):
         into groups by their monitor slug / environment
         """
         factory = StoreMonitorCheckInStrategyFactory(
-            mode="parallel",
+            mode="batched-parallel",
             max_batch_size=4,
             max_workers=1,
         )
@@ -300,6 +310,87 @@ class MonitorConsumerTest(TestCase):
             checkin.date_added
         )
 
+    def test_check_in_no_in_progress(self):
+        now = datetime.now()
+
+        monitor = self._create_monitor(slug="my-monitor")
+        self.send_checkin(monitor.slug, ts=now, status="ok", duration=10)
+
+        checkin = MonitorCheckIn.objects.get(guid=self.guid)
+        assert checkin.status == CheckInStatus.OK
+        assert checkin.date_added == now.replace(tzinfo=UTC)
+
+    def test_check_date_updated(self):
+        now = datetime.now()
+        guid = uuid.uuid4().hex
+
+        monitor = self._create_monitor(slug="my-monitor")
+        self.send_checkin(monitor.slug, guid=guid, ts=now, status="in_progress")
+
+        checkin = MonitorCheckIn.objects.get(guid=self.guid)
+        assert checkin.status == CheckInStatus.IN_PROGRESS
+        assert checkin.date_added == now.replace(tzinfo=UTC)
+        assert checkin.date_updated == now.replace(tzinfo=UTC)
+
+        # Another in_progress moves the date_updated forward
+        self.send_checkin(
+            monitor.slug, guid=guid, ts=now + timedelta(seconds=10), status="in_progress"
+        )
+        checkin.refresh_from_db()
+        assert checkin.status == CheckInStatus.IN_PROGRESS
+        assert checkin.date_added == now.replace(tzinfo=UTC)
+        assert checkin.date_updated == now.replace(tzinfo=UTC) + timedelta(seconds=10)
+
+        # Closing check in moves the date_updated forward
+        self.send_checkin(monitor.slug, guid=guid, ts=now + timedelta(seconds=20), status="ok")
+        checkin.refresh_from_db()
+        assert checkin.status == CheckInStatus.OK
+        assert checkin.date_added == now.replace(tzinfo=UTC)
+        assert checkin.date_updated == now.replace(tzinfo=UTC) + timedelta(seconds=20)
+
+    def test_check_in_date_clock(self):
+        monitor = self._create_monitor(slug="my-monitor")
+        now = datetime.now()
+        item_ts = now
+        ts = now + timedelta(seconds=5)
+
+        self.send_checkin(monitor.slug, ts=ts, item_ts=item_ts)
+        checkin = MonitorCheckIn.objects.get(guid=self.guid)
+        assert checkin.date_added == ts.replace(tzinfo=UTC)
+        assert checkin.date_clock == item_ts.replace(second=0, microsecond=0, tzinfo=UTC)
+
+    def test_check_in_date_in_progress(self):
+        monitor = self._create_monitor(slug="my-monitor")
+        now = datetime.now()
+        now_tz = now.replace(tzinfo=UTC)
+
+        guid1 = uuid.uuid4().hex
+
+        # First check-in will not have a date_in_progress, since we never sent
+        # an in-progress check.
+        self.send_checkin(monitor.slug, guid=guid1, ts=now, status="ok")
+        checkin1 = MonitorCheckIn.objects.get(guid=guid1)
+        assert not checkin1.date_in_progress
+
+        # Second check-in does have a date_in_progress
+        guid2 = uuid.uuid4().hex
+
+        self.send_checkin(
+            monitor.slug,
+            guid=guid2,
+            ts=now + timedelta(minutes=1),
+            status="in_progress",
+        )
+        self.send_checkin(
+            monitor.slug,
+            guid=guid2,
+            ts=now + timedelta(minutes=1, seconds=25),
+            status="ok",
+        )
+
+        checkin2 = MonitorCheckIn.objects.get(guid=guid2)
+        assert checkin2.date_in_progress == now_tz + timedelta(minutes=1)
+
     def test_check_in_timeout_at(self):
         monitor = self._create_monitor(slug="my-monitor")
         self.send_checkin(monitor.slug, status="in_progress")
@@ -382,7 +473,44 @@ class MonitorConsumerTest(TestCase):
         checkin = MonitorCheckIn.objects.get(guid=self.guid)
         assert checkin.status == CheckInStatus.IN_PROGRESS
 
-    def test_check_in_update_terminal(self):
+    def test_check_in_update_terminal_in_progress(self):
+        now = datetime.now()
+        now_tz = now.replace(tzinfo=UTC)
+
+        monitor = self._create_monitor(slug="my-monitor")
+        self.send_checkin(monitor.slug, duration=10.0, ts=now - timedelta(minutes=5))
+        self.send_checkin(
+            monitor.slug,
+            guid=self.guid,
+            status="in_progress",
+            expected_error=ExpectNoProcessingError(),
+            ts=now - timedelta(minutes=4),
+        )
+
+        checkin = MonitorCheckIn.objects.get(guid=self.guid)
+
+        # date_in_progress and duration are updated
+        assert checkin.date_in_progress == now_tz - timedelta(minutes=4)
+        assert checkin.duration == int(10.0 * 1000)
+
+        self.send_checkin(
+            monitor.slug,
+            duration=20.0,
+            status="error",
+            ts=now - timedelta(minutes=3),
+        )
+        self.send_checkin(
+            monitor.slug,
+            guid=self.guid,
+            status="in_progress",
+            expected_error=ExpectNoProcessingError(),
+            ts=now - timedelta(minutes=2),
+        )
+
+        checkin = MonitorCheckIn.objects.get(guid=self.guid)
+        assert checkin.duration == int(20.0 * 1000)
+
+    def test_check_in_update_terminal_user_terminal(self):
         monitor = self._create_monitor(slug="my-monitor")
         self.send_checkin(monitor.slug, duration=10.0)
         self.send_checkin(monitor.slug, guid=self.guid, status="in_progress")
@@ -391,7 +519,14 @@ class MonitorConsumerTest(TestCase):
         assert checkin.duration == int(10.0 * 1000)
 
         self.send_checkin(monitor.slug, duration=20.0, status="error")
-        self.send_checkin(monitor.slug, guid=self.guid, status="in_progress")
+        self.send_checkin(
+            monitor.slug,
+            guid=self.guid,
+            status="ok",
+            expected_error=ProcessingErrorsException(
+                [{"type": ProcessingErrorType.CHECKIN_FINISHED}], monitor
+            ),
+        )
 
         checkin = MonitorCheckIn.objects.get(guid=self.guid)
         assert checkin.duration == int(20.0 * 1000)
@@ -469,7 +604,7 @@ class MonitorConsumerTest(TestCase):
         checkin = MonitorCheckIn.objects.get(guid=self.guid)
         assert checkin.status == CheckInStatus.OK
 
-        monitor_environment = MonitorEnvironment.objects.get(id=checkin.monitor_environment.id)
+        monitor_environment = checkin.monitor_environment
         assert monitor_environment.status == MonitorStatus.OK
         monitor = monitor_environment.monitor
         assert monitor.name == "my-new-monitor"
@@ -530,9 +665,9 @@ class MonitorConsumerTest(TestCase):
         # The monitor config is merged, so checkin_margin is not overwritten
         assert monitor.config["checkin_margin"] == 5
 
-        monitor_environment = MonitorEnvironment.objects.get(id=checkin.monitor_environment.id)
-        assert monitor_environment.status == MonitorStatus.OK
-        assert monitor_environment.last_checkin == checkin.date_added
+        monitor_environment = checkin.monitor_environment
+        assert checkin.monitor_environment.status == MonitorStatus.OK
+        assert checkin.monitor_environment.last_checkin == checkin.date_added
         assert (
             monitor_environment.next_checkin
             == monitor_environment.monitor.get_next_expected_checkin(checkin.date_added)
@@ -733,7 +868,7 @@ class MonitorConsumerTest(TestCase):
         # Test invalid implicit duration
         old_checkin = MonitorCheckIn.objects.create(
             monitor=monitor,
-            monitor_environment=MonitorEnvironment.objects.filter(monitor=monitor).first(),
+            monitor_environment=MonitorEnvironment.objects.get(monitor=monitor),
             project_id=self.project.id,
             status=CheckInStatus.IN_PROGRESS,
             date_added=monitor.date_added - timedelta(weeks=52),
@@ -757,11 +892,36 @@ class MonitorConsumerTest(TestCase):
 
         monitor = Monitor.objects.get(slug="my-monitor")
         assert monitor is not None
+        assert monitor.is_upserting
 
         env = Environment.objects.get(
             organization_id=monitor.organization_id, name="my-environment"
         )
         assert MonitorEnvironment.objects.filter(monitor=monitor, environment_id=env.id).exists()
+
+    def test_upsert_existing_monitor(self) -> None:
+        monitor = self._create_monitor(slug="my-monitor")
+        self.send_checkin(monitor.slug)
+
+        assert not monitor.is_upserting
+
+        # Update schedule via upsert
+        self.send_checkin(
+            "my-monitor",
+            monitor_config={"schedule": {"type": "crontab", "value": "13 * * * *"}},
+        )
+
+        monitor.refresh_from_db()
+        assert monitor.is_upserting
+        assert monitor.schedule.type == "crontab"
+        assert monitor.schedule.crontab == "13 * * * *"
+
+        # Check-in does not upsert resets is_upserting back to false
+        self.send_checkin(monitor.slug)
+
+        monitor.refresh_from_db()
+        assert not monitor.is_upserting
+        assert monitor.schedule.crontab == "13 * * * *"
 
     def test_monitor_upsert_empty_timezone(self):
         self.send_checkin(
@@ -964,6 +1124,13 @@ class MonitorConsumerTest(TestCase):
 
         assert not MonitorCheckIn.objects.filter(guid=self.guid).exists()
 
+    @mock.patch("sentry.monitors.consumers.monitor_consumer.update_check_in_volume")
+    def test_monitor_update_check_in_volumne(self, update_check_in_volume):
+        monitor = self._create_monitor(slug="my-monitor")
+
+        self.send_checkin(monitor.slug)
+        assert update_check_in_volume.call_count == 1
+
     @mock.patch("sentry.monitors.consumers.monitor_consumer.try_monitor_clock_tick")
     def test_monitor_tasks_trigger(self, try_monitor_clock_tick):
         monitor = self._create_monitor(slug="my-monitor")
@@ -986,9 +1153,37 @@ class MonitorConsumerTest(TestCase):
             logger.exception.assert_called_with("Failed to trigger monitor tasks")
             try_monitor_clock_tick.side_effect = None
 
+    @mock.patch("sentry.monitors.consumers.monitor_consumer.update_check_in_volume")
+    def test_parallel_monitor_update_check_in_volume(self, update_check_in_volume):
+        factory = StoreMonitorCheckInStrategyFactory(mode="batched-parallel", max_batch_size=4)
+        commit = mock.Mock()
+        consumer = factory.create_with_partitions(commit, {self.partition: 0})
+
+        monitor = self._create_monitor(slug="my-monitor")
+
+        now = datetime.now().replace(second=5)
+
+        # Send enough check-ins to process the batch
+        self.send_checkin(monitor.slug, consumer=consumer, ts=now)
+        self.send_checkin(monitor.slug, consumer=consumer, ts=now + timedelta(seconds=10))
+        self.send_checkin(monitor.slug, consumer=consumer, ts=now + timedelta(seconds=30))
+        self.send_checkin(monitor.slug, consumer=consumer, ts=now + timedelta(minutes=1))
+
+        # One final check-in will trigger the batch to process (but will not
+        # yet be processed itself)
+        self.send_checkin(monitor.slug, consumer=consumer, ts=now + timedelta(minutes=2))
+
+        assert update_check_in_volume.call_count == 1
+        assert list(update_check_in_volume.call_args_list[0][0][0]) == [
+            now,
+            now + timedelta(seconds=10),
+            now + timedelta(seconds=30),
+            now + timedelta(minutes=1),
+        ]
+
     @mock.patch("sentry.monitors.consumers.monitor_consumer.try_monitor_clock_tick")
     def test_parallel_monitor_task_triggers(self, try_monitor_clock_tick):
-        factory = StoreMonitorCheckInStrategyFactory(mode="parallel", max_batch_size=4)
+        factory = StoreMonitorCheckInStrategyFactory(mode="batched-parallel", max_batch_size=4)
         commit = mock.Mock()
         consumer = factory.create_with_partitions(commit, {self.partition: 0})
 
@@ -1056,11 +1251,12 @@ class MonitorConsumerTest(TestCase):
         check_accept_monitor_checkin.return_value = PermitCheckInStatus.ACCEPTED_FOR_UPSERT
         assign_monitor_seat.return_value = Outcome.ACCEPTED
 
-        self.send_checkin(
-            "my-monitor",
-            monitor_config={"schedule": {"type": "crontab", "value": "13 * * * *"}},
-            environment="my-environment",
-        )
+        with outbox_runner():
+            self.send_checkin(
+                "my-monitor",
+                monitor_config={"schedule": {"type": "crontab", "value": "13 * * * *"}},
+                environment="my-environment",
+            )
 
         checkin = MonitorCheckIn.objects.get(guid=self.guid)
         assert checkin.status == CheckInStatus.OK
@@ -1070,6 +1266,12 @@ class MonitorConsumerTest(TestCase):
 
         check_accept_monitor_checkin.assert_called_with(self.project.id, monitor.slug)
         assign_monitor_seat.assert_called_with(monitor)
+
+        assert_org_audit_log_exists(
+            organization=self.organization,
+            event=audit_log.get_event_id("MONITOR_ADD"),
+            data={"upsert": True, **monitor.get_audit_log_data()},
+        )
 
     @mock.patch("sentry.quotas.backend.assign_monitor_seat")
     @mock.patch("sentry.quotas.backend.check_accept_monitor_checkin")

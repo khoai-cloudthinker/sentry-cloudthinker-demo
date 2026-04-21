@@ -1,15 +1,28 @@
-import {forwardRef} from 'react';
+import {Fragment} from 'react';
+import {useTheme} from '@emotion/react';
 
 import type {SVGIconProps} from './svgIcon';
 import {SvgIcon} from './svgIcon';
 
-const IconCode = forwardRef<SVGSVGElement, SVGIconProps>((props, ref) => {
+function IconCode(props: SVGIconProps) {
+  const theme = useTheme();
   return (
-    <SvgIcon {...props} ref={ref}>
-      <path d="M3.82 11.8a.79.79 0 0 1-.53-.22l-3-3.05a.74.74 0 0 1 0-1.06l3-3a.75.75 0 0 1 1.06 1.01L1.84 8l2.51 2.52a.75.75 0 0 1-.53 1.28Zm8.36 0a.75.75 0 0 1-.53-1.28L14.16 8l-2.51-2.52a.75.75 0 1 1 1.06-1.06l3 3.05a.743.743 0 0 1 0 1.06l-3 3.05a.79.79 0 0 1-.53.22Zm-6.49 1.95A.75.75 0 0 1 5 12.69l4.62-10a.75.75 0 0 1 1-.36.74.74 0 0 1 .36 1l-4.62 10a.76.76 0 0 1-.67.42Z" />
+    <SvgIcon {...props} kind={theme.isChonk ? 'stroke' : 'path'}>
+      {theme.isChonk ? (
+        <Fragment>
+          <line x1="8.92" y1="4.54" x2="7.08" y2="11.46" />
+          <path d="m11.23,5.12l2.44,2.54c.19.19.19.5,0,.69l-2.44,2.54" />
+          <path d="m4.77,10.88l-2.44-2.54c-.19-.19-.19-.5,0-.69l2.44-2.54" />
+        </Fragment>
+      ) : (
+        <Fragment>
+          <path d="M10.2,13.79c-.19,0-.38-.07-.53-.22-.29-.29-.29-.77,0-1.06l4.52-4.52-4.52-4.52c-.29-.29-.29-.77,0-1.06s.77-.29,1.06,0l5.05,5.05c.29.29.29.77,0,1.06l-5.05,5.05c-.15.15-.34.22-.53.22Z" />
+          <path d="M5.8,13.8c-.19,0-.38-.07-.53-.22L.22,8.53c-.29-.29-.29-.77,0-1.06L5.27,2.42c.29-.29.77-.29,1.06,0s.29.77,0,1.06L1.81,8l4.52,4.52c.29.29.29.77,0,1.06-.15.15-.34.22-.53.22Z" />
+        </Fragment>
+      )}
     </SvgIcon>
   );
-});
+}
 
 IconCode.displayName = 'IconCode';
 

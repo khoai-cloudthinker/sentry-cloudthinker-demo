@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import time
@@ -23,7 +24,9 @@ from snuba_sdk import (
     Direction,
     Entity,
     Function,
+    Identifier,
     Join,
+    Lambda,
     Limit,
     Op,
     OrderBy,
@@ -35,12 +38,13 @@ from snuba_sdk.relationships import Relationship
 
 from sentry import features, options
 from sentry.api.event_search import SearchFilter
-from sentry.api.paginator import DateTimePaginator, Paginator, SequencePaginator
+from sentry.api.paginator import MAX_SNUBA_ELEMENTS, DateTimePaginator, Paginator, SequencePaginator
 from sentry.api.serializers.models.group import SKIP_SNUBA_FIELDS
 from sentry.constants import ALLOWED_FUTURE_DELTA
 from sentry.db.models.manager.base_query_set import BaseQuerySet
+from sentry.grouping.grouptype import ErrorGroupType
 from sentry.issues import grouptype
-from sentry.issues.grouptype import ErrorGroupType, GroupCategory, get_group_types_by_category
+from sentry.issues.grouptype import GroupCategory, get_group_types_by_category
 from sentry.issues.search import (
     SEARCH_FILTER_UPDATERS,
     IntermediateSearchQueryPartial,
@@ -55,16 +59,19 @@ from sentry.models.environment import Environment
 from sentry.models.group import Group
 from sentry.models.organization import Organization
 from sentry.models.project import Project
+from sentry.models.release import Release
 from sentry.models.team import Team
-from sentry.models.user import User
 from sentry.search.events.builder.discover import UnresolvedQuery
-from sentry.search.events.datasets.discover import DiscoverDatasetConfig
 from sentry.search.events.filter import convert_search_filter_to_snuba_query, format_search_filter
-from sentry.services.hybrid_cloud.user.model import RpcUser
+from sentry.search.events.types import SnubaParams
 from sentry.snuba.dataset import Dataset
+from sentry.users.models.user import User
+from sentry.users.services.user.model import RpcUser
 from sentry.utils import json, metrics, snuba
 from sentry.utils.cursors import Cursor, CursorResult
 from sentry.utils.snuba import SnubaQueryParams, aliased_query_params, bulk_raw_query
+
+FIRST_RELEASE_FILTERS = ["first_release", "firstRelease"]
 
 
 class TrendsSortWeights(TypedDict):
@@ -105,13 +112,9 @@ POSTGRES_ONLY_SEARCH_FIELDS = [
 ]
 
 
-def map_field_name_from_format_search_filter(field: str) -> str:
-    """
-    Maps the field name we get from the format_search_filter to the field used in Suba
-    """
-    if field == "date":
-        return "timestamp"
-    return field
+ENTITY_EVENTS = "events"
+ENTITY_GROUP_ATTRIBUTES = "group_attributes"
+ENTITY_SEARCH_ISSUES = "search_issues"
 
 
 @dataclass
@@ -157,7 +160,7 @@ def get_search_filter(
         # <, <=, >, >=
         if search_filter.key.name == name and search_filter.operator.startswith(operator):
             val = search_filter.value.raw_value
-            found_val = comparator(val, found_val) if found_val else val
+            found_val = comparator(val, found_val) if found_val else val  # type: ignore[type-var]  # SearchFilter is an unsound union
     return found_val
 
 
@@ -167,12 +170,7 @@ def group_categories_from_search_filters(
     group_categories = group_categories_from(search_filters)
 
     if not group_categories:
-        group_categories = {
-            gc
-            for gc in get_search_strategies().keys()
-            if gc != GroupCategory.PROFILE.value
-            or features.has("organizations:issue-platform", organization, actor=actor)
-        }
+        group_categories = set(get_search_strategies().keys())
         # if we're not searching for feedbacks, then hide them by default
         group_categories.discard(GroupCategory.FEEDBACK.value)
 
@@ -189,8 +187,6 @@ class AbstractQueryExecutor(metaclass=ABCMeta):
     It's used to keep the query logic out of the actual search backend,
     which can now just build query parameters and use the appropriate query executor to run the query
     """
-
-    TABLE_ALIAS = ""
 
     @property
     @abstractmethod
@@ -338,7 +334,7 @@ class AbstractQueryExecutor(metaclass=ABCMeta):
         get_sample: bool,
         actor: Any | None = None,
         aggregate_kwargs: TrendsSortWeights | None = None,
-    ) -> SnubaQueryParams:
+    ) -> SnubaQueryParams | None:
         """
         :raises UnsupportedSearchQuery: when search_filters includes conditions on a dataset that doesn't support it
         """
@@ -479,7 +475,7 @@ class AbstractQueryExecutor(metaclass=ABCMeta):
 
         for gc in group_categories:
             try:
-                query_params_for_categories[gc] = self._prepare_params_for_category(
+                query_params = self._prepare_params_for_category(
                     gc,
                     query_partial,
                     organization,
@@ -498,11 +494,9 @@ class AbstractQueryExecutor(metaclass=ABCMeta):
                 )
             except UnsupportedSearchQuery:
                 pass
-        query_params_for_categories = {
-            gc: query_params
-            for gc, query_params in query_params_for_categories.items()
-            if query_params is not None
-        }
+            else:
+                if query_params is not None:
+                    query_params_for_categories[gc] = query_params
 
         try:
             bulk_query_results = bulk_raw_query(
@@ -1020,7 +1014,7 @@ class PostgresSnubaQueryExecutor(AbstractQueryExecutor):
             # * we started with Postgres candidates and so only do one Snuba query max
             # * the paginator is returning enough results to satisfy the query (>= the limit)
             # * there are no more groups in Snuba to post-filter
-            # TODO do we actually have to rebuild this SequencePaginator every time
+            # TODO: do we actually have to rebuild this SequencePaginator every time
             # or can we just make it after we've broken out of the loop?
             paginator_results = SequencePaginator(
                 [(score, id) for (id, score) in result_groups], reverse=True, **paginator_options
@@ -1157,6 +1151,8 @@ class InvalidQueryForExecutor(Exception):
 
 
 class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
+    logger = logging.getLogger("sentry.search.groupattributessnuba")
+
     def get_times_seen_filter(
         self, search_filter: SearchFilter, joined_entity: Entity
     ) -> Condition:
@@ -1190,62 +1186,18 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
         self,
         search_filter: SearchFilter,
         joined_entity: Entity,
-        organization_id: int,
-        project_ids: Sequence[int],
-        environments: Sequence[str],
+        snuba_params: SnubaParams,
     ) -> Condition:
         """
         Returns the basic lookup for a search filter.
         """
-        # note this might hit postgres to do queries on releases
-        raw_conditions, projects_to_filter, group_ids = format_search_filter(
-            search_filter,
-            params={
-                "organization_id": organization_id,
-                "project_id": project_ids,
-                "environment": environments,
-            },
+        dataset = Dataset.Events if joined_entity.name == ENTITY_EVENTS else Dataset.IssuePlatform
+        query_builder = UnresolvedQuery(
+            dataset=dataset, entity=joined_entity, snuba_params=snuba_params, params={}
         )
-        if not raw_conditions:
-            return None
-
-        item = raw_conditions[0]
-        if not isinstance(item, list):
-            raw_conditions = [raw_conditions]
-
-        query_builder = self.def_get_query_builder(joined_entity)
-        query_builder.default_filter_converter(search_filter)
-
-        output_conditions = []
-        for item in raw_conditions:
-            lhs = item[0]
-            if isinstance(lhs, str):
-                raw_column = map_field_name_from_format_search_filter(lhs)
-                lhs = query_builder.resolve_column(raw_column)
-            else:
-                # right now we are assuming lhs looks like ['isNull', ['user']]
-                # if there are more complex expressions we will need to handle them
-                raw_column = map_field_name_from_format_search_filter(lhs[1][0])
-                rhs = [query_builder.resolve_column(raw_column)]
-                if len(lhs[1]) > 1:
-                    # example item here: [['ifNull', ['date', "''"]], '>=', 1715707188000]
-                    # which has lhs ['ifNull', ['date', "''"]]
-                    # we need this to become Function('ifNull', [Column('date', entity), ''])
-                    rhs.append(lhs[1][1])
-                lhs = Function(lhs[0], rhs)
-
-            operator = Op(item[1])
-            value = item[2]
-            output_conditions.append(Condition(lhs, operator, value))
-
-        for entity in [joined_entity, self.entities["attrs"]]:
-            for name, value in [("project_id", projects_to_filter), ("group_id", group_ids)]:
-                if value:
-                    output_conditions.append(Condition(Column(name, entity), Op.IN, value))
-
-        if len(output_conditions) == 1:
-            return output_conditions[0]
-        return BooleanCondition(op=BooleanOp.AND, conditions=output_conditions)
+        query_builder.start = snuba_params.start
+        query_builder.end = snuba_params.end
+        return query_builder.convert_search_filter_to_condition(search_filter)
 
     def get_assigned(
         self, search_filter: SearchFilter, joined_entity: Entity, check_none=True
@@ -1318,20 +1270,45 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
             ],
         )
 
+    def get_unassigned_condition(
+        self,
+        search_filter: SearchFilter,
+        attr_entity: Entity,
+    ) -> Condition:
+        is_assigned = search_filter.value.raw_value is False
+        is_negation = search_filter.is_negation
+
+        check_assigned = (is_assigned and not is_negation) or (not is_assigned and is_negation)
+        if check_assigned:
+            return BooleanCondition(
+                op=BooleanOp.OR,
+                conditions=[
+                    Condition(Column("assignee_user_id", attr_entity), Op.IS_NOT_NULL),
+                    Condition(Column("assignee_team_id", attr_entity), Op.IS_NOT_NULL),
+                ],
+            )
+        return BooleanCondition(
+            op=BooleanOp.AND,
+            conditions=[
+                Condition(Column("assignee_user_id", attr_entity), Op.IS_NULL),
+                Condition(Column("assignee_team_id", attr_entity), Op.IS_NULL),
+            ],
+        )
+
     def get_suggested(self, search_filter: SearchFilter) -> Condition:
         """
         Returns the suggested lookup for a search filter.
         """
         attr_entity = self.entities["attrs"]
-        users = filter(lambda x: isinstance(x, RpcUser), search_filter.value.raw_value)
+        users = [x for x in search_filter.value.raw_value if isinstance(x, RpcUser)]
         user_ids = [user.id for user in users]
-        teams = filter(lambda x: isinstance(x, Team), search_filter.value.raw_value)
+        teams = [x for x in search_filter.value.raw_value if isinstance(x, Team)]
         team_ids = [team.id for team in teams]
 
         operator = Op.NOT_IN if search_filter.is_negation else Op.IN
         null_check_operator = Op.IS_NULL if search_filter.is_negation else Op.IS_NOT_NULL
 
-        conditions = []
+        conditions: list[Condition] = []
         if user_ids:
             suspect_commit_user = Condition(
                 Column("owner_suspect_commit_user_id", attr_entity), operator, user_ids
@@ -1476,23 +1453,12 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
             conditions=top_level_conditions,
         )
 
-    def def_get_query_builder(self, joined_entity: Entity) -> Condition:
-        dataset = Dataset.Events if joined_entity.alias == "e" else Dataset.IssuePlatform
-
-        return UnresolvedQuery(
-            dataset=dataset,
-            entity=joined_entity,
-            params={},
-        )
-
-    def get_message_condition(
-        self, search_filter: SearchFilter, joined_entity: Entity
-    ) -> Condition:
-        query_builder = self.def_get_query_builder(joined_entity)
-
-        # leverage discover logic internally here
-        dataset_config = DiscoverDatasetConfig(query_builder)
-        return dataset_config._message_filter_converter(search_filter)
+    sort_strategies = {
+        "new": "first_seen_score",
+        "date": "last_seen_score",
+        "freq": "times_seen",
+        "user": "user_count",
+    }
 
     def get_last_seen_aggregation(self, joined_entity: Entity) -> Function:
         return Function(
@@ -1510,15 +1476,116 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
                 ),
                 0,
             ],
-            alias="score",
+            alias=self.sort_strategies["date"],
+        )
+
+    def get_first_seen_aggregation(self) -> Function:
+        return Function(
+            "ifNull",
+            [
+                Function(
+                    "multiply",
+                    [
+                        Function(
+                            "toUInt64",
+                            [Function("max", [Column("group_first_seen", self.entities["attrs"])])],
+                        ),
+                        1000,
+                    ],
+                ),
+                0,
+            ],
+            alias=self.sort_strategies["new"],
+        )
+
+    def get_handled_condition(
+        self, search_filter: SearchFilter, joined_entity: Entity
+    ) -> Condition:
+        """
+        Returns the handled and unhandled lookup for a search filter.
+        Does not use the functions that Snuba has, instead replicates that logic
+        and queries the exception_stacks.mechanism_handled colunn directly
+        """
+        if search_filter.key.name == "error.handled":
+            check_handled = search_filter.value.raw_value == 1
+        elif search_filter.key.name == "error.unhandled":
+            check_handled = search_filter.value.raw_value == 0
+
+        if check_handled:
+            outer_function_operator = "arrayAll"
+            inner_function_operator = "or"
+            is_null_check = "isNull"
+            inner_equality_check = "notEquals"
+        else:
+            outer_function_operator = "arrayExists"
+            inner_function_operator = "and"
+            is_null_check = "isNotNull"
+            inner_equality_check = "equals"
+
+        return Condition(
+            Function(
+                outer_function_operator,
+                [
+                    Lambda(
+                        ["x"],
+                        Function(
+                            inner_function_operator,
+                            [
+                                Function(is_null_check, [Identifier("x")]),
+                                Function(
+                                    inner_equality_check,
+                                    [Function("assumeNotNull", [Identifier("x")]), 0],
+                                ),
+                            ],
+                        ),
+                    ),
+                    Column("exception_stacks.mechanism_handled", joined_entity),
+                ],
+            ),
+            Op.EQ,
+            1,
+        )
+
+    def get_priority_condition(
+        self, search_filter: SearchFilter, joined_entity: Entity
+    ) -> Condition:
+        """
+        Returns the priority lookup for a search filter.
+        """
+        return Condition(
+            Column("group_priority", self.entities["attrs"]), Op.IN, search_filter.value.raw_value
+        )
+
+    def get_first_release_condition(
+        self, search_filter: SearchFilter, projects: list[Project]
+    ) -> Condition:
+        """
+        Returns the first_release lookup for a search filter.
+        """
+        versions = search_filter.value.raw_value
+        releases = {
+            version: release_id
+            for version, release_id in Release.objects.filter(
+                organization=projects[0].organization_id, version__in=versions
+            ).values_list("version", "id")
+        }
+        # TODO: This is mostly around for legacy reasons - we should probably just
+        # raise a validation here an inform the user that they passed an invalid
+        # release
+        condition_values = list(releases.values())
+        if any(version not in releases for version in versions):
+            condition_values.append(-1)
+
+        return Condition(
+            Column("group_first_release", self.entities["attrs"]), Op.IN, condition_values
         )
 
     ISSUE_FIELD_NAME = "group_id"
 
     entities = {
-        "event": Entity("events", alias="e"),
-        "attrs": Entity("group_attributes", alias="g"),
-        "search_issues": Entity("search_issues", alias="si"),
+        "event": Entity(ENTITY_EVENTS, alias="e"),
+        "attrs": Entity(ENTITY_GROUP_ATTRIBUTES, alias="g"),
+        "search_issues": Entity(ENTITY_SEARCH_ISSUES, alias="si"),
     }
 
     group_conditions_lookup = {
@@ -1526,28 +1593,26 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
         "substatus": (get_basic_group_snuba_condition, Clauses.WHERE),
         "assigned_or_suggested": (get_assigned_or_suggested, Clauses.WHERE),
         "assigned_to": (get_assigned, Clauses.WHERE),
-        "message": (get_message_condition, Clauses.WHERE),
+        "unassigned": (get_unassigned_condition, Clauses.WHERE),
         "first_seen": (get_basic_group_snuba_condition, Clauses.WHERE),
         "last_seen": (get_last_seen_filter, Clauses.HAVING),
         "times_seen": (get_times_seen_filter, Clauses.HAVING),
+        "error.handled": (get_handled_condition, Clauses.WHERE),
+        "error.unhandled": (get_handled_condition, Clauses.WHERE),
+        "issue.priority": (get_priority_condition, Clauses.WHERE),
+        "first_release": (get_first_release_condition, Clauses.WHERE),
+        "firstRelease": (get_first_release_condition, Clauses.WHERE),
     }
-    first_seen = Column("group_first_seen", entities["attrs"])
-    times_seen_aggregation = Function("count", [], alias="times_seen")
 
     def get_sort_defs(self, entity):
         return {
             "date": self.get_last_seen_aggregation(entity),
-            "new": self.first_seen,
-            "freq": self.times_seen_aggregation,
-            "user": Function("uniq", [Column("tags[sentry:user]", entity)], "user_count"),
+            "new": self.get_first_seen_aggregation(),
+            "freq": Function("count", [], alias=self.sort_strategies["freq"]),
+            "user": Function(
+                "uniq", [Column("tags[sentry:user]", entity)], self.sort_strategies["user"]
+            ),
         }
-
-    sort_strategies = {
-        "new": "g.group_first_seen",
-        "date": "score",
-        "freq": "times_seen",
-        "user": "user_count",
-    }
 
     def should_check_search_issues(
         self, group_categories: Sequence[str], search_filters: Sequence[SearchFilter]
@@ -1584,6 +1649,7 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
         end = max([retention_date, end])
         return start, end, retention_date
 
+    @metrics.wraps("snuba.search.group_attributes.query")
     def query(
         self,
         projects: Sequence[Project],
@@ -1627,8 +1693,23 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
         # Check if any search filters are in POSTGRES_ONLY_SEARCH_FIELDS
         search_filters = search_filters or ()
         group_ids_to_pass_to_snuba = None
-        if any(sf.key.name in POSTGRES_ONLY_SEARCH_FIELDS for sf in search_filters):
-            group_ids_to_pass_to_snuba = list(group_queryset.values_list("id", flat=True))
+        too_many_candidates = False
+        max_candidates = options.get("snuba.search.max-pre-snuba-candidates")
+        with sentry_sdk.start_span(op="snuba_group_attributes_query") as span:
+            if any(sf.key.name in POSTGRES_ONLY_SEARCH_FIELDS for sf in search_filters):
+                group_ids_to_pass_to_snuba = list(
+                    group_queryset.using_replica().values_list("id", flat=True)[
+                        : max_candidates + 1
+                    ]
+                )
+                span.set_data("Max Candidates", max_candidates)
+                span.set_data("Result Size", len(group_ids_to_pass_to_snuba))
+
+                if too_many_candidates := (len(group_ids_to_pass_to_snuba) > max_candidates):
+                    metrics.incr(
+                        "snuba.search.group_attributes.too_many_candidates", skip_internal=False
+                    )
+                    group_ids_to_pass_to_snuba = None
 
         # remove the search filters that are only for postgres
         search_filters = [
@@ -1636,7 +1717,6 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
         ]
 
         organization = projects[0].organization
-        project_ids = [p.id for p in projects]
 
         event_entity = self.entities["event"]
         attr_entity = self.entities["attrs"]
@@ -1654,18 +1734,20 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
             entities_to_check.append(search_issues_entity)
 
         for joined_entity in entities_to_check:
-            is_errors = joined_entity.alias == "e"
+            is_errors = joined_entity.name == ENTITY_EVENTS
             where_conditions = [
                 Condition(Column("project_id", joined_entity), Op.IN, [p.id for p in projects]),
                 Condition(Column("project_id", attr_entity), Op.IN, [p.id for p in projects]),
                 Condition(Column("timestamp", joined_entity), Op.GTE, start),
                 Condition(Column("timestamp", joined_entity), Op.LT, end),
             ]
+
             having = []
             # if we need to prefetch from postgres, we add filter by the group ids
             if group_ids_to_pass_to_snuba is not None:
                 # will not find any matches, we can return early
                 if len(group_ids_to_pass_to_snuba) == 0:
+                    metrics.incr("snuba.search.group_attributes.no_candidates", skip_internal=False)
                     return self.empty_result
 
                 # limit groups and events to the group ids
@@ -1688,6 +1770,15 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
                 # we handle the date filter with calculate_start_end
                 if search_filter.key.name in ["issue.category", "issue.type", "date"]:
                     pass
+                # handle first_release filter separately
+                elif search_filter.key.name in FIRST_RELEASE_FILTERS:
+                    where_conditions.append(
+                        self.get_first_release_condition(search_filter, projects)
+                    )
+                elif search_filter.key.name == "unassigned":
+                    where_conditions.append(
+                        self.get_unassigned_condition(search_filter, attr_entity)
+                    )
                 elif fn:
                     # dynamic lookup of what clause to use
                     if clause == Clauses.WHERE:
@@ -1698,7 +1789,17 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
                         raise InvalidQueryForExecutor(f"Invalid clause {clause}")
                 else:
                     condition = self.get_basic_event_snuba_condition(
-                        search_filter, joined_entity, organization.id, project_ids, environments
+                        search_filter,
+                        joined_entity,
+                        SnubaParams(
+                            organization=organization,
+                            projects=projects,
+                            user=actor,
+                            start=start,
+                            end=end,
+                            environments=environments,
+                            teams=[],  # may need to change, tbd
+                        ),
                     )
                     if condition is not None:
                         where_conditions.append(condition)
@@ -1706,22 +1807,22 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
             # handle types based on issue.type and issue.category
             if not is_errors:
                 raw_group_types = group_types_from(search_filters)
-                if raw_group_types is not None:
-                    # no possible groups, return empty
-                    if len(raw_group_types) == 0:
-                        return self.empty_result
-
-                    # filter out the group types that are not visible to the org/user
-                    group_types = [
-                        gt.type_id
-                        for gt in grouptype.registry.get_visible(organization, actor)
-                        if gt.type_id in raw_group_types
-                    ]
-                    where_conditions.append(
-                        Condition(Column("occurrence_type_id", joined_entity), Op.IN, group_types)
+                # no possible groups, return empty
+                if len(raw_group_types) == 0:
+                    metrics.incr(
+                        "snuba.search.group_attributes.no_possible_groups", skip_internal=False
                     )
+                    return self.empty_result
 
-            sort_func = self.get_sort_defs(joined_entity)[sort_by]
+                # filter out the group types that are not visible to the org/user
+                group_types = [
+                    gt.type_id
+                    for gt in grouptype.registry.get_visible(organization, actor)
+                    if gt.type_id in raw_group_types
+                ]
+                where_conditions.append(
+                    Condition(Column("occurrence_type_id", joined_entity), Op.IN, group_types)
+                )
 
             if environments:
                 where_conditions.append(
@@ -1729,6 +1830,8 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
                         Column("environment", joined_entity), Op.IN, [e.name for e in environments]
                     )
                 )
+
+            sort_func = self.get_sort_defs(joined_entity)[sort_by]
 
             if cursor is not None:
                 op = Op.GTE if cursor.is_prev else Op.LTE
@@ -1744,13 +1847,15 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
             select.append(sort_func)
 
             query = Query(
-                match=Join([Relationship(joined_entity, "attributes", attr_entity)]),
+                match=Join([Relationship(joined_entity, "attributes_inner", attr_entity)]),
                 select=select,
                 where=where_conditions,
                 groupby=groupby,
                 having=having,
-                orderby=[OrderBy(sort_func, direction=Direction.DESC)],
-                limit=Limit(limit + 1),
+                orderby=[
+                    OrderBy(dataclasses.replace(sort_func, alias=None), direction=Direction.DESC)
+                ],
+                limit=Limit(min(limit + 1, MAX_SNUBA_ELEMENTS)),
             )
             dataset = Dataset.Events.value if is_errors else Dataset.IssuePlatform.value
             request = Request(
@@ -1763,7 +1868,7 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
 
             if count_hits:
                 hits_query = Query(
-                    match=Join([Relationship(joined_entity, "attributes", attr_entity)]),
+                    match=Join([Relationship(joined_entity, "attributes_inner", attr_entity)]),
                     select=[
                         Function("uniq", [Column("group_id", attr_entity)], alias="count"),
                     ],
@@ -1791,6 +1896,17 @@ class GroupAttributesPostgresSnubaQueryExecutor(PostgresSnubaQueryExecutor):
                 k += 1
                 count += bulk_result[k]["data"][0]["count"]
             k += 1
+
+        metrics.distribution("snuba.search.group_attributes.num_snuba_results", len(data))
+
+        if too_many_candidates:
+            # If we had too many candidates to reasonably pass down to snuba,
+            # we need to apply the Postgres filter as a post-filtering step.
+            filtered_group_ids = group_queryset.filter(
+                id__in=[group["g.group_id"] for group in data]
+            ).values_list("id", flat=True)
+
+            data = [group for group in data if group["g.group_id"] in filtered_group_ids]
 
         paginator_results = SequencePaginator(
             [(row[self.sort_strategies[sort_by]], row["g.group_id"]) for row in data],

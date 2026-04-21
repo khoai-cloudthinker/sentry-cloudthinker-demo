@@ -8,6 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from sentry.api.endpoints.organization_releases import ReleaseSerializerWithProjects
+from sentry.api.release_search import FINALIZED_KEY
 from sentry.api.serializers.rest_framework.release import ReleaseHeadCommitSerializer
 from sentry.auth import access
 from sentry.constants import BAD_RELEASE_CHARS, MAX_COMMIT_LENGTH, MAX_VERSION_LENGTH
@@ -330,7 +331,7 @@ class OrganizationReleaseListTest(APITestCase, BaseMetricsTestCase):
 
         release2 = Release.objects.create(
             organization_id=org.id,
-            version="sdfsdfsdf",
+            version="release2",
             date_added=datetime(2013, 8, 13, 3, 8, 24, 880386, tzinfo=UTC),
         )
         release2.add_project(project)
@@ -346,11 +347,54 @@ class OrganizationReleaseListTest(APITestCase, BaseMetricsTestCase):
         response = self.get_success_response(self.organization.slug, query=f"{RELEASE_ALIAS}:baz")
         self.assert_expected_versions(response, [])
 
+        response = self.get_success_response(
+            self.organization.slug, query=f"{RELEASE_ALIAS}:[foobar]"
+        )
+        self.assert_expected_versions(response, [release])
+
+        response = self.get_success_response(
+            self.organization.slug, query=f"{RELEASE_ALIAS}:[foobar,release2]"
+        )
+        self.assert_expected_versions(response, [release, release2])
+
         # NOT release
         response = self.get_success_response(
             self.organization.slug, query=f"!{RELEASE_ALIAS}:foobar"
         )
         self.assert_expected_versions(response, [release2])
+
+        response = self.get_success_response(
+            self.organization.slug, query=f"!{RELEASE_ALIAS}:[foobar]"
+        )
+        self.assert_expected_versions(response, [release2])
+
+        response = self.get_success_response(
+            self.organization.slug, query=f"!{RELEASE_ALIAS}:[foobar,release2]"
+        )
+        self.assert_expected_versions(response, [])
+
+    def test_latest_release_filter(self):
+        self.login_as(user=self.user)
+
+        project1 = self.create_project(teams=[self.team], organization=self.organization)
+        project2 = self.create_project(teams=[self.team], organization=self.organization)
+
+        self.create_release(version="test@2.2", project=project1)
+        self.create_release(version="test@2.2-alpha", project=project1)
+        project1_latest_release = self.create_release(version="test@2.2+122", project=project1)
+        self.create_release(version="test@20.2.8", project=project2)
+        project2_latest_release = self.create_release(version="test@21.0.0", project=project2)
+
+        response = self.get_success_response(
+            self.organization.slug, query=f"{RELEASE_ALIAS}:latest"
+        )
+        self.assert_expected_versions(
+            response,
+            [
+                project2_latest_release,
+                project1_latest_release,
+            ],
+        )
 
     def test_query_filter_suffix(self):
         user = self.create_user(is_staff=False, is_superuser=False)
@@ -778,6 +822,77 @@ class OrganizationReleaseListTest(APITestCase, BaseMetricsTestCase):
         assert response.status_code == 200, response.content
         assert len(response.data) == 1
 
+    def test_disallow_archive_release_when_no_open_membership(self):
+        release = self.create_release(project=self.project, version="test@1.0")
+
+        # disable Open Membership
+        self.organization.flags.allow_joinleave = False
+        self.organization.save()
+
+        # user has no access to all the projects
+        user_no_team = self.create_user(is_superuser=False)
+        self.create_member(
+            user=user_no_team, organization=self.organization, role="member", teams=[]
+        )
+        self.login_as(user_no_team)
+
+        url = reverse(
+            "sentry-api-0-organization-releases",
+            kwargs={"organization_id_or_slug": self.organization.slug},
+        )
+
+        # trying to archive the release
+        response = self.client.post(
+            url,
+            format="json",
+            data={
+                "version": release.version,
+                "projects": [],
+                "status": "archived",
+            },
+        )
+        assert response.status_code == 400
+        assert b"You do not have permission to one of the projects: bar" in response.content
+
+    def test_disallow_projects_update_for_release_when_no_open_membership(self):
+        team1 = self.create_team(organization=self.organization)
+        team2 = self.create_team(organization=self.organization)
+
+        project1 = self.create_project(
+            name="not_yours", teams=[team1], organization=self.organization
+        )
+        project2 = self.create_project(teams=[team2], organization=self.organization)
+
+        release = self.create_release(project=project1, version="test@1.0")
+
+        # disable Open Membership
+        self.organization.flags.allow_joinleave = False
+        self.organization.save()
+
+        # user has no access to projects of team1
+        user_team2 = self.create_user(is_superuser=False)
+        self.create_member(
+            user=user_team2, organization=self.organization, role="member", teams=[team2]
+        )
+        self.login_as(user_team2)
+
+        url = reverse(
+            "sentry-api-0-organization-releases",
+            kwargs={"organization_id_or_slug": self.organization.slug},
+        )
+
+        # trying to update projects of the release
+        response = self.client.post(
+            url,
+            format="json",
+            data={
+                "version": release.version,
+                "projects": [project2.slug],
+            },
+        )
+        assert response.status_code == 400
+        assert b"You do not have permission to one of the projects: not_yours" in response.content
+
 
 class OrganizationReleasesStatsTest(APITestCase):
     endpoint = "sentry-api-0-organization-releases-stats"
@@ -952,6 +1067,42 @@ class OrganizationReleasesStatsTest(APITestCase):
             self.organization.slug, query=f"{SEMVER_PACKAGE_ALIAS}:test"
         )
         assert [r["version"] for r in response.data] == [release_2.version, release_1.version]
+
+    def test_finalized_filter(self):
+        self.login_as(user=self.user)
+
+        release_1 = self.create_release(
+            version="test@1.2.3", date_released=datetime(2013, 8, 13, 3, 8, 24, 880386, tzinfo=UTC)
+        )
+        release_2 = self.create_release(version="test@1.2.4", date_released=None)
+        release_3 = self.create_release(version="test2@1.2.5", date_released=None)
+        release_4 = self.create_release(version="test2@1.2.6")
+
+        url = reverse(
+            "sentry-api-0-organization-releases",
+            kwargs={"organization_id_or_slug": self.organization.slug},
+        )
+        response = self.client.get(url + f"?query={FINALIZED_KEY}:true", format="json")
+
+        assert response.status_code == 200, response.content
+        assert len(response.data) == 1
+        assert [r["version"] for r in response.data] == [release_1.version]
+
+        response = self.client.get(url + f"?query={FINALIZED_KEY}:false", format="json")
+        assert [r["version"] for r in response.data] == [
+            release_4.version,
+            release_3.version,
+            release_2.version,
+        ]
+
+        # if anything besides "true" or "false" is parsed, return all releases
+        response = self.client.get(url + f"?query={FINALIZED_KEY}:wrong_value", format="json")
+        assert [r["version"] for r in response.data] == [
+            release_4.version,
+            release_3.version,
+            release_2.version,
+            release_1.version,
+        ]
 
     def test_release_stage_filter(self):
         self.login_as(user=self.user)
@@ -1149,6 +1300,7 @@ class OrganizationReleaseCreateTest(APITestCase):
         team = self.create_team(organization=org)
         project = self.create_project(name="foo", organization=org, teams=[team])
         project2 = self.create_project(name="bar", organization=org, teams=[team])
+        project3 = self.create_project(name="bar2", organization=org, teams=[team])
 
         self.create_member(teams=[team], user=user, organization=org)
         self.login_as(user=user)
@@ -1159,6 +1311,73 @@ class OrganizationReleaseCreateTest(APITestCase):
         response = self.client.post(
             url,
             data={"version": "1.2.1", "projects": [project.slug, project2.slug]},
+            HTTP_USER_AGENT="sentry-cli/2.77.4",
+        )
+
+        assert response.status_code == 201, response.content
+        assert response.data["version"]
+
+        release = Release.objects.get(
+            version=response.data["version"], user_agent="sentry-cli/2.77.4"
+        )
+        assert not release.owner_id
+        assert release.organization == org
+        assert ReleaseProject.objects.filter(release=release, project=project).exists()
+        assert ReleaseProject.objects.filter(release=release, project=project2).exists()
+        assert not ReleaseProject.objects.filter(release=release, project=project3).exists()
+
+    def test_minimal_with_id(self):
+        user = self.create_user(is_staff=False, is_superuser=False)
+        org = self.create_organization()
+        org.flags.allow_joinleave = False
+        org.save()
+
+        team = self.create_team(organization=org)
+        project = self.create_project(name="foo", organization=org, teams=[team])
+        project2 = self.create_project(name="bar", organization=org, teams=[team])
+
+        self.create_member(teams=[team], user=user, organization=org)
+        self.login_as(user=user)
+
+        url = reverse(
+            "sentry-api-0-organization-releases", kwargs={"organization_id_or_slug": org.slug}
+        )
+        response = self.client.post(
+            url,
+            data={"version": "1.2.1", "projects": [project.id, project2.id]},
+            HTTP_USER_AGENT="sentry-cli/2.77.4",
+        )
+
+        assert response.status_code == 201, response.content
+        assert response.data["version"]
+
+        release = Release.objects.get(
+            version=response.data["version"], user_agent="sentry-cli/2.77.4"
+        )
+        assert not release.owner_id
+        assert release.organization == org
+        assert ReleaseProject.objects.filter(release=release, project=project).exists()
+        assert ReleaseProject.objects.filter(release=release, project=project2).exists()
+
+    def test_minimal_with_slug_and_id(self):
+        user = self.create_user(is_staff=False, is_superuser=False)
+        org = self.create_organization()
+        org.flags.allow_joinleave = False
+        org.save()
+
+        team = self.create_team(organization=org)
+        project = self.create_project(name="foo", organization=org, teams=[team])
+        project2 = self.create_project(name="bar", organization=org, teams=[team])
+
+        self.create_member(teams=[team], user=user, organization=org)
+        self.login_as(user=user)
+
+        url = reverse(
+            "sentry-api-0-organization-releases", kwargs={"organization_id_or_slug": org.slug}
+        )
+        response = self.client.post(
+            url,
+            data={"version": "1.2.1", "projects": [project.id, project2.slug]},
             HTTP_USER_AGENT="sentry-cli/2.77.4",
         )
 
@@ -1614,7 +1833,7 @@ class OrganizationReleaseCreateTest(APITestCase):
             url, data={"version": "1.2.1", "projects": [project.slug, "banana"]}
         )
         assert response.status_code == 400
-        assert b"Invalid project slugs" in response.content
+        assert b"Invalid project ids or slugs" in response.content
 
     def test_project_permissions(self):
         user = self.create_user(is_staff=False, is_superuser=False)
@@ -1661,7 +1880,7 @@ class OrganizationReleaseCreateTest(APITestCase):
         )
 
         assert response.status_code == 400
-        assert b"Invalid project slugs" in response.content
+        assert b"Invalid project ids or slugs" in response.content
 
         response = self.client.post(url, data={"version": "1.2.1", "projects": [project1.slug]})
 
@@ -1764,7 +1983,7 @@ class OrganizationReleaseCreateTest(APITestCase):
             wrong_org_token_str = generate_token(org2.slug, "")
             OrgAuthToken.objects.create(
                 organization_id=org2.id,
-                name="token 1",
+                name="org2 token 1",
                 token_hashed=hash_token(wrong_org_token_str),
                 token_last_characters="ABCD",
                 scope_list=["org:ci"],
@@ -1782,7 +2001,7 @@ class OrganizationReleaseCreateTest(APITestCase):
             good_token_str = generate_token(org.slug, "")
             OrgAuthToken.objects.create(
                 organization_id=org.id,
-                name="token 1",
+                name="token 2",
                 token_hashed=hash_token(good_token_str),
                 token_last_characters="ABCD",
                 scope_list=["org:ci"],
@@ -1913,6 +2132,57 @@ class OrganizationReleaseCommitRangesTest(SetRefsTestCase):
 
         response = self.client.post(
             self.url, data={"version": "1", "refs": refs, "projects": [self.project.slug]}
+        )
+
+        assert response.status_code == 201
+
+        release = Release.objects.get(version="1", organization=self.org)
+
+        commits = Commit.objects.all().order_by("id")
+        self.assert_commit(commits[0], "current-commit-id")
+        self.assert_commit(commits[1], "current-commit-id-2")
+        self.assert_commit(commits[2], "current-commit-id-3")
+
+        head_commits = ReleaseHeadCommit.objects.all()
+        self.assert_head_commit(head_commits[0], "current-commit-id-3", release_id=release.id)
+
+        refs_expected = [
+            {
+                "repository": "test/repo",
+                "previousCommit": "previous-commit-id",
+                "commit": "current-commit-id",
+            },
+            {
+                "repository": "test/repo",
+                "previousCommit": "previous-commit-id-2",
+                "commit": "current-commit-id-2",
+            },
+            {
+                "repository": "test/repo",
+                "previousCommit": "previous-commit-id-3",
+                "commit": "current-commit-id-3",
+            },
+        ]
+        self.assert_fetch_commits(mock_fetch_commits, None, release.id, refs_expected)
+
+    @patch("sentry.tasks.commits.fetch_commits")
+    def test_simple_with_project_id(self, mock_fetch_commits):
+        refs = [
+            {
+                "repository": "test/repo",
+                "previousCommit": None,
+                "commit": "previous-commit-id..current-commit-id",
+            },
+            {
+                "repository": "test/repo",
+                "previousCommit": "previous-commit-will-be-ignored",
+                "commit": "previous-commit-id-2..current-commit-id-2",
+            },
+            {"repository": "test/repo", "commit": "previous-commit-id-3..current-commit-id-3"},
+        ]
+
+        response = self.client.post(
+            self.url, data={"version": "1", "refs": refs, "projects": [self.project.id]}
         )
 
         assert response.status_code == 201

@@ -7,15 +7,14 @@ import {render, screen, userEvent} from 'sentry-test/reactTestingLibrary';
 import ProjectTeamAccess from 'sentry/views/projectDetail/projectTeamAccess';
 
 describe('ProjectDetail > ProjectTeamAccess', function () {
-  const {organization, routerContext} = initializeOrg();
+  const {organization} = initializeOrg();
 
   it('renders a list', function () {
     render(
       <ProjectTeamAccess
         organization={organization}
         project={ProjectFixture({teams: [TeamFixture()]})}
-      />,
-      {context: routerContext}
+      />
     );
 
     expect(screen.getByText('Team Access')).toBeInTheDocument();
@@ -27,8 +26,7 @@ describe('ProjectDetail > ProjectTeamAccess', function () {
       <ProjectTeamAccess
         organization={organization}
         project={ProjectFixture({teams: [TeamFixture()]})}
-      />,
-      {context: routerContext}
+      />
     );
 
     expect(screen.getByRole('link', {name: '#team-slug'})).toHaveAttribute(
@@ -38,9 +36,7 @@ describe('ProjectDetail > ProjectTeamAccess', function () {
   });
 
   it('display the right empty state with access', function () {
-    render(<ProjectTeamAccess organization={organization} project={ProjectFixture()} />, {
-      context: routerContext,
-    });
+    render(<ProjectTeamAccess organization={organization} project={ProjectFixture()} />);
 
     expect(screen.getByRole('button', {name: 'Assign Team'})).toHaveAttribute(
       'href',
@@ -53,10 +49,12 @@ describe('ProjectDetail > ProjectTeamAccess', function () {
       <ProjectTeamAccess
         organization={{...organization, access: []}}
         project={ProjectFixture({teams: []})}
-      />,
-      {context: routerContext}
+      />
     );
-    expect(screen.getByRole('button', {name: 'Assign Team'})).toBeDisabled();
+    expect(screen.getByRole('button', {name: 'Assign Team'})).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
   });
 
   it('collapses more than 5 teams', async function () {
@@ -74,8 +72,7 @@ describe('ProjectDetail > ProjectTeamAccess', function () {
             TeamFixture({slug: 'team7'}),
           ],
         })}
-      />,
-      {context: routerContext}
+      />
     );
 
     expect(screen.getAllByTestId('badge-display-name')).toHaveLength(5);
@@ -98,8 +95,7 @@ describe('ProjectDetail > ProjectTeamAccess', function () {
             TeamFixture({slug: 'a'}),
           ],
         })}
-      />,
-      {context: routerContext}
+      />
     );
 
     const badges = screen.getAllByTestId('badge-display-name');
