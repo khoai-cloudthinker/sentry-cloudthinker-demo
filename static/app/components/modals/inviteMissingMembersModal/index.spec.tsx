@@ -1,3 +1,4 @@
+import type {PropsWithChildren} from 'react';
 import styled from '@emotion/styled';
 import {MissingMembersFixture} from 'sentry-fixture/missingMembers';
 import {OrganizationFixture} from 'sentry-fixture/organization';
@@ -8,7 +9,7 @@ import selectEvent from 'sentry-test/selectEvent';
 
 import {makeCloseButton} from 'sentry/components/globalModal/components';
 import type {InviteMissingMembersModalProps} from 'sentry/components/modals/inviteMissingMembersModal';
-import InviteMissingMembersModal from 'sentry/components/modals/inviteMissingMembersModal';
+import {InviteMissingMembersModal} from 'sentry/components/modals/inviteMissingMembersModal';
 import TeamStore from 'sentry/stores/teamStore';
 import type {OrgRole} from 'sentry/types/organization';
 
@@ -37,7 +38,7 @@ describe('InviteMissingMembersModal', function () {
   TeamStore.loadInitialData([team]);
   const missingMembers = MissingMembersFixture();
 
-  const styledWrapper = styled(c => c.children);
+  const styledWrapper = styled((c: PropsWithChildren) => c.children);
   const modalProps: InviteMissingMembersModalProps = {
     Body: styledWrapper(),
     Header: p => <span>{p.children}</span>,

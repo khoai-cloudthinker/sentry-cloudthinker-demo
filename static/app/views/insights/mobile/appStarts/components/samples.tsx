@@ -1,8 +1,8 @@
 import {useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
+import {SegmentedControl} from 'sentry/components/core/segmentedControl';
 import ErrorBoundary from 'sentry/components/errorBoundary';
-import {SegmentedControl} from 'sentry/components/segmentedControl';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import {trackAnalytics} from 'sentry/utils/analytics';
@@ -22,7 +22,7 @@ import {ModuleName} from 'sentry/views/insights/types';
 const EVENT = 'event';
 const SPANS = 'spans';
 
-export function SamplesTables({transactionName}) {
+export function SamplesTables({transactionName}: any) {
   const [sampleType, setSampleType] = useState<typeof EVENT | typeof SPANS>(SPANS);
   const {primaryRelease, secondaryRelease} = useReleaseSelection();
   const organization = useOrganization();
@@ -94,7 +94,7 @@ export function SamplesTables({transactionName}) {
             });
             setSampleType(value);
           }}
-          defaultValue={SPANS}
+          value={sampleType}
           aria-label={t('Sample Type Selection')}
         >
           <SegmentedControl.Item key={SPANS}>{t('By Spans')}</SegmentedControl.Item>

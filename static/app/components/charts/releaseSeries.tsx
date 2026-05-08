@@ -15,14 +15,14 @@ import type {Series} from 'sentry/types/echarts';
 import type {WithRouterProps} from 'sentry/types/legacyReactRouter';
 import type {Organization} from 'sentry/types/organization';
 import {escape} from 'sentry/utils';
-import {getFormattedDate, getUtcDateString} from 'sentry/utils/dates';
+import {getFormat, getFormattedDate, getUtcDateString} from 'sentry/utils/dates';
 import parseLinkHeader from 'sentry/utils/parseLinkHeader';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 import {formatVersion} from 'sentry/utils/versions/formatVersion';
 import withApi from 'sentry/utils/withApi';
 import withOrganization from 'sentry/utils/withOrganization';
 // eslint-disable-next-line no-restricted-imports
 import withSentryRouter from 'sentry/utils/withSentryRouter';
+import {makeReleasesPathname} from 'sentry/views/releases/utils/pathnames';
 
 type ReleaseMetaBasic = {
   date: string;
@@ -31,8 +31,8 @@ type ReleaseMetaBasic = {
 
 type ReleaseConditions = {
   end: DateString;
-  environment: Readonly<string[]>;
-  project: Readonly<number[]>;
+  environment: readonly string[];
+  project: readonly number[];
   start: DateString;
   cursor?: string;
   query?: string;
@@ -48,7 +48,7 @@ function getOrganizationReleases(
 ) {
   const query: Record<string, string> = {};
   Object.keys(conditions).forEach(key => {
-    let value = conditions[key];
+    let value = (conditions as any)[key];
     if (value && (key === 'start' || key === 'end')) {
       value = getUtcDateString(value);
     }
@@ -76,9 +76,9 @@ export interface ReleaseSeriesProps extends WithRouterProps {
   api: Client;
   children: (s: State) => React.ReactNode;
   end: DateString;
-  environments: Readonly<string[]>;
+  environments: readonly string[];
   organization: Organization;
-  projects: Readonly<number[]>;
+  projects: readonly number[];
   start: DateString;
   theme: Theme;
   emphasizeReleases?: string[];
@@ -119,7 +119,7 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
     }
   }
 
-  componentDidUpdate(prevProps) {
+  componentDidUpdate(prevProps: any) {
     const {enabled = true} = this.props;
 
     if (
@@ -143,7 +143,7 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
     this.props.api.clear();
   }
 
-  _isMounted: boolean = false;
+  _isMounted = false;
 
   async fetchData() {
     const {
@@ -193,7 +193,7 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
     }
   }
 
-  setReleasesWithSeries(releases) {
+  setReleasesWithSeries(releases: any) {
     const {emphasizeReleases = []} = this.props;
     const releaseSeries: Series[] = [];
 
@@ -222,7 +222,7 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
     });
   }
 
-  getReleaseSeries = (releases, lineStyle = {}) => {
+  getReleaseSeries = (releases: any, lineStyle = {}) => {
     const {
       organization,
       router,
@@ -258,20 +258,21 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
       label: {
         show: false,
       },
-      data: releases.map(release => ({
+      data: releases.map((release: any) => ({
         xAxis: +new Date(release.date),
         name: formatVersion(release.version, true),
         value: formatVersion(release.version, true),
+
         onClick: () => {
-          router.push(
-            normalizeUrl({
-              pathname: `/organizations/${
-                organization.slug
-              }/releases/${encodeURIComponent(release.version)}/`,
-              query,
-            })
-          );
+          router.push({
+            pathname: makeReleasesPathname({
+              organization,
+              path: `/${encodeURIComponent(release.version)}/`,
+            }),
+            query,
+          });
         },
+
         label: {
           formatter: () => formatVersion(release.version, true),
         },
@@ -286,9 +287,13 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
           // XXX using this.props here as this function does not get re-run
           // unless projects are changed. Using a closure variable would result
           // in stale values.
-          const time = getFormattedDate(data.value, 'MMM D, YYYY LT', {
-            local: !this.props.utc,
-          });
+          const time = getFormattedDate(
+            data.value,
+            getFormat({timeZone: true, year: true}),
+            {
+              local: !this.props.utc,
+            }
+          );
           const version = escape(formatVersion(data.name, true));
           return [
             '<div class="tooltip-series">',
@@ -306,6 +311,7 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
     });
 
     return {
+      id: 'release-lines',
       seriesName: 'Releases',
       color: theme.purple200,
       data: [],
@@ -314,11 +320,11 @@ class ReleaseSeries extends Component<ReleaseSeriesProps, State> {
   };
 
   render() {
-    const {children} = this.props;
+    const {children, enabled = true} = this.props;
 
     return children({
-      releases: this.state.releases,
-      releaseSeries: this.state.releaseSeries,
+      releases: enabled ? this.state.releases : [],
+      releaseSeries: enabled ? this.state.releaseSeries : [],
     });
   }
 }

@@ -115,7 +115,7 @@ class ChartZoom extends Component<Props> {
    * Save current period state from period in props to be used
    * in handling chart's zoom history state
    */
-  saveCurrentPeriod = props => {
+  saveCurrentPeriod = (props: any) => {
     this.currentPeriod = {
       period: props.period,
       start: getDate(props.start),
@@ -132,7 +132,7 @@ class ChartZoom extends Component<Props> {
    *
    * Saves a callback function to be called after chart animation is completed
    */
-  setPeriod = ({period, start, end}, saveHistory = false) => {
+  setPeriod = ({period, start, end}: any, saveHistory = false) => {
     const {router, onZoom, usePageDate, saveOnZoom} = this.props;
     const startFormatted = getDate(start);
     const endFormatted = getDate(end);
@@ -154,38 +154,36 @@ class ChartZoom extends Component<Props> {
       end: endFormatted,
     });
 
-    this.zooming = () => {
-      if (usePageDate && router) {
-        const newQuery = {
-          ...router.location.query,
-          pageStart: start ? getUtcDateString(start) : undefined,
-          pageEnd: end ? getUtcDateString(end) : undefined,
-          pageStatsPeriod: period ?? undefined,
-        };
+    if (usePageDate && router) {
+      const newQuery = {
+        ...router.location.query,
+        pageStart: start ? getUtcDateString(start) : undefined,
+        pageEnd: end ? getUtcDateString(end) : undefined,
+        pageStatsPeriod: period ?? undefined,
+      };
 
-        // Only push new location if query params has changed because this will cause a heavy re-render
-        if (qs.stringify(newQuery) !== qs.stringify(router.location.query)) {
-          router.push({
-            pathname: router.location.pathname,
-            query: newQuery,
-          });
-        }
-      } else {
-        updateDateTime(
-          {
-            period,
-            start: startFormatted
-              ? getUtcToLocalDateObject(startFormatted)
-              : startFormatted,
-            end: endFormatted ? getUtcToLocalDateObject(endFormatted) : endFormatted,
-          },
-          router,
-          {save: saveOnZoom}
-        );
+      // Only push new location if query params has changed because this will cause a heavy re-render
+      if (qs.stringify(newQuery) !== qs.stringify(router.location.query)) {
+        router.push({
+          pathname: router.location.pathname,
+          query: newQuery,
+        });
       }
+    } else {
+      updateDateTime(
+        {
+          period,
+          start: startFormatted
+            ? getUtcToLocalDateObject(startFormatted)
+            : startFormatted,
+          end: endFormatted ? getUtcToLocalDateObject(endFormatted) : endFormatted,
+        },
+        router,
+        {save: saveOnZoom}
+      );
+    }
 
-      this.saveCurrentPeriod({period, start, end});
-    };
+    this.saveCurrentPeriod({period, start, end});
   };
 
   /**
@@ -200,7 +198,7 @@ class ChartZoom extends Component<Props> {
     this.$chart.addEventListener('mousedown', this.handleMouseDown);
   };
 
-  handleKeyDown = evt => {
+  handleKeyDown = (evt: any) => {
     if (!this.chart) {
       return;
     }
@@ -225,7 +223,7 @@ class ChartZoom extends Component<Props> {
    *
    * Updates URL state to reflect initial params
    */
-  handleZoomRestore = (evt, chart) => {
+  handleZoomRestore = (evt: any, chart: any) => {
     if (this.isCancellingZoom) {
       // If this restore is caused by a zoom cancel, do not run handlers!
       // The regular handler restores to the earliest point in the zoom history
@@ -263,7 +261,7 @@ class ChartZoom extends Component<Props> {
     document.body.removeEventListener('keydown', this.handleKeyDown, true);
   };
 
-  handleDataZoom = (evt, chart) => {
+  handleDataZoom = (evt: any, chart: any) => {
     const model = chart.getModel();
     const {startValue, endValue} = model._payload.batch[0];
 
@@ -290,19 +288,10 @@ class ChartZoom extends Component<Props> {
 
   /**
    * Chart event when *any* rendering+animation finishes
-   *
-   * `this.zooming` acts as a callback function so that
-   * we can let the native zoom animation on the chart complete
-   * before we update URL state and re-render
    */
-  handleChartFinished = (_props, chart) => {
-    if (typeof this.zooming === 'function') {
-      this.zooming();
-      this.zooming = null;
-    }
-
+  handleChartFinished = (_props: any, chart: any) => {
     // This attempts to activate the area zoom toolbox feature
-    const zoom = chart._componentsViews?.find(c => c._features?.dataZoom);
+    const zoom = chart._componentsViews?.find((c: any) => c._features?.dataZoom);
     if (zoom && !zoom._features.dataZoom._isZoomActive) {
       // Calling dispatchAction will re-trigger handleChartFinished
       chart.dispatchAction({
@@ -344,6 +333,7 @@ class ChartZoom extends Component<Props> {
         utc,
         start,
         end,
+        isGroupedByDate: true,
         ...props,
       });
     }

@@ -31,10 +31,11 @@ interface TransactionSearchQueryBuilderProps {
   searchSource: string;
   datetime?: PageFilters['datetime'];
   disableLoadingTags?: boolean;
+  disallowFreeText?: boolean;
   filterKeyMenuWidth?: number;
   onSearch?: (query: string, state: CallbackSearchState) => void;
   placeholder?: string;
-  projects?: PageFilters['projects'] | Readonly<number[]>;
+  projects?: PageFilters['projects'] | readonly number[];
   trailingItems?: React.ReactNode;
 }
 
@@ -45,6 +46,7 @@ export function TransactionSearchQueryBuilder({
   onSearch,
   placeholder,
   projects,
+  disallowFreeText = true,
   disableLoadingTags,
   filterKeyMenuWidth,
   trailingItems,
@@ -135,7 +137,7 @@ export function TransactionSearchQueryBuilder({
       searchSource={searchSource}
       filterKeySections={filterKeySections}
       getTagValues={getTransactionFilterTagValues}
-      disallowFreeText
+      disallowFreeText={disallowFreeText}
       disallowUnsupportedFilters
       recentSearches={SavedSearchType.EVENT}
       filterKeyMenuWidth={filterKeyMenuWidth}

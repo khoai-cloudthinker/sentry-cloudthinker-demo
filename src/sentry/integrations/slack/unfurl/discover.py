@@ -176,7 +176,11 @@ def _unfurl_discover(
         )
         params.setlist("name", params.getlist("name") or to_list(saved_query.get("name")))
 
-        saved_query_dataset = dataset_map.get(saved_query.get("queryDataset"))
+        query_dataset = saved_query.get("queryDataset")
+        if query_dataset is not None:
+            saved_query_dataset = dataset_map.get(query_dataset)
+        else:
+            saved_query_dataset = None
         params.setlist(
             "dataset",
             params.getlist("dataset")
@@ -327,8 +331,21 @@ customer_domain_discover_link_regex = re.compile(
     r"^https?\://(?P<org_slug>[^.]+?)\.(?#url_prefix)[^/]+/discover/(results|homepage)"
 )
 
+explore_link_regex = re.compile(
+    r"^https?\://(?#url_prefix)[^/]+/organizations/(?P<org_slug>[^/]+)/explore/discover/(results|homepage)"
+)
+
+customer_domain_explore_link_regex = re.compile(
+    r"^https?\://(?P<org_slug>[^.]+?)\.(?#url_prefix)[^/]+/explore/discover/(results|homepage)"
+)
+
 discover_handler = Handler(
     fn=unfurl_discover,
-    matcher=[discover_link_regex, customer_domain_discover_link_regex],
+    matcher=[
+        discover_link_regex,
+        customer_domain_discover_link_regex,
+        explore_link_regex,
+        customer_domain_explore_link_regex,
+    ],
     arg_mapper=map_discover_query_args,
 )

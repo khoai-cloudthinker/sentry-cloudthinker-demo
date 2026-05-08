@@ -65,9 +65,7 @@ class PluginSerializer(Serializer):
             "canDisable": obj.can_disable,
             "isTestable": hasattr(obj, "is_testable") and obj.is_testable(),
             "hasConfiguration": obj.has_project_conf(),
-            "metadata": obj.get_metadata(),
             "contexts": contexts,
-            "status": obj.get_status(),
             "doc": doc,
             "firstPartyAlternative": getattr(obj, "alternative", None),
             "deprecationDate": (

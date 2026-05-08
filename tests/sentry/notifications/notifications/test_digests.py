@@ -11,7 +11,6 @@ from sentry.digests.backends.base import Backend
 from sentry.digests.backends.redis import RedisBackend
 from sentry.digests.notifications import event_to_record
 from sentry.models.projectownership import ProjectOwnership
-from sentry.models.rule import Rule
 from sentry.tasks.digests import deliver_digest
 from sentry.testutils.cases import PerformanceIssueTestCase, SlackActivityNotificationTest, TestCase
 from sentry.testutils.helpers.datetime import before_now
@@ -79,7 +78,7 @@ class DigestNotificationTest(TestCase, OccurrenceTestMixin, PerformanceIssueTest
 
     def setUp(self):
         super().setUp()
-        self.rule = Rule.objects.create(project=self.project, label="Test Rule", data={})
+        self.rule = self.create_project_rule(project=self.project)
         self.key = f"mail:p:{self.project.id}:IssueOwners::AllMembers"
         ProjectOwnership.objects.create(project_id=self.project.id, fallthrough=True)
         for i in range(USER_COUNT - 1):
@@ -137,6 +136,8 @@ class DigestNotificationTest(TestCase, OccurrenceTestMixin, PerformanceIssueTest
                 "team_ids": ANY,
                 "user_ids": ANY,
                 "notification_uuid": ANY,
+                "number_of_rules": ANY,
+                "group_count": ANY,
             },
         )
 
@@ -167,7 +168,7 @@ class DigestSlackNotification(SlackActivityNotificationTest):
         timestamp_secs = int(timestamp_raw.timestamp())
         timestamp = timestamp_raw.isoformat()
         key = f"slack:p:{self.project.id}:IssueOwners::AllMembers"
-        rule = Rule.objects.create(project=self.project, label="my rule")
+        rule = self.create_project_rule(project=self.project)
         event1 = self.store_event(
             data={
                 "timestamp": timestamp,
@@ -214,18 +215,33 @@ class DigestSlackNotification(SlackActivityNotificationTest):
         assert blocks[0]["text"]["text"] == fallback_text
 
         assert event1.group
-        event1_alert_title = f":red_circle: <http://testserver/organizations/{self.organization.slug}/issues/{event1.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*{event1.group.title}*>"
+        emoji = "red_circle"
+        event1_alert_title = {
+            "url": f"http://testserver/organizations/{self.organization.slug}/issues/{event1.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue",
+            "text": f"{event1.group.title}",
+        }
 
         assert event2.group
-        event2_alert_title = f":red_circle: <http://testserver/organizations/{self.organization.slug}/issues/{event2.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue|*{event2.group.title}*>"
+        event2_alert_title = {
+            "url": f"http://testserver/organizations/{self.organization.slug}/issues/{event2.group.id}/?referrer=digest-slack&notification_uuid={notification_uuid}&alert_rule_id={rule.id}&alert_type=issue",
+            "text": f"{event2.group.title}",
+        }
 
         # digest order not definitive
         try:
-            assert blocks[1]["text"]["text"] == event1_alert_title
-            assert blocks[5]["text"]["text"] == event2_alert_title
+            assert blocks[1]["elements"][0]["elements"][-1]["text"] == event1_alert_title["text"]
+            assert blocks[1]["elements"][0]["elements"][-1]["url"] == event1_alert_title["url"]
+            assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+            assert blocks[5]["elements"][0]["elements"][-1]["text"] == event2_alert_title["text"]
+            assert blocks[5]["elements"][0]["elements"][-1]["url"] == event2_alert_title["url"]
+            assert blocks[5]["elements"][0]["elements"][0]["name"] == emoji
         except AssertionError:
-            assert blocks[1]["text"]["text"] == event2_alert_title
-            assert blocks[5]["text"]["text"] == event1_alert_title
+            assert blocks[1]["elements"][0]["elements"][-1]["text"] == event2_alert_title["text"]
+            assert blocks[1]["elements"][0]["elements"][-1]["url"] == event2_alert_title["url"]
+            assert blocks[1]["elements"][0]["elements"][0]["name"] == emoji
+            assert blocks[5]["elements"][0]["elements"][-1]["text"] == event1_alert_title["text"]
+            assert blocks[5]["elements"][0]["elements"][-1]["url"] == event1_alert_title["url"]
+            assert blocks[5]["elements"][0]["elements"][0]["name"] == emoji
 
         assert (
             blocks[3]["elements"][0]["text"]

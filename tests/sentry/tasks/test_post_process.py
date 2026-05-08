@@ -18,17 +18,19 @@ from sentry import buffer
 from sentry.eventstore.models import Event
 from sentry.eventstore.processing import event_processing_store
 from sentry.eventstream.types import EventStreamEventType
-from sentry.feedback.usecases.create_feedback import FeedbackCreationSource
+from sentry.feedback.lib.utils import FeedbackCreationSource
+from sentry.feedback.usecases.ingest.create_feedback import get_feedback_title
 from sentry.integrations.models.integration import Integration
 from sentry.integrations.source_code_management.commit_context import CommitInfo, FileBlameInfo
+from sentry.issues.auto_source_code_config.utils.platform import get_supported_platforms
 from sentry.issues.grouptype import (
     FeedbackGroup,
     GroupCategory,
     PerformanceNPlusOneGroupType,
     PerformanceP95EndpointRegressionGroupType,
-    ProfileFileIOGroupType,
 )
 from sentry.issues.ingest import save_issue_occurrence
+from sentry.issues.ownership.grammar import Matcher, Owner, Rule, dump_schema
 from sentry.models.activity import Activity, ActivityIntegration
 from sentry.models.environment import Environment
 from sentry.models.group import GROUP_SUBSTATUS_TO_STATUS_MAP, Group, GroupStatus
@@ -47,14 +49,12 @@ from sentry.models.organization import Organization
 from sentry.models.projectownership import ProjectOwnership
 from sentry.models.projectteam import ProjectTeam
 from sentry.models.userreport import UserReport
-from sentry.ownership.grammar import Matcher, Owner, Rule, dump_schema
 from sentry.replays.lib import kafka as replays_kafka
 from sentry.replays.lib.kafka import clear_replay_publisher
 from sentry.rules import init_registry
 from sentry.rules.actions.base import EventAction
 from sentry.silo.base import SiloMode
 from sentry.silo.safety import unguarded_write
-from sentry.tasks.derive_code_mappings import SUPPORTED_LANGUAGES
 from sentry.tasks.merge import merge_groups
 from sentry.tasks.post_process import (
     HIGHER_ISSUE_OWNERS_PER_PROJECT_PER_MIN_RATELIMIT,
@@ -219,6 +219,12 @@ class DeriveCodeMappingsProcessGroupTestMixin(BasePostProgressGroupMixin):
         data.setdefault("platform", "javascript")
         return self.store_event(data=data, project_id=project_id or self.project.id)
 
+    def _generate_node_data(self, filename: str) -> dict[str, Any]:
+        return {
+            "stacktrace": {"frames": [{"filename": f"src/{filename}.py", "in_app": True}]},
+            "platform": "python",
+        }
+
     def _call_post_process_group(self, event: Event) -> None:
         self.call_post_process_group(
             is_new=True,
@@ -227,48 +233,28 @@ class DeriveCodeMappingsProcessGroupTestMixin(BasePostProgressGroupMixin):
             event=event,
         )
 
-    @patch("sentry.tasks.derive_code_mappings.derive_code_mappings")
+    @patch("sentry.tasks.auto_source_code_config.auto_source_code_config")
     def test_derive_invalid_platform(self, mock_derive_code_mappings):
         event = self._create_event({"platform": "elixir"})
         self._call_post_process_group(event)
 
         assert mock_derive_code_mappings.delay.call_count == 0
 
-    @patch("sentry.tasks.derive_code_mappings.derive_code_mappings")
+    @patch("sentry.tasks.auto_source_code_config.auto_source_code_config")
     def test_derive_supported_languages(self, mock_derive_code_mappings):
-        for platform in SUPPORTED_LANGUAGES:
-            event = self._create_event({"platform": platform})
+        for platform in get_supported_platforms():
+            event = self._create_event(self._generate_node_data("foo"))
             self._call_post_process_group(event)
 
             assert mock_derive_code_mappings.delay.call_count == 1
 
-    @patch("sentry.tasks.derive_code_mappings.derive_code_mappings")
+    @patch("sentry.tasks.auto_source_code_config.auto_source_code_config")
     def test_only_maps_a_given_project_once_per_hour(self, mock_derive_code_mappings):
         dogs_project = self.create_project()
-        maisey_event = self._create_event(
-            {
-                "fingerprint": ["themaiseymasieydog"],
-            },
-            dogs_project.id,
-        )
-        charlie_event = self._create_event(
-            {
-                "fingerprint": ["charliebear"],
-            },
-            dogs_project.id,
-        )
-        cory_event = self._create_event(
-            {
-                "fingerprint": ["thenudge"],
-            },
-            dogs_project.id,
-        )
-        bodhi_event = self._create_event(
-            {
-                "fingerprint": ["theescapeartist"],
-            },
-            dogs_project.id,
-        )
+        maisey_event = self._create_event(self._generate_node_data("themaiseydog"), dogs_project.id)
+        charlie_event = self._create_event(self._generate_node_data("charliebear"), dogs_project.id)
+        cory_event = self._create_event(self._generate_node_data("thenudge"), dogs_project.id)
+        bodhi_event = self._create_event(self._generate_node_data("escapeartist"), dogs_project.id)
 
         self._call_post_process_group(maisey_event)
         assert mock_derive_code_mappings.delay.call_count == 1
@@ -287,33 +273,17 @@ class DeriveCodeMappingsProcessGroupTestMixin(BasePostProgressGroupMixin):
             self._call_post_process_group(bodhi_event)
             assert mock_derive_code_mappings.delay.call_count == 2
 
-    @patch("sentry.tasks.derive_code_mappings.derive_code_mappings")
+    @patch("sentry.tasks.auto_source_code_config.auto_source_code_config")
     def test_only_maps_a_given_issue_once_per_day(self, mock_derive_code_mappings):
         dogs_project = self.create_project()
-        maisey_event1 = self._create_event(
-            {
-                "fingerprint": ["themaiseymaiseydog"],
-            },
-            dogs_project.id,
-        )
-        maisey_event2 = self._create_event(
-            {
-                "fingerprint": ["themaiseymaiseydog"],
-            },
-            dogs_project.id,
-        )
-        maisey_event3 = self._create_event(
-            {
-                "fingerprint": ["themaiseymaiseydog"],
-            },
-            dogs_project.id,
-        )
-        maisey_event4 = self._create_event(
-            {
-                "fingerprint": ["themaiseymaiseydog"],
-            },
-            dogs_project.id,
-        )
+        data = {
+            "stacktrace": {"frames": [{"filename": "src/app/example.py", "in_app": True}]},
+            "platform": "python",
+        }
+        maisey_event1 = self._create_event(data, dogs_project.id)
+        maisey_event2 = self._create_event(data, dogs_project.id)
+        maisey_event3 = self._create_event(data, dogs_project.id)
+        maisey_event4 = self._create_event(data, dogs_project.id)
         # because of the fingerprint, the events should always end up in the same group,
         # but the rest of the test is bogus if they aren't, so let's be sure
         assert maisey_event1.group_id == maisey_event2.group_id
@@ -337,26 +307,15 @@ class DeriveCodeMappingsProcessGroupTestMixin(BasePostProgressGroupMixin):
             self._call_post_process_group(maisey_event4)
             assert mock_derive_code_mappings.delay.call_count == 2
 
-    @patch("sentry.tasks.derive_code_mappings.derive_code_mappings")
+    @patch("sentry.tasks.auto_source_code_config.auto_source_code_config")
     def test_skipping_an_issue_doesnt_mark_it_processed(self, mock_derive_code_mappings):
         dogs_project = self.create_project()
-        maisey_event = self._create_event(
-            {
-                "fingerprint": ["themaiseymasieydog"],
-            },
-            dogs_project.id,
-        )
+        maisey_event = self._create_event(self._generate_node_data("themaiseydog"), dogs_project.id)
         charlie_event1 = self._create_event(
-            {
-                "fingerprint": ["charliebear"],
-            },
-            dogs_project.id,
+            self._generate_node_data("charliebear"), dogs_project.id
         )
         charlie_event2 = self._create_event(
-            {
-                "fingerprint": ["charliebear"],
-            },
-            dogs_project.id,
+            self._generate_node_data("charliebear"), dogs_project.id
         )
         # because of the fingerprint, the two Charlie events should always end up in the same group,
         # but the rest of the test is bogus if they aren't, so let's be sure
@@ -560,7 +519,10 @@ class ServiceHooksTestMixin(BasePostProgressGroupMixin):
             )
 
         mock_process_service_hook.delay.assert_called_once_with(
-            servicehook_id=hook.id, event=EventMatcher(event)
+            servicehook_id=hook.id,
+            project_id=self.project.id,
+            group_id=event.group_id,
+            event_id=event.event_id,
         )
 
     @patch("sentry.sentry_apps.tasks.service_hooks.process_service_hook")
@@ -589,7 +551,10 @@ class ServiceHooksTestMixin(BasePostProgressGroupMixin):
             )
 
         mock_process_service_hook.delay.assert_called_once_with(
-            servicehook_id=hook.id, event=EventMatcher(event)
+            servicehook_id=hook.id,
+            project_id=self.project.id,
+            group_id=event.group_id,
+            event_id=event.event_id,
         )
 
     @patch("sentry.sentry_apps.tasks.service_hooks.process_service_hook")
@@ -635,6 +600,31 @@ class ServiceHooksTestMixin(BasePostProgressGroupMixin):
             )
 
         assert not mock_process_service_hook.delay.mock_calls
+
+    @with_feature("organizations:workflow-engine-single-process-workflows")
+    @override_options({"workflow_engine.issue_alert.group.type_id.rollout": [1]})
+    @patch("sentry.rules.processing.processor.RuleProcessor")
+    @patch("sentry.tasks.post_process.process_workflow_engine")
+    def test_workflow_engine_single_processing(self, mock_process_workflow_engine, mock_processor):
+        event = self.create_event(data={"message": "testing"}, project_id=self.project.id)
+
+        mock_callback = Mock()
+        mock_futures = [Mock()]
+
+        mock_processor.return_value.apply.return_value = [(mock_callback, mock_futures)]
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        # With the workflow engine feature flag enabled, RuleProcessor should not be called
+        assert mock_processor.call_count == 0
+
+        # But process_workflow_engine should be called instead
+        assert mock_process_workflow_engine.call_count == 1
 
 
 class ResourceChangeBoundsTestMixin(BasePostProgressGroupMixin):
@@ -864,6 +854,7 @@ class AssignmentTestMixin(BasePostProgressGroupMixin):
         assert activity.data == {
             "assignee": str(self.user.id),
             "assigneeEmail": self.user.email,
+            "assigneeName": self.user.name,
             "assigneeType": "user",
             "integration": ActivityIntegration.PROJECT_OWNERSHIP.value,
             "rule": str(Rule(Matcher("path", "src/*"), [Owner("user", self.user.email)])),
@@ -1745,7 +1736,7 @@ class SnoozeTestMixin(BasePostProgressGroupMixin):
         assert group.status == GroupStatus.UNRESOLVED
         assert group.substatus == GroupSubStatus.NEW
 
-    @patch("sentry.issues.escalating.is_escalating", return_value=(True, 0))
+    @patch("sentry.issues.escalating.escalating.is_escalating", return_value=(True, 0))
     def test_forecast_in_activity(self, mock_is_escalating):
         """
         Test that the forecast is added to the activity for escalating issues that were
@@ -1772,7 +1763,7 @@ class SnoozeTestMixin(BasePostProgressGroupMixin):
             data={"event_id": event.event_id, "forecast": 0},
         ).exists()
 
-    @patch("sentry.issues.escalating.is_escalating")
+    @patch("sentry.issues.escalating.escalating.is_escalating")
     def test_skip_escalation_logic_for_new_groups(self, mock_is_escalating):
         """
         Test that we skip checking escalation in the process_snoozes job if the group is less than
@@ -2032,25 +2023,24 @@ class UserReportEventLinkTestMixin(BasePostProgressGroupMixin):
         assert UserReport.objects.get(event_id=event_id).environment_id == environment.id
 
     def test_user_report_gets_environment_with_new_link_features(self):
-        with self.feature("organizations:user-feedback-event-link-ingestion-changes"):
-            project = self.create_project()
-            environment = Environment.objects.create(
-                organization_id=project.organization_id, name="production"
-            )
-            environment.add_project(project)
+        project = self.create_project()
+        environment = Environment.objects.create(
+            organization_id=project.organization_id, name="production"
+        )
+        environment.add_project(project)
 
-            event_id = "a" * 32
-            event = self.store_event(
-                data={"environment": environment.name, "event_id": event_id},
-                project_id=project.id,
-            )
-            UserReport.objects.create(
-                project_id=project.id,
-                event_id=event_id,
-                name="foo",
-                email="bar@example.com",
-                comments="It Broke!!!",
-            )
+        event_id = "a" * 32
+        event = self.store_event(
+            data={"environment": environment.name, "event_id": event_id},
+            project_id=project.id,
+        )
+        UserReport.objects.create(
+            project_id=project.id,
+            event_id=event_id,
+            name="foo",
+            email="bar@example.com",
+            comments="It Broke!!!",
+        )
 
         self.call_post_process_group(
             is_new=True,
@@ -2061,93 +2051,96 @@ class UserReportEventLinkTestMixin(BasePostProgressGroupMixin):
 
         assert UserReport.objects.get(event_id=event_id).environment_id == environment.id
 
-    @patch("sentry.feedback.usecases.create_feedback.produce_occurrence_to_kafka")
+    @patch("sentry.feedback.usecases.ingest.create_feedback.produce_occurrence_to_kafka")
     def test_user_report_shims_to_feedback(self, mock_produce_occurrence_to_kafka):
-        with self.feature("organizations:user-feedback-event-link-ingestion-changes"):
-            project = self.create_project()
-            environment = Environment.objects.create(
-                organization_id=project.organization_id, name="production"
-            )
-            environment.add_project(project)
+        project = self.create_project()
+        environment = Environment.objects.create(
+            organization_id=project.organization_id, name="production"
+        )
+        environment.add_project(project)
 
-            event_id = "a" * 32
+        event_id = "a" * 32
 
-            UserReport.objects.create(
-                project_id=project.id,
-                event_id=event_id,
-                name="Foo Bar",
-                email="bar@example.com",
-                comments="It Broke!!!",
-            )
+        UserReport.objects.create(
+            project_id=project.id,
+            event_id=event_id,
+            name="Foo Bar",
+            email="bar@example.com",
+            comments="It Broke!!!",
+        )
 
-            event = self.store_event(
-                data={"environment": environment.name, "event_id": event_id},
-                project_id=project.id,
-            )
+        event = self.store_event(
+            data={"environment": environment.name, "event_id": event_id},
+            project_id=project.id,
+        )
 
-            self.call_post_process_group(
-                is_new=True,
-                is_regression=False,
-                is_new_group_environment=True,
-                event=event,
-            )
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
 
-            report1 = UserReport.objects.get(project_id=project.id, event_id=event.event_id)
-            assert report1.group_id == event.group_id
-            assert report1.environment_id == event.get_environment().id
+        report1 = UserReport.objects.get(project_id=project.id, event_id=event.event_id)
+        assert report1.group_id == event.group_id
+        assert report1.environment_id == event.get_environment().id
 
-            assert len(mock_produce_occurrence_to_kafka.mock_calls) == 1
-            mock_event_data = mock_produce_occurrence_to_kafka.call_args_list[0][1]["event_data"]
+        assert len(mock_produce_occurrence_to_kafka.mock_calls) == 1
+        mock_event_data = mock_produce_occurrence_to_kafka.call_args_list[0][1]["event_data"]
 
-            assert mock_event_data["contexts"]["feedback"]["contact_email"] == "bar@example.com"
-            assert mock_event_data["contexts"]["feedback"]["message"] == "It Broke!!!"
-            assert mock_event_data["contexts"]["feedback"]["name"] == "Foo Bar"
-            assert mock_event_data["environment"] == environment.name
-            assert mock_event_data["tags"]["environment"] == environment.name
-            assert mock_event_data["tags"]["level"] == "error"
-            assert mock_event_data["tags"]["user.email"] == "bar@example.com"
+        assert mock_event_data["contexts"]["feedback"]["contact_email"] == "bar@example.com"
+        assert mock_event_data["contexts"]["feedback"]["message"] == "It Broke!!!"
+        assert mock_event_data["contexts"]["feedback"]["name"] == "Foo Bar"
+        assert mock_event_data["environment"] == environment.name
+        assert mock_event_data["tags"]["environment"] == environment.name
+        assert mock_event_data["tags"]["level"] == "error"
+        assert mock_event_data["tags"]["user.email"] == "bar@example.com"
 
-            assert mock_event_data["platform"] == "other"
-            assert mock_event_data["contexts"]["feedback"]["associated_event_id"] == event.event_id
-            assert mock_event_data["level"] == "error"
+        assert mock_event_data["platform"] == "other"
+        assert mock_event_data["contexts"]["feedback"]["associated_event_id"] == event.event_id
+        assert mock_event_data["level"] == "error"
 
-    @patch("sentry.feedback.usecases.create_feedback.produce_occurrence_to_kafka")
+        occurrence = mock_produce_occurrence_to_kafka.call_args_list[0][1]["occurrence"]
+        assert occurrence.issue_title == get_feedback_title(
+            mock_event_data["contexts"]["feedback"]["message"]
+        )
+
+    @patch("sentry.feedback.usecases.ingest.create_feedback.produce_occurrence_to_kafka")
     def test_user_reports_no_shim_if_group_exists_on_report(self, mock_produce_occurrence_to_kafka):
-        with self.feature("organizations:user-feedback-event-link-ingestion-changes"):
-            project = self.create_project()
-            environment = Environment.objects.create(
-                organization_id=project.organization_id, name="production"
-            )
-            environment.add_project(project)
+        project = self.create_project()
+        environment = Environment.objects.create(
+            organization_id=project.organization_id, name="production"
+        )
+        environment.add_project(project)
 
-            event_id = "a" * 32
+        event_id = "a" * 32
 
-            UserReport.objects.create(
-                project_id=project.id,
-                event_id=event_id,
-                name="Foo Bar",
-                email="bar@example.com",
-                comments="It Broke!!!",
-                environment_id=environment.id,
-            )
+        UserReport.objects.create(
+            project_id=project.id,
+            event_id=event_id,
+            name="Foo Bar",
+            email="bar@example.com",
+            comments="It Broke!!!",
+            environment_id=environment.id,
+        )
 
-            event = self.store_event(
-                data={"environment": environment.name, "event_id": event_id},
-                project_id=project.id,
-            )
+        event = self.store_event(
+            data={"environment": environment.name, "event_id": event_id},
+            project_id=project.id,
+        )
 
-            self.call_post_process_group(
-                is_new=True,
-                is_regression=False,
-                is_new_group_environment=True,
-                event=event,
-            )
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
 
-            # since the environment already exists on this user report, we know that
-            # the report and the event have already been linked, so no feedback shim should be produced
-            report1 = UserReport.objects.get(project_id=project.id, event_id=event.event_id)
-            assert report1.environment_id == event.get_environment().id
-            assert len(mock_produce_occurrence_to_kafka.mock_calls) == 0
+        # since the environment already exists on this user report, we know that
+        # the report and the event have already been linked, so no feedback shim should be produced
+        report1 = UserReport.objects.get(project_id=project.id, event_id=event.event_id)
+        assert report1.environment_id == event.get_environment().id
+        assert len(mock_produce_occurrence_to_kafka.mock_calls) == 0
 
 
 class DetectBaseUrlsForUptimeTestMixin(BasePostProgressGroupMixin):
@@ -2258,7 +2251,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         )
         event.group = Group.objects.get(id=group.id)
 
-        with patch("sentry.issues.issue_velocity.calculate_threshold", return_value=9):
+        with patch("sentry.issues.escalating.issue_velocity.calculate_threshold", return_value=9):
             self.call_post_process_group(
                 is_new=True,
                 is_regression=False,
@@ -2271,7 +2264,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         assert group.substatus == GroupSubStatus.ESCALATING
         assert group.priority == PriorityLevel.MEDIUM
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold")
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold")
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_has_escalated_old(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2291,7 +2284,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         assert group.substatus == GroupSubStatus.NEW
         assert group.priority == PriorityLevel.HIGH
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold", return_value=11)
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold", return_value=11)
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_has_not_escalated(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2315,7 +2308,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         assert group.substatus == GroupSubStatus.NEW
         assert group.priority == PriorityLevel.LOW
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold")
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold")
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_has_escalated_locked(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2335,7 +2328,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         group.refresh_from_db()
         assert group.substatus == GroupSubStatus.NEW
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold")
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold")
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_has_escalated_already_escalated(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2365,7 +2358,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         assert group.substatus == GroupSubStatus.ESCALATING
         assert group.priority == PriorityLevel.MEDIUM
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold")
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold")
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_does_not_escalate_non_new_substatus(self, mock_run_post_process_job, mock_threshold):
         for substatus, status in GROUP_SUBSTATUS_TO_STATUS_MAP.items():
@@ -2393,7 +2386,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
             group.refresh_from_db()
             assert group.substatus == substatus
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold", return_value=8)
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold", return_value=8)
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_no_escalation_less_than_floor(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2413,7 +2406,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         group.refresh_from_db()
         assert group.substatus == GroupSubStatus.NEW
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold", return_value=11)
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold", return_value=11)
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_has_not_escalated_less_than_an_hour(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2433,7 +2426,7 @@ class DetectNewEscalationTestMixin(BasePostProgressGroupMixin):
         group.refresh_from_db()
         assert group.substatus == GroupSubStatus.NEW
 
-    @patch("sentry.issues.issue_velocity.get_latest_threshold", return_value=0)
+    @patch("sentry.issues.escalating.issue_velocity.get_latest_threshold", return_value=0)
     @patch("sentry.tasks.post_process.run_post_process_job", side_effect=run_post_process_job)
     def test_zero_escalation_rate(self, mock_run_post_process_job, mock_threshold):
         event = self.create_event(data={}, project_id=self.project.id)
@@ -2510,6 +2503,378 @@ class ProcessSimilarityTestMixin(BasePostProgressGroupMixin):
         self.assert_not_called_with(mock_safe_execute)
 
 
+class KickOffSeerAutomationTestMixin(BasePostProgressGroupMixin):
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_with_features(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_called_once_with(event.group.id)
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_without_org_feature(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=False,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_without_seer_enabled(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_without_scanner_on(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+        self.project.update_option("sentry:seer_scanner_automation", False)
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_skips_existing_fixability_score(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        # Set seer_fixability_score on the group
+        group = event.group
+        group.seer_fixability_score = 0.75
+        group.save()
+
+        self.call_post_process_group(
+            is_new=False,  # Not a new group
+            is_regression=False,
+            is_new_group_environment=False,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_runs_with_missing_fixability_score(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        # Group has no seer_fixability_score (None by default)
+        group = event.group
+        assert group.seer_fixability_score is None
+
+        self.call_post_process_group(
+            is_new=False,  # Not a new group
+            is_regression=False,
+            is_new_group_environment=False,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_called_once_with(group.id)
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_skips_with_existing_fixability_score(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        from sentry.seer.autofix.issue_summary import get_issue_summary_cache_key
+
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        # Set seer_fixability_score on the group
+        group = event.group
+        group.seer_fixability_score = 0.75
+        group.save()
+
+        # No cached issue summary (cache.get will return None)
+        cache_key = get_issue_summary_cache_key(group.id)
+        assert cache.get(cache_key) is None
+
+        self.call_post_process_group(
+            is_new=False,  # Not a new group
+            is_regression=False,
+            is_new_group_environment=False,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+    @patch("sentry.seer.autofix.utils.is_seer_scanner_rate_limited")
+    @patch("sentry.quotas.backend.has_available_reserved_budget")
+    @patch("sentry.seer.seer_setup.get_seer_org_acknowledgement")
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_rate_limit_only_checked_after_all_other_checks_pass(
+        self,
+        mock_start_seer_automation,
+        mock_get_seer_org_acknowledgement,
+        mock_has_budget,
+        mock_is_rate_limited,
+    ):
+        """Test that rate limit check only happens after all other checks pass"""
+        mock_get_seer_org_acknowledgement.return_value = True
+        mock_has_budget.return_value = True
+        mock_is_rate_limited.return_value = False
+
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        # Test 1: When all checks pass, rate limit should be checked
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+        mock_is_rate_limited.assert_called_once_with(event.project, event.group.organization)
+        mock_start_seer_automation.assert_called_once_with(event.group.id)
+
+        mock_is_rate_limited.reset_mock()
+        mock_start_seer_automation.reset_mock()
+
+        # Test 2: When seer org acknowledgement fails, rate limit should NOT be checked
+        mock_get_seer_org_acknowledgement.return_value = False
+
+        event2 = self.create_event(
+            data={"message": "testing 2"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event2,
+        )
+        mock_is_rate_limited.assert_not_called()
+        mock_start_seer_automation.assert_not_called()
+
+        mock_is_rate_limited.reset_mock()
+        mock_start_seer_automation.reset_mock()
+        mock_get_seer_org_acknowledgement.return_value = True  # Reset to success
+
+        # Test 3: When budget check fails, rate limit should NOT be checked
+        mock_has_budget.return_value = False
+
+        event3 = self.create_event(
+            data={"message": "testing 3"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event3,
+        )
+        mock_is_rate_limited.assert_not_called()
+        mock_start_seer_automation.assert_not_called()
+
+        mock_is_rate_limited.reset_mock()
+        mock_start_seer_automation.reset_mock()
+        mock_has_budget.return_value = True  # Reset to success
+
+        # Test 4: When project option is disabled, rate limit should NOT be checked
+        self.project.update_option("sentry:seer_scanner_automation", False)
+
+        event4 = self.create_event(
+            data={"message": "testing 4"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event4,
+        )
+        mock_is_rate_limited.assert_not_called()
+        mock_start_seer_automation.assert_not_called()
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_skips_when_lock_held(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        """Test that seer automation is skipped when another task is already processing the same issue"""
+        from sentry.seer.autofix.issue_summary import get_issue_summary_lock_key
+        from sentry.tasks.post_process import locks
+
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        # Acquire the lock manually to simulate another task in progress
+        lock_key, lock_name = get_issue_summary_lock_key(event.group.id)
+        lock = locks.get(lock_key, duration=10, name=lock_name)
+
+        with lock.acquire():
+            # Call post process group while lock is held
+            self.call_post_process_group(
+                is_new=True,
+                is_regression=False,
+                is_new_group_environment=True,
+                event=event,
+            )
+
+        # Verify that seer automation was NOT started due to the lock
+        mock_start_seer_automation.assert_not_called()
+
+        # Test that it works normally when lock is not held
+        event2 = self.create_event(
+            data={"message": "testing 2"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event2,
+        )
+
+        # Now it should be called since no lock is held
+        mock_start_seer_automation.assert_called_once_with(event2.group.id)
+
+    @patch(
+        "sentry.seer.seer_setup.get_seer_org_acknowledgement",
+        return_value=True,
+    )
+    @patch("sentry.tasks.autofix.start_seer_automation.delay")
+    @with_feature("organizations:gen-ai-features")
+    @with_feature("organizations:trigger-autofix-on-issue-summary")
+    def test_kick_off_seer_automation_with_hide_ai_features_enabled(
+        self, mock_start_seer_automation, mock_get_seer_org_acknowledgement
+    ):
+        """Test that seer automation is not started when organization has hideAiFeatures set to True"""
+        self.project.update_option("sentry:seer_scanner_automation", True)
+        self.organization.update_option("sentry:hide_ai_features", True)
+
+        event = self.create_event(
+            data={"message": "testing"},
+            project_id=self.project.id,
+        )
+
+        self.call_post_process_group(
+            is_new=True,
+            is_regression=False,
+            is_new_group_environment=True,
+            event=event,
+        )
+
+        mock_start_seer_automation.assert_not_called()
+
+
 class PostProcessGroupErrorTest(
     TestCase,
     AssignmentTestMixin,
@@ -2518,6 +2883,7 @@ class PostProcessGroupErrorTest(
     DeriveCodeMappingsProcessGroupTestMixin,
     InboxTestMixin,
     ResourceChangeBoundsTestMixin,
+    KickOffSeerAutomationTestMixin,
     RuleProcessorTestMixin,
     ServiceHooksTestMixin,
     SnoozeTestMixin,
@@ -2549,7 +2915,7 @@ class PostProcessGroupErrorTest(
             cache_key=cache_key,
             group_id=event.group_id,
             project_id=event.project_id,
-            eventstream_type=EventStreamEventType.Error,
+            eventstream_type=EventStreamEventType.Error.value,
         )
         return cache_key
 
@@ -2605,6 +2971,7 @@ class PostProcessGroupPerformanceTest(
     SnoozeTestMixin,
     SnoozeTestSkipSnoozeMixin,
     PerformanceIssueTestCase,
+    KickOffSeerAutomationTestMixin,
 ):
     def create_event(self, data, project_id, assert_no_errors=True):
         fingerprint = data["fingerprint"][0] if data.get("fingerprint") else "some_group"
@@ -2624,7 +2991,7 @@ class PostProcessGroupPerformanceTest(
                 cache_key=cache_key,
                 group_id=event.group_id,
                 project_id=event.project_id,
-                eventstream_type=EventStreamEventType.Error,
+                eventstream_type=EventStreamEventType.Error.value,
             )
         return cache_key
 
@@ -2664,7 +3031,7 @@ class PostProcessGroupPerformanceTest(
             group_id=event.group_id,
             occurrence_id=event.occurrence_id,
             project_id=self.project.id,
-            eventstream_type=EventStreamEventType.Error,
+            eventstream_type=EventStreamEventType.Error.value,
         )
 
         assert event_processed_signal_mock.call_count == 0
@@ -2710,7 +3077,7 @@ class PostProcessGroupAggregateEventTest(
                 cache_key=cache_key,
                 group_id=event.group_id,
                 project_id=event.project_id,
-                eventstream_type=EventStreamEventType.Error,
+                eventstream_type=EventStreamEventType.Error.value,
             )
         return cache_key
 
@@ -2723,6 +3090,7 @@ class PostProcessGroupGenericTest(
     InboxTestMixin,
     RuleProcessorTestMixin,
     SnoozeTestMixin,
+    KickOffSeerAutomationTestMixin,
 ):
     def create_event(self, data, project_id, assert_no_errors=True):
         data["type"] = "generic"
@@ -2741,17 +3109,16 @@ class PostProcessGroupGenericTest(
     def call_post_process_group(
         self, is_new, is_regression, is_new_group_environment, event, cache_key=None
     ):
-        with self.feature(ProfileFileIOGroupType.build_post_process_group_feature_name()):
-            post_process_group(
-                is_new=is_new,
-                is_regression=is_regression,
-                is_new_group_environment=is_new_group_environment,
-                cache_key=None,
-                group_id=event.group_id,
-                occurrence_id=event.occurrence.id,
-                project_id=event.group.project_id,
-                eventstream_type=EventStreamEventType.Generic,
-            )
+        post_process_group(
+            is_new=is_new,
+            is_regression=is_regression,
+            is_new_group_environment=is_new_group_environment,
+            cache_key=None,
+            group_id=event.group_id,
+            occurrence_id=event.occurrence.id,
+            project_id=event.group.project_id,
+            eventstream_type=EventStreamEventType.Generic.value,
+        )
         return cache_key
 
     def test_issueless(self):
@@ -2851,13 +3218,16 @@ class PostProcessGroupFeedbackTest(
         is_spam=False,
     ):
         data["type"] = "generic"
+        if "message" not in data:
+            data["message"] = "It Broke!!!"
+
         event = self.store_event(
             data=data, project_id=project_id, assert_no_errors=assert_no_errors
         )
 
         evidence_data = {
             "Test": 123,
-            "source": feedback_type.value,
+            "source": feedback_type.value if feedback_type else None,
         }
         evidence_display = [
             {"name": "hi", "value": "bye", "important": True},
@@ -2872,7 +3242,7 @@ class PostProcessGroupFeedbackTest(
             **{
                 "id": uuid.uuid4().hex,
                 "fingerprint": ["c" * 32],
-                "issue_title": "User Feedback",
+                "issue_title": get_feedback_title(data["message"]),
                 "subtitle": "it was bad",
                 "culprit": "api/123",
                 "resource_id": "1234",
@@ -2893,10 +3263,7 @@ class PostProcessGroupFeedbackTest(
     def call_post_process_group(
         self, is_new, is_regression, is_new_group_environment, event, cache_key=None
     ):
-        with (
-            self.feature(FeedbackGroup.build_post_process_group_feature_name()),
-            self.feature("organizations:user-feedback-spam-filter-actions"),
-        ):
+        with self.feature(FeedbackGroup.build_post_process_group_feature_name()):
             post_process_group(
                 is_new=is_new,
                 is_regression=is_regression,
@@ -2905,7 +3272,7 @@ class PostProcessGroupFeedbackTest(
                 group_id=event.group_id,
                 occurrence_id=event.occurrence.id,
                 project_id=event.group.project_id,
-                eventstream_type=EventStreamEventType.Error,
+                eventstream_type=EventStreamEventType.Error.value,
             )
         return cache_key
 
@@ -3012,7 +3379,7 @@ class PostProcessGroupFeedbackTest(
 
     def test_ran_if_default_on_new_projects(self):
         event = self.create_event(
-            data={},
+            data={"message": "It Broke!!!"},
             project_id=self.project.id,
             feedback_type=FeedbackCreationSource.CRASH_REPORT_EMBED_FORM,
         )
@@ -3033,10 +3400,11 @@ class PostProcessGroupFeedbackTest(
                 cache_key="total_rubbish",
             )
         assert mock_process_func.call_count == 1
+        assert event.occurrence.issue_title == "User Feedback: It Broke!!!"
 
     def test_ran_if_crash_feedback_envelope(self):
         event = self.create_event(
-            data={},
+            data={"message": "It Broke!!!"},
             project_id=self.project.id,
             feedback_type=FeedbackCreationSource.NEW_FEEDBACK_ENVELOPE,
         )
@@ -3057,6 +3425,35 @@ class PostProcessGroupFeedbackTest(
                 cache_key="total_rubbish",
             )
         assert mock_process_func.call_count == 1
+        assert event.occurrence.issue_title == "User Feedback: It Broke!!!"
+
+    def test_logs_if_source_missing(self):
+        event = self.create_event(
+            data={},
+            project_id=self.project.id,
+            feedback_type=None,
+        )
+        mock_process_func = Mock()
+        mock_logger = Mock()
+        with patch(
+            "sentry.tasks.post_process.GROUP_CATEGORY_POST_PROCESS_PIPELINE",
+            {
+                GroupCategory.FEEDBACK: [
+                    feedback_filter_decorator(mock_process_func),
+                ]
+            },
+        ):
+            with patch("sentry.tasks.post_process.logger", mock_logger):
+                self.call_post_process_group(
+                    is_new=True,
+                    is_regression=False,
+                    is_new_group_environment=True,
+                    event=event,
+                    cache_key="total_rubbish",
+                )
+
+        assert mock_process_func.call_count == 0
+        assert mock_logger.error.call_count == 1
 
     @pytest.mark.skip(
         reason="Skip this test since there's no way to have issueless events in the issue platform"
@@ -3073,4 +3470,24 @@ class PostProcessGroupFeedbackTest(
 
     @pytest.mark.skip(reason="those tests do not work with the given call_post_process_group impl")
     def test_processing_cache_cleared_with_commits(self):
+        pass
+
+    @pytest.mark.skip(reason="escalation detection is disabled for feedback issues")
+    def test_invalidates_snooze(self):
+        pass
+
+    @pytest.mark.skip(reason="escalation detection is disabled for feedback issues")
+    def test_invalidates_snooze_with_buffers(self):
+        pass
+
+    @pytest.mark.skip(reason="auto resolve is disabled for feedback issues")
+    def test_group_inbox_regression(self):
+        pass
+
+    @pytest.mark.skip(reason="escalation detection is disabled for feedback issues")
+    def test_forecast_in_activity(self):
+        pass
+
+    @pytest.mark.skip(reason="regression is disabled for feedback issues")
+    def test_group_last_seen_buffer(self):
         pass

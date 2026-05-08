@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import orjson
-import pytest
 import responses
 from django.core.cache import cache
 from django.test import override_settings
@@ -21,7 +20,6 @@ from sentry.integrations.source_code_management.commit_context import (
     SourceLineInfo,
 )
 from sentry.models.repository import Repository
-from sentry.shared_integrations.exceptions import ApiUnauthorized
 from sentry.silo.base import SiloMode
 from sentry.silo.util import PROXY_BASE_PATH, PROXY_OI_HEADER, PROXY_SIGNATURE_HEADER
 from sentry.testutils.cases import IntegrationTestCase
@@ -323,12 +321,11 @@ class GitlabIntegrationTest(IntegrationTestCase):
             json={},
         )
 
-        with pytest.raises(ApiUnauthorized) as excinfo:
-            installation.get_stacktrace_link(repo, "README.md", ref, version)
-        assert excinfo.value.code == 401
+        assert installation.get_stacktrace_link(repo, "README.md", ref, version) is None
 
     @responses.activate
-    def test_get_stacktrace_link_use_default_if_version_404(self):
+    @patch("sentry.integrations.utils.metrics.EventLifecycle.record_halt")
+    def test_get_stacktrace_link_use_default_if_version_404(self, mock_record_halt):
         self.assert_setup_flow()
         external_id = 4
         integration = Integration.objects.get(provider=self.provider.key)
@@ -363,6 +360,8 @@ class GitlabIntegrationTest(IntegrationTestCase):
         assert (
             source_url == "https://gitlab.example.com/getsentry/example-repo/blob/master/README.md"
         )
+
+        mock_record_halt.assert_called_once()
 
     @responses.activate
     def test_get_commit_context_all_frames(self):

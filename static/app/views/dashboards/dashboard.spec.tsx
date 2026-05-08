@@ -1,7 +1,8 @@
 import {LocationFixture} from 'sentry-fixture/locationFixture';
 import {OrganizationFixture} from 'sentry-fixture/organization';
-import {RouterFixture} from 'sentry-fixture/routerFixture';
 import {TagsFixture} from 'sentry-fixture/tags';
+import {ThemeFixture} from 'sentry-fixture/theme';
+import {UserFixture} from 'sentry-fixture/user';
 import {WidgetFixture} from 'sentry-fixture/widget';
 
 import {initializeOrg} from 'sentry-test/initializeOrg';
@@ -11,10 +12,9 @@ import MemberListStore from 'sentry/stores/memberListStore';
 import {DatasetSource} from 'sentry/utils/discover/types';
 import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
 import Dashboard from 'sentry/views/dashboards/dashboard';
-import type {Widget} from 'sentry/views/dashboards/types';
+import type {DashboardDetails, Widget} from 'sentry/views/dashboards/types';
 import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
-
-import {OrganizationContext} from '../organizationContext';
+import {OrganizationContext} from 'sentry/views/organizationContext';
 
 import WidgetLegendSelectionState from './widgetLegendSelectionState';
 
@@ -72,7 +72,7 @@ describe('Dashboards > Dashboard', () => {
   const widgetLegendState = new WidgetLegendSelectionState({
     organization,
     dashboard: mockDashboard,
-    router: RouterFixture(),
+    navigate: jest.fn(),
     location: LocationFixture(),
   });
 
@@ -106,12 +106,12 @@ describe('Dashboards > Dashboard', () => {
           project: {
             id: '3',
           },
-          owners: [
-            {
-              type: 'ownershipRule',
-              owner: 'user:2',
-            },
-          ],
+          assignedTo: {
+            email: 'test@sentry.io',
+            type: 'user',
+            id: '1',
+            name: 'Test User',
+          },
         },
       ],
     });
@@ -142,6 +142,7 @@ describe('Dashboards > Dashboard', () => {
   it('fetches tags', () => {
     render(
       <Dashboard
+        theme={ThemeFixture()}
         paramDashboardId="1"
         dashboard={mockDashboard}
         organization={initialData.organization}
@@ -153,8 +154,7 @@ describe('Dashboards > Dashboard', () => {
         widgetLimitReached={false}
         isEditingDashboard={false}
         widgetLegendState={widgetLegendState}
-      />,
-      {router: initialData.router}
+      />
     );
     expect(tagsMock).toHaveBeenCalled();
   });
@@ -164,6 +164,7 @@ describe('Dashboards > Dashboard', () => {
     const mockCallbackToUnsetNewWidget = jest.fn();
     render(
       <Dashboard
+        theme={ThemeFixture()}
         paramDashboardId="1"
         dashboard={mockDashboard}
         organization={initialData.organization}
@@ -177,8 +178,7 @@ describe('Dashboards > Dashboard', () => {
         widgetLimitReached={false}
         onSetNewWidget={mockCallbackToUnsetNewWidget}
         widgetLegendState={widgetLegendState}
-      />,
-      {router: initialData.router}
+      />
     );
     await waitFor(() => expect(mockHandleAddCustomWidget).toHaveBeenCalled());
     expect(mockCallbackToUnsetNewWidget).toHaveBeenCalled();
@@ -189,6 +189,7 @@ describe('Dashboards > Dashboard', () => {
     const mockCallbackToUnsetNewWidget = jest.fn();
     const {rerender} = render(
       <Dashboard
+        theme={ThemeFixture()}
         paramDashboardId="1"
         dashboard={mockDashboard}
         organization={initialData.organization}
@@ -201,8 +202,7 @@ describe('Dashboards > Dashboard', () => {
         widgetLimitReached={false}
         onSetNewWidget={mockCallbackToUnsetNewWidget}
         widgetLegendState={widgetLegendState}
-      />,
-      {router: initialData.router}
+      />
     );
     expect(mockHandleAddCustomWidget).not.toHaveBeenCalled();
     expect(mockCallbackToUnsetNewWidget).not.toHaveBeenCalled();
@@ -210,6 +210,7 @@ describe('Dashboards > Dashboard', () => {
     // Re-render with newWidget prop
     rerender(
       <Dashboard
+        theme={ThemeFixture()}
         paramDashboardId="1"
         dashboard={mockDashboard}
         organization={initialData.organization}
@@ -234,6 +235,7 @@ describe('Dashboards > Dashboard', () => {
     const mockCallbackToUnsetNewWidget = jest.fn();
     render(
       <Dashboard
+        theme={ThemeFixture()}
         paramDashboardId="1"
         dashboard={mockDashboard}
         organization={initialData.organization}
@@ -246,8 +248,7 @@ describe('Dashboards > Dashboard', () => {
         widgetLimitReached={false}
         onSetNewWidget={mockCallbackToUnsetNewWidget}
         widgetLegendState={widgetLegendState}
-      />,
-      {router: initialData.router}
+      />
     );
     expect(mockHandleAddCustomWidget).not.toHaveBeenCalled();
     expect(mockCallbackToUnsetNewWidget).not.toHaveBeenCalled();
@@ -266,9 +267,10 @@ describe('Dashboards > Dashboard', () => {
     const mockHandleUpdateWidgetList = jest.fn();
 
     render(
-      <OrganizationContext.Provider value={initialData.organization}>
+      <OrganizationContext value={initialData.organization}>
         <MEPSettingProvider forceTransactions={false}>
           <Dashboard
+            theme={ThemeFixture()}
             paramDashboardId="1"
             dashboard={dashboardWithOneWidget}
             organization={initialData.organization}
@@ -283,7 +285,7 @@ describe('Dashboards > Dashboard', () => {
             widgetLegendState={widgetLegendState}
           />
         </MEPSettingProvider>
-      </OrganizationContext.Provider>
+      </OrganizationContext>
     );
 
     await userEvent.hover(screen.getByLabelText('Widget warnings'));
@@ -320,9 +322,10 @@ describe('Dashboards > Dashboard', () => {
     };
 
     render(
-      <OrganizationContext.Provider value={initialData.organization}>
+      <OrganizationContext value={initialData.organization}>
         <MEPSettingProvider forceTransactions={false}>
           <Dashboard
+            theme={ThemeFixture()}
             paramDashboardId="1"
             dashboard={dashboardWithOneWidget}
             organization={initialData.organization}
@@ -337,25 +340,25 @@ describe('Dashboards > Dashboard', () => {
             widgetLegendState={widgetLegendState}
           />
         </MEPSettingProvider>
-      </OrganizationContext.Provider>
+      </OrganizationContext>
     );
 
     await userEvent.click(await screen.findByLabelText('Widget actions'));
     await userEvent.click(await screen.findByText('Duplicate Widget'));
 
-    // The new widget is inserted before the duplicated widget
+    // The new widget is inserted after the duplicated widget
     const expectedWidgets = [
-      // New Widget
-      expect.objectContaining(
-        WidgetFixture({
-          id: undefined,
-          layout: expect.objectContaining({h: 1, w: 1, x: 0, y: 0, minH: 1}),
-        })
-      ),
       // Duplicated Widget
       expect.objectContaining(
         WidgetFixture({
           id: '1',
+          layout: expect.objectContaining({h: 1, w: 1, x: 0, y: 0, minH: 1}),
+        })
+      ),
+      // New Widget is appended at the end
+      expect.objectContaining(
+        WidgetFixture({
+          id: undefined,
           layout: expect.objectContaining({h: 1, w: 1, x: 0, y: 1, minH: 1}),
         })
       ),
@@ -370,11 +373,12 @@ describe('Dashboards > Dashboard', () => {
       MemberListStore.init();
     });
 
-    const mount = (dashboard, mockedOrg = initialData.organization) => {
+    const mount = (dashboard: DashboardDetails, mockedOrg = initialData.organization) => {
       render(
-        <OrganizationContext.Provider value={initialData.organization}>
+        <OrganizationContext value={initialData.organization}>
           <MEPSettingProvider forceTransactions={false}>
             <Dashboard
+              theme={ThemeFixture()}
               paramDashboardId="1"
               dashboard={dashboard}
               organization={mockedOrg}
@@ -388,7 +392,7 @@ describe('Dashboards > Dashboard', () => {
               widgetLegendState={widgetLegendState}
             />
           </MEPSettingProvider>
-        </OrganizationContext.Provider>
+        </OrganizationContext>
       );
     };
 
@@ -403,16 +407,23 @@ describe('Dashboards > Dashboard', () => {
       expect(screen.getByText('Test Issue Widget')).toBeInTheDocument();
     });
 
-    it('renders suggested assignees', async () => {
+    it('renders assignee', async () => {
+      MemberListStore.loadInitialData([
+        UserFixture({
+          name: 'Test User',
+          email: 'test@sentry.io',
+          avatar: {
+            avatarType: 'letter_avatar',
+            avatarUuid: null,
+          },
+        }),
+      ]);
       const mockDashboardWithIssueWidget = {
         ...mockDashboard,
         widgets: [{...issueWidget}],
       };
       mount(mockDashboardWithIssueWidget, organization);
-      expect(await screen.findByText('T')).toBeInTheDocument();
-      await userEvent.hover(screen.getByText('T'));
-      expect(await screen.findByText('Suggestion: test@sentry.io')).toBeInTheDocument();
-      expect(screen.getByText('Matching Issue Owners Rule')).toBeInTheDocument();
+      expect(await screen.findByTitle('Test User')).toBeInTheDocument();
     });
   });
 
@@ -424,11 +435,13 @@ describe('Dashboards > Dashboard', () => {
       router = initialData.router,
       location = initialData.router.location,
       isPreview = false,
-    }) => {
+      onEditWidget = jest.fn(),
+    }: any) => {
       const getDashboardComponent = () => (
-        <OrganizationContext.Provider value={initialData.organization}>
+        <OrganizationContext value={initialData.organization}>
           <MEPSettingProvider forceTransactions={false}>
             <Dashboard
+              theme={ThemeFixture()}
               paramDashboardId="1"
               dashboard={dashboard}
               organization={org}
@@ -442,10 +455,11 @@ describe('Dashboards > Dashboard', () => {
               location={location}
               widgetLimitReached={false}
               isPreview={isPreview}
+              onEditWidget={onEditWidget}
               widgetLegendState={widgetLegendState}
             />
           </MEPSettingProvider>
-        </OrganizationContext.Provider>
+        </OrganizationContext>
       );
       const {rerender} = render(getDashboardComponent());
       return {rerender: () => rerender(getDashboardComponent())};
@@ -474,7 +488,7 @@ describe('Dashboards > Dashboard', () => {
       });
     });
 
-    it('opens the widget builder when editing with the modal access flag', async function () {
+    it('triggers the edit widget callback', async function () {
       const testData = initializeOrg({
         organization: {
           features: ['dashboards-basic', 'dashboards-edit'],
@@ -484,27 +498,27 @@ describe('Dashboards > Dashboard', () => {
         ...mockDashboard,
         widgets: [newWidget],
       };
+      const mockOnEditWidget = jest.fn();
 
       mount({
         dashboard: dashboardWithOneWidget,
         org: testData.organization,
         router: testData.router,
         location: testData.router.location,
+        onEditWidget: mockOnEditWidget,
       });
 
       await userEvent.click(await screen.findByLabelText('Edit Widget'));
 
-      expect(testData.router.push).toHaveBeenCalledWith(
-        expect.objectContaining({
-          pathname: '/organizations/org-slug/dashboard/1/widget/0/edit/',
-        })
-      );
+      await waitFor(() => {
+        expect(mockOnEditWidget).toHaveBeenCalled();
+      });
     });
 
     it('does not show the add widget button if dashboard is in preview mode', async function () {
       const testData = initializeOrg({
         organization: {
-          features: ['dashboards-basic', 'dashboards-edit', 'custom-metrics'],
+          features: ['dashboards-basic', 'dashboards-edit'],
         },
       });
       const dashboardWithOneWidget = {

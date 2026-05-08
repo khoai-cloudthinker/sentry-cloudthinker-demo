@@ -27,9 +27,10 @@ from sentry.api.serializers import serialize
 from sentry.api.utils import handle_query_errors
 from sentry.models.organization import Organization
 from sentry.search.eap import constants
-from sentry.search.eap.columns import translate_internal_to_public_alias
-from sentry.search.eap.spans import SearchResolver
-from sentry.search.eap.types import SearchResolverConfig
+from sentry.search.eap.resolver import SearchResolver
+from sentry.search.eap.spans.definitions import SPAN_DEFINITIONS
+from sentry.search.eap.types import SearchResolverConfig, SupportedTraceItemType
+from sentry.search.eap.utils import translate_internal_to_public_alias
 from sentry.search.events.builder.base import BaseQueryBuilder
 from sentry.search.events.builder.spans_indexed import SpansIndexedQueryBuilder
 from sentry.search.events.types import QueryBuilderConfig, SnubaParams
@@ -40,7 +41,7 @@ from sentry.utils import snuba_rpc
 
 
 def as_tag_key(name: str, type: Literal["string", "number"]):
-    key = translate_internal_to_public_alias(name, type)
+    key = translate_internal_to_public_alias(name, type, SupportedTraceItemType.SPANS)
 
     if key is not None:
         name = key
@@ -69,7 +70,6 @@ class OrganizationSpansFieldsEndpointSerializer(serializers.Serializer):
         ["spans", "spansIndexed"], required=False, default="spansIndexed"
     )
     type = serializers.ChoiceField(["string", "number"], required=False)
-    process = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         if attrs["dataset"] == "spans" and attrs.get("type") is None:
@@ -79,12 +79,16 @@ class OrganizationSpansFieldsEndpointSerializer(serializers.Serializer):
 
 @region_silo_endpoint
 class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
-    snuba_methods = ["GET"]
-
     def get(self, request: Request, organization: Organization) -> Response:
-        if not features.has(
+        performance_trace_explorer = features.has(
             "organizations:performance-trace-explorer", organization, actor=request.user
-        ):
+        )
+
+        visibility_explore_view = features.has(
+            "organizations:visibility-explore-view", organization, actor=request.user
+        )
+
+        if not performance_trace_explorer and not visibility_explore_view:
             return Response(status=404)
 
         try:
@@ -110,7 +114,9 @@ class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
                 hour=0, minute=0, second=0, microsecond=0
             ) + timedelta(days=1)
 
-            resolver = SearchResolver(params=snuba_params, config=SearchResolverConfig())
+            resolver = SearchResolver(
+                params=snuba_params, config=SearchResolverConfig(), definitions=SPAN_DEFINITIONS
+            )
             meta = resolver.resolve_meta(referrer=Referrer.API_SPANS_TAG_KEYS_RPC.value)
 
             rpc_request = TraceItemAttributeNamesRequest(
@@ -118,7 +124,7 @@ class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
                 limit=max_span_tags,
                 offset=0,
                 type=(
-                    AttributeKey.Type.TYPE_FLOAT
+                    AttributeKey.Type.TYPE_DOUBLE
                     if serialized["type"] == "number"
                     else AttributeKey.Type.TYPE_STRING
                 ),
@@ -129,11 +135,7 @@ class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
             paginator = ChainPaginator(
                 [
                     [
-                        (
-                            as_tag_key(attribute.name, serialized["type"])
-                            if serialized["process"]
-                            else TagKey(attribute.name)
-                        )
+                        as_tag_key(attribute.name, serialized["type"])
                         for attribute in rpc_response.attributes
                         if attribute.name
                     ],
@@ -148,6 +150,9 @@ class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
                 default_per_page=max_span_tags,
                 max_per_page=max_span_tags,
             )
+
+        if not performance_trace_explorer:
+            return Response(status=404)
 
         with handle_query_errors():
             # This has the limitations that we cannot paginate and
@@ -189,12 +194,16 @@ class OrganizationSpansFieldsEndpoint(OrganizationSpansFieldsEndpointBase):
 
 @region_silo_endpoint
 class OrganizationSpansFieldValuesEndpoint(OrganizationSpansFieldsEndpointBase):
-    snuba_methods = ["GET"]
-
     def get(self, request: Request, organization: Organization, key: str) -> Response:
-        if not features.has(
+        performance_trace_explorer = features.has(
             "organizations:performance-trace-explorer", organization, actor=request.user
-        ):
+        )
+
+        visibility_explore_view = features.has(
+            "organizations:visibility-explore-view", organization, actor=request.user
+        )
+
+        if not performance_trace_explorer and not visibility_explore_view:
             return Response(status=404)
 
         try:
@@ -225,6 +234,9 @@ class OrganizationSpansFieldValuesEndpoint(OrganizationSpansFieldsEndpointBase):
                 max_span_tag_values=max_span_tag_values,
             )
         else:
+            if not performance_trace_explorer:
+                return Response(status=404)
+
             executor = SpanFieldValuesAutocompletionExecutor(
                 organization=organization,
                 snuba_params=snuba_params,
@@ -406,7 +418,9 @@ class EAPSpanFieldValuesAutocompletionExecutor(BaseSpanFieldValuesAutocompletion
         max_span_tag_values: int,
     ):
         super().__init__(organization, snuba_params, key, query, max_span_tag_values)
-        self.resolver = SearchResolver(params=snuba_params, config=SearchResolverConfig())
+        self.resolver = SearchResolver(
+            params=snuba_params, config=SearchResolverConfig(), definitions=SPAN_DEFINITIONS
+        )
         self.search_type, self.attribute_key = self.resolve_attribute_key(key, snuba_params)
 
     def resolve_attribute_key(

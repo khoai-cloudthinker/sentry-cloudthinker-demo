@@ -1,22 +1,26 @@
 import {type CSSProperties, Fragment, useCallback, useEffect, useState} from 'react';
 import {closestCorners, DndContext, useDraggable, useDroppable} from '@dnd-kit/core';
-import {css, useTheme} from '@emotion/react';
+import {css, Global, useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 import {AnimatePresence, motion} from 'framer-motion';
 import cloneDeep from 'lodash/cloneDeep';
 import omit from 'lodash/omit';
 
+import {
+  SIDEBAR_COLLAPSED_WIDTH,
+  SIDEBAR_EXPANDED_WIDTH,
+  SIDEBAR_MOBILE_HEIGHT,
+} from 'sentry/components/sidebar/constants';
 import {t} from 'sentry/locale';
+import PreferencesStore from 'sentry/stores/preferencesStore';
+import {useLegacyStore} from 'sentry/stores/useLegacyStore';
 import {space} from 'sentry/styles/space';
 import {CustomMeasurementsProvider} from 'sentry/utils/customMeasurements/customMeasurementsProvider';
 import type {TableDataWithTitle} from 'sentry/utils/discover/discoverQuery';
 import EventView from 'sentry/utils/discover/eventView';
-import {DiscoverDatasets} from 'sentry/utils/discover/types';
 import {MetricsCardinalityProvider} from 'sentry/utils/performance/contexts/metricsCardinality';
 import {MEPSettingProvider} from 'sentry/utils/performance/contexts/metricsEnhancedSetting';
-import {decodeBoolean} from 'sentry/utils/queryString';
-import useLocationQuery from 'sentry/utils/url/useLocationQuery';
-import useKeyPress from 'sentry/utils/useKeyPress';
+import {useDimensions} from 'sentry/utils/useDimensions';
 import {useLocation} from 'sentry/utils/useLocation';
 import useMedia from 'sentry/utils/useMedia';
 import useOrganization from 'sentry/utils/useOrganization';
@@ -28,6 +32,7 @@ import {
   type Widget,
   WidgetType,
 } from 'sentry/views/dashboards/types';
+import {animationTransitionSettings} from 'sentry/views/dashboards/widgetBuilder/components/common/animationSettings';
 import {
   DEFAULT_WIDGET_DRAG_POSITIONING,
   DRAGGABLE_PREVIEW_HEIGHT_PX,
@@ -38,6 +43,7 @@ import {
   WIDGET_PREVIEW_DRAG_ID,
   type WidgetDragPositioning,
 } from 'sentry/views/dashboards/widgetBuilder/components/common/draggableUtils';
+import WidgetBuilderFilterBar from 'sentry/views/dashboards/widgetBuilder/components/filtersBar';
 import WidgetBuilderSlideout from 'sentry/views/dashboards/widgetBuilder/components/widgetBuilderSlideout';
 import WidgetPreview from 'sentry/views/dashboards/widgetBuilder/components/widgetPreview';
 import {
@@ -45,7 +51,10 @@ import {
   WidgetBuilderProvider,
 } from 'sentry/views/dashboards/widgetBuilder/contexts/widgetBuilderContext';
 import {DashboardsMEPProvider} from 'sentry/views/dashboards/widgetCard/dashboardsMEPContext';
-import {SpanTagsProvider} from 'sentry/views/explore/contexts/spanTagsContext';
+import {TraceItemAttributeProvider} from 'sentry/views/explore/contexts/traceItemAttributeContext';
+import {TraceItemDataset} from 'sentry/views/explore/types';
+import {useNavContext} from 'sentry/views/nav/context';
+import {usePrefersStackedNav} from 'sentry/views/nav/usePrefersStackedNav';
 import {MetricsDataSwitcher} from 'sentry/views/performance/landing/metricsDataSwitcher';
 
 export interface ThresholdMetaState {
@@ -58,10 +67,34 @@ type WidgetBuilderV2Props = {
   dashboardFilters: DashboardFilters;
   isOpen: boolean;
   onClose: () => void;
-  onSave: ({index, widget}: {index: number; widget: Widget}) => void;
+  onSave: ({index, widget}: {index: number | undefined; widget: Widget}) => void;
   openWidgetTemplates: boolean;
   setOpenWidgetTemplates: (openWidgetTemplates: boolean) => void;
 };
+
+function TraceItemAttributeProviderFromDataset({children}: {children: React.ReactNode}) {
+  const {state} = useWidgetBuilderContext();
+  const organization = useOrganization();
+
+  let enabled = false;
+  let traceItemType = TraceItemDataset.SPANS;
+
+  if (state.dataset === WidgetType.SPANS) {
+    enabled = organization.features.includes('visibility-explore-view');
+    traceItemType = TraceItemDataset.SPANS;
+  }
+
+  if (state.dataset === WidgetType.LOGS) {
+    enabled = organization.features.includes('ourlogs-dashboards');
+    traceItemType = TraceItemDataset.LOGS;
+  }
+
+  return (
+    <TraceItemAttributeProvider traceItemType={traceItemType} enabled={enabled}>
+      {children}
+    </TraceItemAttributeProvider>
+  );
+}
 
 function WidgetBuilderV2({
   isOpen,
@@ -72,7 +105,6 @@ function WidgetBuilderV2({
   setOpenWidgetTemplates,
   openWidgetTemplates,
 }: WidgetBuilderV2Props) {
-  const escapeKeyPressed = useKeyPress('Escape');
   const organization = useOrganization();
   const {selection} = usePageFilters();
 
@@ -81,26 +113,27 @@ function WidgetBuilderV2({
   const [isPreviewDraggable, setIsPreviewDraggable] = useState(false);
   const [thresholdMetaState, setThresholdMetaState] = useState<ThresholdMetaState>({});
 
-  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.small})`);
+  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.sm})`);
+  const isMediumScreen = useMedia(`(max-width: ${theme.breakpoints.md})`);
 
   const [translate, setTranslate] = useState<WidgetDragPositioning>(
     DEFAULT_WIDGET_DRAG_POSITIONING
   );
 
-  // do we want to keep this?
-  useEffect(() => {
-    if (escapeKeyPressed) {
-      if (isOpen) {
-        onClose?.();
-      }
-    }
-  }, [escapeKeyPressed, isOpen, onClose]);
+  const {navParentRef} = useNavContext();
+  // Check if we have a valid nav reference
+  const hasValidNav = Boolean(navParentRef?.current);
+  const prefersStackedNav = usePrefersStackedNav();
 
-  const handleDragEnd = ({over}) => {
+  const hasNewNav = hasValidNav && prefersStackedNav;
+
+  const dimensions = useDimensions({elementRef: navParentRef});
+
+  const handleDragEnd = ({over}: any) => {
     setTranslate(snapPreviewToCorners(over));
   };
 
-  const handleDragMove = ({delta}) => {
+  const handleDragMove = ({delta}: any) => {
     setTranslate(previousTranslate => ({
       ...previousTranslate,
       initialTranslate: previousTranslate.initialTranslate,
@@ -127,60 +160,102 @@ function WidgetBuilderV2({
     [thresholdMetaState]
   );
 
+  // reset the drag position when the draggable preview is not visible
+  useEffect(() => {
+    if (!isPreviewDraggable) {
+      setTranslate(DEFAULT_WIDGET_DRAG_POSITIONING);
+    }
+  }, [isPreviewDraggable]);
+
+  const preferences = useLegacyStore(PreferencesStore);
+  const sidebarCollapsed = !!preferences.collapsed;
+
   return (
     <Fragment>
-      {isOpen && <Backdrop style={{opacity: 0.5, pointerEvents: 'auto'}} />}
-      <AnimatePresence>
-        {isOpen && (
-          <WidgetBuilderProvider>
-            <CustomMeasurementsProvider organization={organization} selection={selection}>
-              <SpanTagsProvider
-                dataset={DiscoverDatasets.SPANS_EAP}
-                enabled={organization.features.includes('dashboards-eap')}
-              >
-                <ContainerWithoutSidebar>
-                  <WidgetBuilderContainer>
-                    <WidgetBuilderSlideout
-                      isOpen={isOpen}
-                      onClose={() => {
-                        onClose();
-                        setTranslate(DEFAULT_WIDGET_DRAG_POSITIONING);
-                      }}
-                      onSave={onSave}
-                      onQueryConditionChange={setQueryConditionsValid}
-                      dashboard={dashboard}
-                      dashboardFilters={dashboardFilters}
-                      setIsPreviewDraggable={setIsPreviewDraggable}
-                      isWidgetInvalid={!queryConditionsValid}
-                      openWidgetTemplates={openWidgetTemplates}
-                      setOpenWidgetTemplates={setOpenWidgetTemplates}
-                      onDataFetched={handleWidgetDataFetched}
-                      thresholdMetaState={thresholdMetaState}
-                    />
-                    {(!isSmallScreen || isPreviewDraggable) && (
-                      <DndContext
-                        onDragEnd={handleDragEnd}
-                        onDragMove={handleDragMove}
-                        collisionDetection={closestCorners}
-                      >
-                        <WidgetPreviewContainer
-                          dashboardFilters={dashboardFilters}
-                          dashboard={dashboard}
-                          dragPosition={translate}
-                          isDraggable={isPreviewDraggable}
-                          isWidgetInvalid={!queryConditionsValid}
-                          onDataFetched={handleWidgetDataFetched}
-                          openWidgetTemplates={openWidgetTemplates}
-                        />
-                      </DndContext>
-                    )}
-                  </WidgetBuilderContainer>
-                </ContainerWithoutSidebar>
-              </SpanTagsProvider>
-            </CustomMeasurementsProvider>
-          </WidgetBuilderProvider>
-        )}
-      </AnimatePresence>
+      {isOpen && (
+        <Fragment>
+          <Global
+            styles={css`
+              body {
+                overflow: hidden;
+              }
+            `}
+          />
+          <Backdrop style={{opacity: 0.5, pointerEvents: 'auto'}} />
+          <AnimatePresence>
+            {isOpen && (
+              <WidgetBuilderProvider>
+                <CustomMeasurementsProvider
+                  organization={organization}
+                  selection={selection}
+                >
+                  <TraceItemAttributeProviderFromDataset>
+                    <ContainerWithoutSidebar
+                      sidebarCollapsed={sidebarCollapsed}
+                      style={
+                        hasNewNav
+                          ? isMediumScreen
+                            ? {
+                                left: 0,
+                                top: `${dimensions.height ?? 0}px`,
+                                willChange: 'top',
+                              }
+                            : {
+                                left: `${dimensions.width ?? 0}px`,
+                                top: 0,
+                                willChange: 'left',
+                              }
+                          : undefined
+                      }
+                    >
+                      <WidgetBuilderContainer>
+                        <SlideoutContainer>
+                          <WidgetBuilderSlideout
+                            isOpen={isOpen}
+                            onClose={() => {
+                              onClose();
+                              setTranslate(DEFAULT_WIDGET_DRAG_POSITIONING);
+                            }}
+                            onSave={onSave}
+                            onQueryConditionChange={setQueryConditionsValid}
+                            dashboard={dashboard}
+                            dashboardFilters={dashboardFilters}
+                            setIsPreviewDraggable={setIsPreviewDraggable}
+                            isWidgetInvalid={!queryConditionsValid}
+                            openWidgetTemplates={openWidgetTemplates}
+                            setOpenWidgetTemplates={setOpenWidgetTemplates}
+                            onDataFetched={handleWidgetDataFetched}
+                            thresholdMetaState={thresholdMetaState}
+                          />
+                        </SlideoutContainer>
+                        {(!isSmallScreen || isPreviewDraggable) && (
+                          <DndContext
+                            onDragEnd={handleDragEnd}
+                            onDragMove={handleDragMove}
+                            collisionDetection={closestCorners}
+                          >
+                            <SurroundingWidgetContainer>
+                              <WidgetPreviewContainer
+                                dashboardFilters={dashboardFilters}
+                                dashboard={dashboard}
+                                dragPosition={translate}
+                                isDraggable={isPreviewDraggable}
+                                isWidgetInvalid={!queryConditionsValid}
+                                onDataFetched={handleWidgetDataFetched}
+                                openWidgetTemplates={openWidgetTemplates}
+                              />
+                            </SurroundingWidgetContainer>
+                          </DndContext>
+                        )}
+                      </WidgetBuilderContainer>
+                    </ContainerWithoutSidebar>
+                  </TraceItemAttributeProviderFromDataset>
+                </CustomMeasurementsProvider>
+              </WidgetBuilderProvider>
+            )}
+          </AnimatePresence>
+        </Fragment>
+      )}
     </Fragment>
   );
 }
@@ -208,12 +283,7 @@ export function WidgetPreviewContainer({
   const organization = useOrganization();
   const location = useLocation();
   const theme = useTheme();
-  const {useRpc} = useLocationQuery({
-    fields: {
-      useRpc: decodeBoolean,
-    },
-  });
-  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.small})`);
+  const isSmallScreen = useMedia(`(max-width: ${theme.breakpoints.sm})`);
   // if small screen and draggable, enable dragging
   const isDragEnabled = isSmallScreen && isDraggable;
 
@@ -229,10 +299,15 @@ export function WidgetPreviewContainer({
     transform: isDragEnabled
       ? `translate3d(${isDragging ? translate?.x : 0}px, ${isDragging ? translate?.y : 0}px, 0)`
       : undefined,
-    top: isDragEnabled ? top ?? 0 : undefined,
-    left: isDragEnabled ? left ?? 0 : undefined,
+    top: isDragEnabled ? (top ?? 0) : undefined,
+    left: isDragEnabled ? (left ?? 0) : undefined,
     opacity: isDragging ? 0.5 : 1,
-    zIndex: isDragEnabled ? theme.zIndex.modal : theme.zIndex.initial,
+    zIndex: isDragEnabled
+      ? theme.zIndex.modal
+      : isSmallScreen
+        ? theme.zIndex.initial
+        : // if not responsive, set z-index to default in styled component
+          undefined,
     cursor: isDragEnabled ? 'grab' : undefined,
     margin: isDragEnabled ? '0' : undefined,
     alignSelf: isDragEnabled ? 'flex-start' : undefined,
@@ -269,6 +344,13 @@ export function WidgetPreviewContainer({
     return PREVIEW_HEIGHT_PX;
   };
 
+  const animatedProps = {
+    initial: {opacity: 0, x: '100%', y: 0},
+    animate: {opacity: 1, x: 0, y: 0},
+    exit: {opacity: 0, x: '100%', y: 0},
+    transition: animationTransitionSettings,
+  };
+
   return (
     <DashboardsMEPProvider>
       <MetricsCardinalityProvider organization={organization} location={location}>
@@ -288,19 +370,12 @@ export function WidgetPreviewContainer({
                 ref={setNodeRef}
                 id={WIDGET_PREVIEW_DRAG_ID}
                 style={draggableStyle}
-                aria-label={t('Draggable Widget Preview')}
+                aria-label={t('Draggable Preview')}
                 {...attributes}
                 {...listeners}
               >
                 <SampleWidgetCard
-                  initial={{opacity: 0, x: '50%', y: 0}}
-                  animate={{opacity: 1, x: 0, y: 0}}
-                  exit={{opacity: 0, x: '50%', y: 0}}
-                  transition={{
-                    type: 'spring',
-                    stiffness: 500,
-                    damping: 50,
-                  }}
+                  {...animatedProps}
                   style={{
                     width: isDragEnabled ? DRAGGABLE_PREVIEW_WIDTH_PX : undefined,
                     height: getPreviewHeight(),
@@ -318,17 +393,20 @@ export function WidgetPreviewContainer({
                     </WidgetPreviewPlaceholder>
                   ) : (
                     <WidgetPreview
-                      // While we test out RPC for spans, force a re-render if the spans toggle changes
-                      key={
-                        state.dataset === WidgetType.SPANS && useRpc ? 'spans' : 'other'
-                      }
                       dashboardFilters={dashboardFilters}
                       dashboard={dashboard}
                       isWidgetInvalid={isWidgetInvalid}
                       onDataFetched={onDataFetched}
+                      shouldForceDescriptionTooltip={!isSmallScreen}
                     />
                   )}
                 </SampleWidgetCard>
+
+                {!isSmallScreen && (
+                  <FilterBarContainer {...animatedProps}>
+                    <WidgetBuilderFilterBar releases={dashboard.filters?.release ?? []} />
+                  </FilterBarContainer>
+                )}
               </DraggableWidgetContainer>
             </MEPSettingProvider>
           )}
@@ -366,16 +444,6 @@ const fullPageCss = css`
   left: 0;
 `;
 
-const fillAvailableCss = css`
-  height: 100%; /* default */
-  height: -webkit-fill-available; /* Chrome */
-  height: -moz-available; /* Firefox */
-  height: fill-available; /* others */
-  width: -webkit-fill-available; /* Chrome */
-  width: -moz-available; /* Firefox */
-  width: fill-available; /* others */
-`;
-
 const Backdrop = styled('div')`
   ${fullPageCss};
   z-index: ${p => p.theme.zIndex.widgetBuilderDrawer};
@@ -395,18 +463,17 @@ const SampleWidgetCard = styled(motion.div)`
   z-index: ${p => p.theme.zIndex.initial};
   position: relative;
 
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
-    width: 30vw;
+  @media (min-width: ${p => p.theme.breakpoints.sm}) {
+    width: 40vw;
     min-width: 300px;
     z-index: ${p => p.theme.zIndex.modal};
     cursor: auto;
   }
 
-  @media (max-width: ${p => p.theme.breakpoints.large}) and (min-width: ${p =>
-      p.theme.breakpoints.medium}) {
-    width: 25vw;
+  @media (max-width: ${p => p.theme.breakpoints.lg}) and (min-width: ${p =>
+      p.theme.breakpoints.md}) {
+    width: 30vw;
     min-width: 100px;
-    max-width: 300px;
   }
 `;
 
@@ -417,26 +484,35 @@ const DraggableWidgetContainer = styled(`div`)`
   margin: auto;
   cursor: auto;
 
-  @media (min-width: ${p => p.theme.breakpoints.small}) {
+  @media (min-width: ${p => p.theme.breakpoints.sm}) {
     z-index: ${p => p.theme.zIndex.modal};
     transform: none;
     cursor: auto;
   }
 `;
 
-const ContainerWithoutSidebar = styled('div')`
-  position: absolute;
+const ContainerWithoutSidebar = styled('div')<{
+  sidebarCollapsed: boolean;
+}>`
+  z-index: ${p => p.theme.zIndex.widgetBuilderDrawer};
+  position: fixed;
   top: 0;
-  left: 0;
+  left: ${p => (p.sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : SIDEBAR_EXPANDED_WIDTH)};
+  right: 0;
+  bottom: 0;
+
+  @media (max-width: ${p => p.theme.breakpoints.md}) {
+    left: 0;
+    top: ${SIDEBAR_MOBILE_HEIGHT};
+  }
 `;
 
 const WidgetBuilderContainer = styled('div')`
   z-index: ${p => p.theme.zIndex.widgetBuilderDrawer};
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  position: fixed;
-  ${fillAvailableCss};
+  position: absolute;
+  inset: 0;
 `;
 
 const DroppableGrid = styled('div')`
@@ -461,12 +537,43 @@ const TemplateWidgetPreviewPlaceholder = styled('div')`
   height: 95%;
   color: ${p => p.theme.subText};
   font-style: italic;
-  font-size: ${p => p.theme.fontSizeMedium};
-  font-weight: ${p => p.theme.fontWeightNormal};
+  font-size: ${p => p.theme.fontSize.md};
+  font-weight: ${p => p.theme.fontWeight.normal};
 `;
 
 const WidgetPreviewPlaceholder = styled('div')`
   width: 100%;
   height: 100%;
   padding: ${space(2)};
+`;
+
+const SlideoutContainer = styled('div')`
+  height: 100%;
+`;
+
+const SurroundingWidgetContainer = styled('div')`
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+`;
+
+const FilterBarContainer = styled(motion.div)`
+  margin-top: ${space(1)};
+  background-color: ${p => p.theme.background};
+  border-radius: ${p => p.theme.borderRadius};
+
+  @media (min-width: ${p => p.theme.breakpoints.sm}) {
+    width: 40vw;
+    min-width: 300px;
+    z-index: ${p => p.theme.zIndex.modal};
+    cursor: auto;
+  }
+
+  @media (max-width: ${p => p.theme.breakpoints.lg}) and (min-width: ${p =>
+      p.theme.breakpoints.md}) {
+    width: 30vw;
+    min-width: 100px;
+  }
 `;

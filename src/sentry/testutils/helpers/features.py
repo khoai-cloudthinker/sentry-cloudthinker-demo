@@ -1,8 +1,5 @@
-__all__ = ["Feature", "with_feature", "apply_feature_flag_on_cls"]
-
-import functools
 import logging
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -20,11 +17,14 @@ from sentry.organizations.services.organization import (
     RpcUserOrganizationContext,
 )
 
+__all__ = ("Feature", "with_feature", "apply_feature_flag_on_cls")
+
+
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def Feature(names: str | Sequence[str] | dict[str, bool]) -> Generator[None]:
+def Feature(names: str | Iterable[str] | dict[str, bool]) -> Generator[None]:
     """
     Control whether a feature is enabled.
 
@@ -119,14 +119,14 @@ def Feature(names: str | Sequence[str] | dict[str, bool]) -> Generator[None]:
             results = {}
             for project in projects:
                 result_key = f"project:{project.id}"
-                proj_results = {**feature_results, **default_feature_results[result_key]}
+                proj_results = {**feature_results, **default_feature_results.get(result_key, {})}
                 results[result_key] = {
                     name: val for name, val in proj_results.items() if name.startswith("project")
                 }
             return results
         elif organization:
             result_key = f"organization:{organization.id}"
-            results_for_org = {**feature_results, **default_feature_results[result_key]}
+            results_for_org = {**feature_results, **default_feature_results.get(result_key, {})}
             results_for_org = {
                 name: resolve_feature_name_value_for_org(organization, val)
                 for name, val in results_for_org.items()
@@ -141,21 +141,12 @@ def Feature(names: str | Sequence[str] | dict[str, bool]) -> Generator[None]:
             yield
 
 
-def with_feature(feature):
-    def decorator(func):
-        def wrapped(self, *args, **kwargs):
-            with Feature(feature):
-                return func(self, *args, **kwargs)
-
-        functools.update_wrapper(wrapped, func)
-        return wrapped
-
-    return decorator
+with_feature = Feature
 
 
 def apply_feature_flag_on_cls(feature_flag):
     def decorate(cls):
-        def _feature_fixture(self: object) -> Generator[None, None, None]:
+        def _feature_fixture(self: object) -> Generator[None]:
             with Feature(feature_flag):
                 yield
 

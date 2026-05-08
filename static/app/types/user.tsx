@@ -1,6 +1,5 @@
 import type {UserEnrolledAuthenticator} from './auth';
 import type {Avatar, Scope} from './core';
-import type {UserExperiments} from './experiments';
 
 /**
  * Avatars are a more primitive version of User.
@@ -25,12 +24,11 @@ export type AvatarUser = {
 export interface User extends Omit<AvatarUser, 'options'> {
   canReset2fa: boolean;
   dateJoined: string;
-  emails: {
+  emails: Array<{
     email: string;
     id: string;
     is_verified: boolean;
-  }[];
-  experiments: Partial<UserExperiments>;
+  }>;
   flags: {newsletter_consent_prompt: boolean};
   has2fa: boolean;
   hasPasswordAuth: boolean;
@@ -47,7 +45,11 @@ export interface User extends Omit<AvatarUser, 'options'> {
     clock24Hours: boolean;
     defaultIssueEvent: 'recommended' | 'latest' | 'oldest';
     language: string;
-    prefersIssueDetailsStreamlinedUI: boolean;
+    prefersAgentsInsightsModule: boolean;
+    prefersChonkUI: boolean;
+    prefersIssueDetailsStreamlinedUI: boolean | null;
+    prefersNextjsInsightsOverview: boolean;
+    prefersStackedNavigation: boolean | null;
     stacktraceOrder: number;
     theme: 'system' | 'light' | 'dark';
     timezone: string;
@@ -120,5 +122,3 @@ export type InternetProtocol = {
   lastSeen: string;
   regionCode: string | null;
 };
-
-export type SubscriptionDetails = {disabled?: boolean; reason?: string};

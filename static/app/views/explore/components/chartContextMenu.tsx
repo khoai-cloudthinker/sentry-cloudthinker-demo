@@ -1,6 +1,11 @@
+import {useMemo} from 'react';
+import styled from '@emotion/styled';
+
+import Feature from 'sentry/components/acl/feature';
 import {DropdownMenu, type MenuItemProps} from 'sentry/components/dropdownMenu';
 import {IconEllipsis} from 'sentry/icons';
 import {t} from 'sentry/locale';
+import {trackAnalytics} from 'sentry/utils/analytics';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
 import useProjects from 'sentry/utils/useProjects';
@@ -13,11 +18,15 @@ function ChartContextMenu({
   visualizeYAxes,
   query,
   interval,
+  visible,
+  setVisible,
 }: {
   interval: string;
   query: string;
+  setVisible: (visible: boolean) => void;
+  visible: boolean;
   visualizeIndex: number;
-  visualizeYAxes: string[];
+  visualizeYAxes: readonly string[];
 }) {
   const {addToDashboard} = useAddToDashboard();
   const organization = useOrganization();
@@ -25,51 +34,126 @@ function ChartContextMenu({
   const {projects} = useProjects();
   const pageFilters = usePageFilters();
 
-  const project =
-    projects.length === 1
-      ? projects[0]
-      : projects.find(p => p.id === `${pageFilters.selection.projects[0]}`);
-  const singleProject =
-    (pageFilters.selection.projects.length === 1 || projects.length === 1) && project;
+  const items: MenuItemProps[] = useMemo(() => {
+    const menuItems = [];
 
-  const alertsUrls = singleProject
-    ? visualizeYAxes.map(yAxis => ({
-        key: yAxis,
+    const project =
+      projects.length === 1
+        ? projects[0]
+        : projects.find(p => p.id === `${pageFilters.selection.projects[0]}`);
+
+    if (visualizeYAxes.length === 1) {
+      const yAxis = visualizeYAxes[0]!;
+      menuItems.push({
+        key: 'create-alert',
+        textValue: t('Create an Alert'),
+        label: t('Create an Alert'),
+        to: getAlertsUrl({
+          project,
+          query,
+          pageFilters: pageFilters.selection,
+          aggregate: yAxis,
+          organization,
+          dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
+          interval,
+        }),
+        onAction: () => {
+          trackAnalytics('trace_explorer.save_as', {
+            save_type: 'alert',
+            ui_source: 'chart',
+            organization,
+          });
+          return undefined;
+        },
+      });
+    } else {
+      const alertsUrls = visualizeYAxes.map((yAxis, index) => ({
+        key: `${yAxis}-${index}`,
         label: yAxis,
         to: getAlertsUrl({
           project,
           query,
           pageFilters: pageFilters.selection,
           aggregate: yAxis,
-          orgSlug: organization.slug,
+          organization,
           dataset: Dataset.EVENTS_ANALYTICS_PLATFORM,
           interval,
         }),
-      }))
-    : undefined;
+        onAction: () => {
+          trackAnalytics('trace_explorer.save_as', {
+            save_type: 'alert',
+            ui_source: 'chart',
+            organization,
+          });
+          return undefined;
+        },
+      }));
 
-  const items: MenuItemProps[] = [];
+      menuItems.push({
+        key: 'create-alert',
+        label: t('Create an alert for'),
+        children: alertsUrls ?? [],
+        disabled: !alertsUrls || alertsUrls.length === 0,
+        isSubmenu: true,
+      });
+    }
 
-  if (organization.features.includes('alerts-eap')) {
-    items.push({
-      key: 'create-alert',
-      label: t('Create an alert for'),
-      children: alertsUrls ?? [],
-      tooltip: !singleProject
-        ? t('Cannot create an alert when multiple projects are selected')
-        : undefined,
-      disabled: !alertsUrls || alertsUrls.length === 0 || !singleProject,
-      isSubmenu: true,
-    });
-  }
-
-  if (organization.features.includes('dashboards-eap')) {
-    items.push({
+    const disableAddToDashboard = !organization.features.includes('dashboards-edit');
+    menuItems.push({
       key: 'add-to-dashboard',
-      label: t('Add to Dashboard'),
-      onAction: () => addToDashboard(visualizeIndex),
+      textValue: t('Add to Dashboard'),
+      label: (
+        <Feature
+          hookName="feature-disabled:dashboards-edit"
+          features="organizations:dashboards-edit"
+          renderDisabled={() => <DisabledText>{t('Add to Dashboard')}</DisabledText>}
+        >
+          {t('Add to Dashboard')}
+        </Feature>
+      ),
+      disabled: disableAddToDashboard,
+      onAction: () => {
+        if (disableAddToDashboard) {
+          return undefined;
+        }
+        trackAnalytics('trace_explorer.save_as', {
+          save_type: 'dashboard',
+          ui_source: 'chart',
+          organization,
+        });
+        return addToDashboard(visualizeIndex);
+      },
     });
-  }
+
+    if (visible) {
+      menuItems.push({
+        key: 'hide-chart',
+        textValue: t('Hide Chart'),
+        label: t('Hide Chart'),
+        onAction: () => setVisible(false),
+      });
+    } else {
+      menuItems.push({
+        key: 'show-chart',
+        textValue: t('Show Chart'),
+        label: t('Show Chart'),
+        onAction: () => setVisible(true),
+      });
+    }
+
+    return menuItems;
+  }, [
+    addToDashboard,
+    organization,
+    projects,
+    pageFilters,
+    interval,
+    query,
+    visualizeIndex,
+    visualizeYAxes,
+    visible,
+    setVisible,
+  ]);
 
   if (items.length === 0) {
     return null;
@@ -78,7 +162,7 @@ function ChartContextMenu({
   return (
     <DropdownMenu
       triggerProps={{
-        size: 'sm',
+        size: 'xs',
         borderless: true,
         showChevron: false,
         icon: <IconEllipsis />,
@@ -90,3 +174,7 @@ function ChartContextMenu({
 }
 
 export default ChartContextMenu;
+
+const DisabledText = styled('span')`
+  color: ${p => p.theme.disabled};
+`;

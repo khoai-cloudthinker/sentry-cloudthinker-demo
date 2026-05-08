@@ -1,23 +1,25 @@
 import {Fragment} from 'react';
+import type {Theme} from '@emotion/react';
 import styled from '@emotion/styled';
 import type {Location} from 'history';
 import partial from 'lodash/partial';
 
-import {Button} from 'sentry/components/button';
+import {Tag} from 'sentry/components/core/badge/tag';
+import {Button} from 'sentry/components/core/button';
+import {ExternalLink, Link} from 'sentry/components/core/link';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import Count from 'sentry/components/count';
 import {deviceNameMapper} from 'sentry/components/deviceName';
 import type {MenuItemProps} from 'sentry/components/dropdownMenu';
 import {DropdownMenu} from 'sentry/components/dropdownMenu';
 import Duration from 'sentry/components/duration';
+import {ContextIcon} from 'sentry/components/events/contexts/contextIcon';
 import FileSize from 'sentry/components/fileSize';
 import BadgeDisplayName from 'sentry/components/idBadge/badgeDisplayName';
 import ProjectBadge from 'sentry/components/idBadge/projectBadge';
 import UserBadge from 'sentry/components/idBadge/userBadge';
-import ExternalLink from 'sentry/components/links/externalLink';
-import Link from 'sentry/components/links/link';
 import {RowRectangle} from 'sentry/components/performance/waterfall/rowBar';
 import {pickBarColor} from 'sentry/components/performance/waterfall/utils';
-import {Tooltip} from 'sentry/components/tooltip';
 import UserMisery from 'sentry/components/userMisery';
 import Version from 'sentry/components/version';
 import {IconDownload} from 'sentry/icons';
@@ -43,6 +45,7 @@ import {
   SPAN_OP_BREAKDOWN_FIELDS,
   SPAN_OP_RELATIVE_BREAKDOWN_FIELD,
 } from 'sentry/utils/discover/fields';
+import ViewReplayLink from 'sentry/utils/discover/viewReplayLink';
 import {getShortEventId} from 'sentry/utils/events';
 import {formatRate} from 'sentry/utils/formatters';
 import getDynamicText from 'sentry/utils/getDynamicText';
@@ -51,20 +54,25 @@ import {formatFloat} from 'sentry/utils/number/formatFloat';
 import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import toPercent from 'sentry/utils/number/toPercent';
 import Projects from 'sentry/utils/projects';
+import {decodeScalar} from 'sentry/utils/queryString';
 import {isUrl} from 'sentry/utils/string/isUrl';
 import {QuickContextHoverWrapper} from 'sentry/views/discover/table/quickContext/quickContextWrapper';
 import {ContextType} from 'sentry/views/discover/table/quickContext/utils';
+import {PerformanceBadge} from 'sentry/views/insights/browser/webVitals/components/performanceBadge';
 import {PercentChangeCell} from 'sentry/views/insights/common/components/tableCells/percentChangeCell';
 import {ResponseStatusCodeCell} from 'sentry/views/insights/common/components/tableCells/responseStatusCodeCell';
+import {SpanDescriptionCell} from 'sentry/views/insights/common/components/tableCells/spanDescriptionCell';
+import {StarredSegmentCell} from 'sentry/views/insights/common/components/tableCells/starredSegmentCell';
 import {TimeSpentCell} from 'sentry/views/insights/common/components/tableCells/timeSpentCell';
-import {SpanMetricsField} from 'sentry/views/insights/types';
+import {ModuleName, SpanFields} from 'sentry/views/insights/types';
 import {
   filterToLocationQuery,
   SpanOperationBreakdownFilter,
   stringToFilter,
 } from 'sentry/views/performance/transactionSummary/filter';
-
-import {decodeScalar} from '../queryString';
+import {makeProjectsPathname} from 'sentry/views/projects/pathname';
+import {ADOPTION_STAGE_LABELS} from 'sentry/views/releases/utils';
+import {makeReplaysPathname} from 'sentry/views/replays/pathnames';
 
 import ArrayValue from './arrayValue';
 import {
@@ -73,6 +81,7 @@ import {
   FieldDateTime,
   FieldShortId,
   FlexContainer,
+  IconContainer,
   NumberContainer,
   OverflowFieldShortId,
   OverflowLink,
@@ -80,13 +89,13 @@ import {
   VersionContainer,
 } from './styles';
 import TeamKeyTransactionField from './teamKeyTransactionField';
-
 /**
  * Types, functions and definitions for rendering fields in discover results.
  */
 export type RenderFunctionBaggage = {
   location: Location;
   organization: Organization;
+  theme: Theme;
   eventView?: EventView;
   projectSlug?: string;
   unit?: string;
@@ -102,7 +111,7 @@ type FieldFormatterRenderFunction = (
   baggage?: RenderFunctionBaggage
 ) => React.ReactNode;
 
-type FieldFormatterRenderFunctionPartial = (
+export type FieldFormatterRenderFunctionPartial = (
   data: EventData,
   baggage: RenderFunctionBaggage
 ) => React.ReactNode;
@@ -126,13 +135,13 @@ type FieldFormatters = {
   string: FieldFormatter;
 };
 
-export type FieldTypes = keyof FieldFormatters;
-
 const EmptyValueContainer = styled('span')`
-  color: ${p => p.theme.gray300};
+  color: ${p => p.theme.subText};
 `;
 const emptyValue = <EmptyValueContainer>{t('(no value)')}</EmptyValueContainer>;
-const emptyStringValue = <EmptyValueContainer>{t('(empty string)')}</EmptyValueContainer>;
+export const emptyStringValue = (
+  <EmptyValueContainer>{t('(empty string)')}</EmptyValueContainer>
+);
 const missingUserMisery = tct(
   'We were unable to calculate User Misery. A likely cause of this is that the user was not set. [link:Read the docs]',
   {
@@ -140,6 +149,9 @@ const missingUserMisery = tct(
       <ExternalLink href="https://docs.sentry.io/platforms/javascript/enriching-events/identify-user/" />
     ),
   }
+);
+const userAgentLocking = t(
+  'This operating system does not provide detailed version information in the User-Agent HTTP header. The exact operating system version is unknown.'
 );
 
 export function nullableValue(value: string | null): string | React.ReactElement {
@@ -238,6 +250,7 @@ export const FIELD_FORMATTERS: FieldFormatters = {
         <NumberContainer>
           {typeof data[field] === 'number' ? (
             <Duration
+              // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
               seconds={(data[field] * ((unit && DURATION_UNITS[unit]) ?? 1)) / 1000}
               fixedDigits={2}
               abbreviation
@@ -292,9 +305,11 @@ export const FIELD_FORMATTERS: FieldFormatters = {
       const {unit} = baggage ?? {};
       return (
         <NumberContainer>
-          {unit && SIZE_UNITS[unit] && typeof data[field] === 'number' ? (
+          {unit &&
+          SIZE_UNITS[unit as keyof typeof SIZE_UNITS] &&
+          typeof data[field] === 'number' ? (
             <FileSize
-              bytes={data[field] * SIZE_UNITS[unit]}
+              bytes={data[field] * SIZE_UNITS[unit as keyof typeof SIZE_UNITS]}
               base={ABYTE_UNITS.includes(unit) ? 10 : 2}
             />
           ) : (
@@ -362,31 +377,6 @@ type SpecialField = {
   sortField: string | null;
 };
 
-type SpecialFields = {
-  'apdex()': SpecialField;
-  attachments: SpecialField;
-  'count_unique(user)': SpecialField;
-  device: SpecialField;
-  'error.handled': SpecialField;
-  id: SpecialField;
-  issue: SpecialField;
-  'issue.id': SpecialField;
-  minidump: SpecialField;
-  'profile.id': SpecialField;
-  project: SpecialField;
-  release: SpecialField;
-  replayId: SpecialField;
-  'span.description': SpecialField;
-  'span.status_code': SpecialField;
-  team_key_transaction: SpecialField;
-  'timestamp.to_day': SpecialField;
-  'timestamp.to_hour': SpecialField;
-  trace: SpecialField;
-  'trend_percentage()': SpecialField;
-  user: SpecialField;
-  'user.display': SpecialField;
-};
-
 const DownloadCount = styled('span')`
   padding-left: ${space(0.75)};
 `;
@@ -400,7 +390,7 @@ const RightAlignedContainer = styled('span')`
  * "Special fields" either do not map 1:1 to an single column in the event database,
  * or they require custom UI formatting that can't be handled by the datatype formatters.
  */
-const SPECIAL_FIELDS: SpecialFields = {
+const SPECIAL_FIELDS: Record<string, SpecialField> = {
   // This is a custom renderer for a field outside discover
   // TODO - refactor code and remove from this file or add ability to query for attachments in Discover
   'apdex()': {
@@ -418,7 +408,7 @@ const SPECIAL_FIELDS: SpecialFields = {
   attachments: {
     sortField: null,
     renderFunc: (data, {organization, projectSlug}) => {
-      const attachments: Array<IssueAttachment> = data.attachments;
+      const attachments: IssueAttachment[] = data.attachments;
 
       const items: MenuItemProps[] = attachments
         .filter(attachment => attachment.type !== 'event.minidump')
@@ -487,6 +477,16 @@ const SPECIAL_FIELDS: SpecialFields = {
     renderFunc: data => {
       const id: string | unknown = data?.id;
       if (typeof id !== 'string') {
+        return <Container>{emptyStringValue}</Container>;
+      }
+      return <Container>{getShortEventId(id)}</Container>;
+    },
+  },
+  span_id: {
+    sortField: 'span_id',
+    renderFunc: data => {
+      const id: string | unknown = data?.span_id;
+      if (typeof id !== 'string') {
         return null;
       }
 
@@ -496,7 +496,24 @@ const SPECIAL_FIELDS: SpecialFields = {
   'span.description': {
     sortField: 'span.description',
     renderFunc: data => {
-      const value = data['span.description'];
+      const value = data[SpanFields.SPAN_DESCRIPTION];
+      const op: string = data[SpanFields.SPAN_OP];
+      const projectId =
+        typeof data[SpanFields.PROJECT_ID] === 'number'
+          ? data[SpanFields.PROJECT_ID]
+          : parseInt(data[SpanFields.PROJECT_ID], 10) || -1;
+      const spanGroup: string | undefined = data[SpanFields.SPAN_GROUP];
+
+      if (op === ModuleName.DB || op === ModuleName.RESOURCE) {
+        return (
+          <SpanDescriptionCell
+            description={value}
+            moduleName={op}
+            projectId={projectId}
+            group={spanGroup}
+          />
+        );
+      }
 
       return (
         <Tooltip
@@ -545,13 +562,24 @@ const SPECIAL_FIELDS: SpecialFields = {
   },
   replayId: {
     sortField: 'replayId',
-    renderFunc: data => {
+    renderFunc: (data, {organization}) => {
       const replayId = data?.replayId;
       if (typeof replayId !== 'string' || !replayId) {
         return emptyValue;
       }
 
-      return <Container>{getShortEventId(replayId)}</Container>;
+      const target = makeReplaysPathname({
+        path: `/${replayId}/`,
+        organization,
+      });
+
+      return (
+        <Container>
+          <ViewReplayLink replayId={replayId} to={target}>
+            {getShortEventId(replayId)}
+          </ViewReplayLink>
+        </Container>
+      );
     },
   },
   'profile.id': {
@@ -629,10 +657,25 @@ const SPECIAL_FIELDS: SpecialFields = {
       );
     },
   },
+  // Two different project ID fields are being used right now. `project_id` is shared between all datasets, but `project.id` is the new one used in spans
+  project_id: {
+    sortField: 'project_id',
+    renderFunc: (data, baggage) => {
+      const projectId = data.project_id;
+      return getProjectIdLink(projectId, baggage);
+    },
+  },
+  'project.id': {
+    sortField: 'project.id',
+    renderFunc: (data, baggage) => {
+      const projectId = data['project.id'];
+      return getProjectIdLink(projectId, baggage);
+    },
+  },
   user: {
     sortField: 'user',
     renderFunc: data => {
-      if (data.user) {
+      if (data.user?.split) {
         const [key, value] = data.user.split(':');
         const userObj = {
           id: '',
@@ -641,6 +684,7 @@ const SPECIAL_FIELDS: SpecialFields = {
           username: '',
           ip_address: '',
         };
+        // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
         userObj[key] = value;
 
         const badge = <UserBadge user={userObj} hideEmail avatarSize={16} />;
@@ -697,6 +741,19 @@ const SPECIAL_FIELDS: SpecialFields = {
       return <Container>{emptyValue}</Container>;
     },
   },
+  adoption_stage: {
+    sortField: 'adoption_stage',
+    renderFunc: data => {
+      const label = ADOPTION_STAGE_LABELS[data.adoption_stage];
+      return data.adoption_stage && label ? (
+        <Tooltip title={label.tooltipTitle} isHoverable>
+          <Tag type={label.type}>{label.name}</Tag>
+        </Tooltip>
+      ) : (
+        <Container>{emptyValue}</Container>
+      );
+    },
+  },
   release: {
     sortField: 'release',
     renderFunc: (data, {organization}) =>
@@ -730,6 +787,16 @@ const SPECIAL_FIELDS: SpecialFields = {
       );
     },
   },
+  [SpanFields.IS_STARRED_TRANSACTION]: {
+    sortField: null,
+    renderFunc: data => (
+      <StarredSegmentCell
+        projectSlug={data.project}
+        segmentName={data.transaction}
+        isStarred={data.is_starred_transaction}
+      />
+    ),
+  },
   team_key_transaction: {
     sortField: null,
     renderFunc: (data, {organization}) => (
@@ -750,6 +817,23 @@ const SPECIAL_FIELDS: SpecialFields = {
           : emptyValue}
       </NumberContainer>
     ),
+  },
+  timestamp: {
+    sortField: 'timestamp',
+    renderFunc: data => {
+      const timestamp = data.timestamp;
+      if (!timestamp) {
+        return <Container>{emptyStringValue}</Container>;
+      }
+      const date = new Date(data.timestamp);
+      return (
+        <Container>
+          <Tooltip title={timestamp}>
+            <FieldDateTime date={date} seconds year timeZone />
+          </Tooltip>
+        </Container>
+      );
+    },
   },
   'timestamp.to_hour': {
     sortField: 'timestamp.to_hour',
@@ -785,6 +869,144 @@ const SPECIAL_FIELDS: SpecialFields = {
       </Container>
     ),
   },
+  'performance_score(measurements.score.total)': {
+    sortField: 'performance_score(measurements.score.total)',
+    renderFunc: data => {
+      const score = data['performance_score(measurements.score.total)'];
+      if (typeof score !== 'number') {
+        return <Container>{emptyValue}</Container>;
+      }
+      return (
+        <RightAlignedContainer>
+          <PerformanceBadge score={Math.round(score * 100)} />
+        </RightAlignedContainer>
+      );
+    },
+  },
+  'browser.name': {
+    sortField: 'browser.name',
+    renderFunc: data => {
+      const browserName = data['browser.name'];
+      if (typeof browserName !== 'string' || !browserName) {
+        return <Container>{emptyStringValue}</Container>;
+      }
+
+      return (
+        <IconContainer>
+          {getContextIcon(browserName)}
+          {browserName}
+        </IconContainer>
+      );
+    },
+  },
+  browser: {
+    sortField: 'browser',
+    renderFunc: data => {
+      const browser = data.browser;
+      if (typeof browser !== 'string' || !browser) {
+        return <Container>{emptyStringValue}</Container>;
+      }
+
+      return (
+        <IconContainer>
+          {getContextIcon(dropVersion(browser))}
+          {browser}
+        </IconContainer>
+      );
+    },
+  },
+  'os.name': {
+    sortField: 'os.name',
+    renderFunc: data => {
+      const osName = data['os.name'];
+      if (typeof osName !== 'string' || !osName) {
+        return <Container>{emptyStringValue}</Container>;
+      }
+
+      return (
+        <IconContainer>
+          {getContextIcon(osName)}
+          {osName}
+        </IconContainer>
+      );
+    },
+  },
+  os: {
+    sortField: 'os',
+    renderFunc: data => {
+      const os = data.os;
+      if (typeof os !== 'string' || !os) {
+        return <Container>{emptyStringValue}</Container>;
+      }
+
+      const hasUserAgentLocking = os.includes('>=');
+
+      return (
+        <IconContainer>
+          {getContextIcon(dropVersion(os))}
+          {hasUserAgentLocking ? (
+            <Tooltip title={userAgentLocking} showUnderline>
+              {os}
+            </Tooltip>
+          ) : (
+            os
+          )}
+        </IconContainer>
+      );
+    },
+  },
+};
+
+/**
+ * Returns a logo icon component for operating system (OS) and browser related fields
+ * @param value OS or browser string. E.g., 'Safari', 'Mac OS X'
+ */
+const getContextIcon = (value: string) => {
+  const valueArray = value.split(' ');
+  const formattedValue = valueArray.join('-').toLocaleLowerCase();
+
+  return <ContextIcon name={formattedValue} size="md" />;
+};
+
+/**
+ * Drops the last part of an operating system or browser string that contains version appended at the end
+ * @param value The string that contains the version to be dropped. E.g., 'Safari 9.1.2'
+ * @returns E.g., 'Safari 9.1.2' -> 'Safari'
+ */
+const dropVersion = (value: string) => {
+  const valueArray = value.split(' ');
+  valueArray.pop();
+  return valueArray.join(' ');
+};
+
+const getProjectIdLink = (
+  projectId: number | string | undefined,
+  {organization}: RenderFunctionBaggage
+) => {
+  const parsedId = typeof projectId === 'string' ? parseInt(projectId, 10) : projectId;
+  if (!defined(parsedId) || isNaN(parsedId)) {
+    return <NumberContainer>{emptyValue}</NumberContainer>;
+  }
+
+  // TODO: Component has been deprecated in favour of hook, need to refactor this
+  return (
+    <NumberContainer>
+      <Projects orgId={organization.slug} slugs={[]} projectIds={[parsedId]}>
+        {({projects}) => {
+          const project = projects.find(p => p.id === parsedId?.toString());
+          if (!project) {
+            return emptyValue;
+          }
+          const target = makeProjectsPathname({
+            path: `/${project?.slug}/?project=${parsedId}/`,
+            organization,
+          });
+
+          return <Link to={target}>{parsedId}</Link>;
+        }}
+      </Projects>
+    </NumberContainer>
+  );
 };
 
 type SpecialFunctionFieldRenderer = (
@@ -822,7 +1044,7 @@ const SPECIAL_FUNCTIONS: SpecialFunctions = {
     }
 
     const projectThresholdConfig = 'project_threshold_config';
-    let countMiserableUserField: string = '';
+    let countMiserableUserField = '';
 
     let miseryLimit: number | undefined = parseInt(
       userMiseryField.split('(').pop()?.slice(0, -1) || '',
@@ -870,7 +1092,11 @@ const SPECIAL_FUNCTIONS: SpecialFunctions = {
   },
   time_spent_percentage: fieldName => data => {
     const parsedFunction = parseFunction(fieldName);
-    const column = parsedFunction?.arguments?.[1] ?? SpanMetricsField.SPAN_SELF_TIME;
+    let column = parsedFunction?.arguments?.[1] ?? SpanFields.SPAN_SELF_TIME;
+    // TODO - remove with eap, in eap this function only has one arg
+    if (parsedFunction?.arguments?.[0] === SpanFields.SPAN_DURATION) {
+      column = SpanFields.SPAN_DURATION;
+    }
     return (
       <TimeSpentCell
         percentage={data[fieldName]}
@@ -889,8 +1115,8 @@ export function getSortField(
   field: string,
   tableMeta: MetaType | undefined
 ): string | null {
-  if (SPECIAL_FIELDS.hasOwnProperty(field)) {
-    return SPECIAL_FIELDS[field as keyof typeof SPECIAL_FIELDS].sortField;
+  if (Object.hasOwn(SPECIAL_FIELDS, field)) {
+    return SPECIAL_FIELDS[field]!.sortField;
   }
 
   if (!tableMeta) {
@@ -903,12 +1129,13 @@ export function getSortField(
 
   for (const alias in AGGREGATIONS) {
     if (field.startsWith(alias)) {
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       return AGGREGATIONS[alias].isSortable ? field : null;
     }
   }
 
   const fieldType = tableMeta[field];
-  if (FIELD_FORMATTERS.hasOwnProperty(fieldType)) {
+  if (Object.hasOwn(FIELD_FORMATTERS, fieldType)) {
     return FIELD_FORMATTERS[fieldType as keyof typeof FIELD_FORMATTERS].isSortable
       ? field
       : null;
@@ -923,7 +1150,7 @@ const isDurationValue = (data: EventData, field: string): boolean => {
 
 export const spanOperationRelativeBreakdownRenderer = (
   data: EventData,
-  {location, organization, eventView}: RenderFunctionBaggage,
+  {location, organization, eventView, theme}: RenderFunctionBaggage,
   options?: RenderFunctionOptions
 ): React.ReactNode => {
   const {enableOnClick = true} = options ?? {};
@@ -942,7 +1169,7 @@ export const spanOperationRelativeBreakdownRenderer = (
   }
 
   let otherPercentage = 1;
-  let orderedSpanOpsBreakdownFields;
+  let orderedSpanOpsBreakdownFields: any[];
   const sortingOnField = eventView?.sorts?.[0]?.field;
   if (sortingOnField && (SPAN_OP_BREAKDOWN_FIELDS as string[]).includes(sortingOnField)) {
     orderedSpanOpsBreakdownFields = [
@@ -986,7 +1213,7 @@ export const spanOperationRelativeBreakdownRenderer = (
             >
               <RectangleRelativeOpsBreakdown
                 style={{
-                  backgroundColor: pickBarColor(operationName),
+                  backgroundColor: pickBarColor(operationName, theme),
                   cursor: enableOnClick ? 'pointer' : 'default',
                 }}
                 onClick={event => {
@@ -1059,9 +1286,10 @@ const StyledProjectBadge = styled(ProjectBadge)`
 export function getFieldRenderer(
   field: string,
   meta: MetaType,
-  isAlias: boolean = true
+  isAlias = true
 ): FieldFormatterRenderFunctionPartial {
   if (SPECIAL_FIELDS.hasOwnProperty(field)) {
+    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
     return SPECIAL_FIELDS[field].renderFunc;
   }
 
@@ -1074,39 +1302,13 @@ export function getFieldRenderer(
 
   for (const alias in SPECIAL_FUNCTIONS) {
     if (fieldName.startsWith(alias)) {
+      // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
       return SPECIAL_FUNCTIONS[alias](fieldName);
     }
   }
 
   if (FIELD_FORMATTERS.hasOwnProperty(fieldType)) {
-    return partial(FIELD_FORMATTERS[fieldType].renderFunc, fieldName);
-  }
-  return partial(FIELD_FORMATTERS.string.renderFunc, fieldName);
-}
-
-type FieldTypeFormatterRenderFunctionPartial = (
-  data: EventData,
-  baggage?: RenderFunctionBaggage
-) => React.ReactNode;
-
-/**
- * Get the field renderer for the named field only based on its type from the given
- * metadata.
- *
- * @param {String} field name
- * @param {object} metadata mapping.
- * @param {boolean} isAlias convert the name with getAggregateAlias
- * @returns {Function}
- */
-export function getFieldFormatter(
-  field: string,
-  meta: MetaType,
-  isAlias: boolean = true
-): FieldTypeFormatterRenderFunctionPartial {
-  const fieldName = isAlias ? getAggregateAlias(field) : field;
-  const fieldType = meta[fieldName] || meta.fields?.[fieldName];
-
-  if (FIELD_FORMATTERS.hasOwnProperty(fieldType)) {
+    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
     return partial(FIELD_FORMATTERS[fieldType].renderFunc, fieldName);
   }
   return partial(FIELD_FORMATTERS.string.renderFunc, fieldName);

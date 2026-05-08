@@ -9,11 +9,14 @@ from sentry.snuba import (
     issue_platform,
     metrics_enhanced_performance,
     metrics_performance,
+    ourlogs,
     profiles,
-    spans_eap,
     spans_indexed,
     spans_metrics,
+    spans_rpc,
     transactions,
+    uptime_checks,
+    uptime_results,
 )
 from sentry.snuba.models import QuerySubscription, SnubaQuery
 
@@ -24,13 +27,22 @@ DATASET_OPTIONS = {
     "errors": errors,
     "metricsEnhanced": metrics_enhanced_performance,
     "metrics": metrics_performance,
+    "ourlogs": ourlogs,
+    "uptimeChecks": uptime_checks,
+    "uptime_results": uptime_results,
     "profiles": profiles,
     "issuePlatform": issue_platform,
     "profileFunctions": functions,
-    "spans": spans_eap,
+    "spans": spans_rpc,
     "spansIndexed": spans_indexed,
     "spansMetrics": spans_metrics,
     "transactions": transactions,
+}
+RPC_DATASETS = {
+    spans_rpc,
+    ourlogs,
+    uptime_results,
+    uptime_checks,
 }
 DATASET_LABELS = {value: key for key, value in DATASET_OPTIONS.items()}
 
@@ -85,6 +97,7 @@ ERROR_ONLY_FIELDS = [
     "stack.package",
     "stack.resource",
     "stack.stack_level",
+    "symbolicated_in_app",
 ]
 
 

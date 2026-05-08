@@ -14,7 +14,6 @@ from sentry.monitors.models import (
     MonitorCheckIn,
     MonitorEnvironment,
     MonitorStatus,
-    MonitorType,
     ScheduleType,
 )
 from sentry.testutils.cases import TestCase
@@ -33,7 +32,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule_type": ScheduleType.CRONTAB,
                 "schedule": "0 0 * * *",
@@ -124,7 +122,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 # Every hour, 90 minute run time allowed
                 "schedule_type": ScheduleType.CRONTAB,
@@ -207,11 +204,9 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
             id=checkin2.id, status=CheckInStatus.IN_PROGRESS
         ).exists()
 
-        # XXX(epurkhiser): We do NOT update the MonitorStatus, another check-in
-        # has already happened. It may be worth re-visiting this logic later.
         monitor_env = MonitorEnvironment.objects.filter(
             id=monitor_environment.id,
-            status=MonitorStatus.OK,
+            status=MonitorStatus.ERROR,
         )
         assert monitor_env.exists()
 
@@ -231,7 +226,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 # Every hour, 90 minute run time allowed
                 "schedule_type": ScheduleType.CRONTAB,
@@ -302,7 +296,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule_type": ScheduleType.INTERVAL,
                 "schedule": [10, "minute"],
@@ -377,7 +370,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule_type": ScheduleType.CRONTAB,
                 "schedule": "0 0 * * *",
@@ -466,7 +458,6 @@ class MonitorClockTasksCheckTimeoutTest(TestCase):
         monitor = Monitor.objects.create(
             organization_id=org.id,
             project_id=project.id,
-            type=MonitorType.CRON_JOB,
             config={
                 "schedule_type": ScheduleType.CRONTAB,
                 "schedule": "0 0 * * *",

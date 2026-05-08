@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _sampled_eventstream_timer(instance: str) -> Generator[None, None, None]:
+def _sampled_eventstream_timer(instance: str) -> Generator[None]:
     record_metric = random.random() < 0.1
     if record_metric is True:
         with metrics.timer(_DURATION_METRIC, instance=instance):
@@ -100,4 +100,5 @@ class EventPostProcessForwarderStrategyFactory(PostProcessForwarderStrategyFacto
     def _dispatch_function(
         message: Message[KafkaPayload], eventstream_type: str | None = None
     ) -> None:
-        return _get_task_kwargs_and_dispatch(message, eventstream_type)
+        with _sampled_eventstream_timer(instance="_get_task_kwargs_and_dispatch"):
+            return _get_task_kwargs_and_dispatch(message, eventstream_type)

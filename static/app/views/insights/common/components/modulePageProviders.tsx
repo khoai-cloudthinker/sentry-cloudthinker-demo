@@ -4,8 +4,11 @@ import PageFiltersContainer from 'sentry/components/organizations/pageFilters/co
 import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import type {InsightEventKey} from 'sentry/utils/analytics/insightAnalyticEvents';
 import useOrganization from 'sentry/utils/useOrganization';
+import {WidgetSyncContextProvider} from 'sentry/views/dashboards/contexts/widgetSyncContext';
+import {useInsightsEap} from 'sentry/views/insights/common/utils/useEap';
 import {useHasDataTrackAnalytics} from 'sentry/views/insights/common/utils/useHasDataTrackAnalytics';
 import {useModuleTitles} from 'sentry/views/insights/common/utils/useModuleTitle';
+import {useDomainViewFilters} from 'sentry/views/insights/pages/useFilters';
 import {INSIGHTS_TITLE, QUERY_DATE_RANGE_LIMIT} from 'sentry/views/insights/settings';
 import type {ModuleName} from 'sentry/views/insights/types';
 
@@ -27,6 +30,8 @@ export function ModulePageProviders({
 }: Props) {
   const organization = useOrganization();
   const moduleTitles = useModuleTitles();
+  const useEap = useInsightsEap();
+  const {view} = useDomainViewFilters();
 
   const hasDateRangeQueryLimit = organization.features.includes(
     'insights-query-date-range-limit'
@@ -40,13 +45,18 @@ export function ModulePageProviders({
     .filter(Boolean)
     .join(' — ');
 
+  const storageNamespace = useEap ? view : undefined;
+
   return (
     <PageFiltersContainer
       maxPickableDays={hasDateRangeQueryLimit ? QUERY_DATE_RANGE_LIMIT : undefined}
+      storageNamespace={storageNamespace}
     >
       <SentryDocumentTitle title={fullPageTitle} orgSlug={organization.slug}>
         <Layout.Page>
-          <NoProjectMessage organization={organization}>{children}</NoProjectMessage>
+          <NoProjectMessage organization={organization}>
+            <WidgetSyncContextProvider>{children}</WidgetSyncContextProvider>
+          </NoProjectMessage>
         </Layout.Page>
       </SentryDocumentTitle>
     </PageFiltersContainer>

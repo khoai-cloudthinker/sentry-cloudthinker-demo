@@ -1,7 +1,7 @@
-import type {EventErrorData} from 'sentry/components/events/errorItem';
+import {ExternalLink} from 'sentry/components/core/link';
 import findBestThread from 'sentry/components/events/interfaces/threads/threadSelector/findBestThread';
 import getThreadException from 'sentry/components/events/interfaces/threads/threadSelector/getThreadException';
-import ExternalLink from 'sentry/components/links/externalLink';
+import type {EventErrorData} from 'sentry/components/events/interfaces/types';
 import type {HttpProcessingErrors} from 'sentry/constants/eventErrors';
 import {
   CocoaProcessingErrors,
@@ -151,7 +151,7 @@ export function shouldErrorBeShown(error: EventErrorData, event: Event) {
     const source: string | undefined = error.data?.source;
     if (
       source &&
-      (source.includes('org-dartlang-sdk:///dart-sdk/lib/_internal') ||
+      (source.includes('org-dartlang-sdk:///dart-sdk/lib/') ||
         source.includes('flutter/packages/flutter/lib'))
     ) {
       return false;
@@ -173,7 +173,7 @@ const hasThreadOrExceptionMinifiedFrameData = (
   bestThread?: Thread
 ) => {
   if (!bestThread) {
-    const exceptionValues: Array<ExceptionValue> =
+    const exceptionValues: ExceptionValue[] =
       definedEvent.entries?.find(e => e.type === EntryType.EXCEPTION)?.data?.values ?? [];
 
     return exceptionValues.some(exceptionValue =>
@@ -207,7 +207,7 @@ export const useFetchProguardMappingFiles = ({
   );
 
   const debugImages = event.entries?.find(e => e.type === EntryType.DEBUGMETA)?.data
-    .images as undefined | Array<Image>;
+    .images as undefined | Image[];
 
   // When debugImages contains a 'proguard' entry, it must always be only one entry
   const proGuardImage = debugImages?.find(debugImage => debugImage?.type === 'proguard');
@@ -260,7 +260,7 @@ export const useFetchProguardMappingFiles = ({
       ];
     }
 
-    const threads: Array<Thread> =
+    const threads: Thread[] =
       event.entries?.find(e => e.type === EntryType.THREADS)?.data?.values ?? [];
 
     const bestThread = findBestThread(threads);

@@ -1,9 +1,10 @@
 import {useMemo, useState} from 'react';
 import styled from '@emotion/styled';
 
-import {Button, LinkButton} from 'sentry/components/button';
-import ButtonBar from 'sentry/components/buttonBar';
 import {SectionHeading} from 'sentry/components/charts/styles';
+import {Button} from 'sentry/components/core/button';
+import {ButtonBar} from 'sentry/components/core/button/buttonBar';
+import {LinkButton} from 'sentry/components/core/button/linkButton';
 import {StackTraceContent} from 'sentry/components/events/interfaces/crashContent/stackTrace';
 import {StackTraceContentPanel} from 'sentry/components/events/interfaces/crashContent/stackTrace/content';
 import QuestionTooltip from 'sentry/components/questionTooltip';
@@ -11,33 +12,45 @@ import {IconChevron, IconProfiling} from 'sentry/icons';
 import {t, tct} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import {EntryType, type EventTransaction, type Frame} from 'sentry/types/event';
-import type {PlatformKey} from 'sentry/types/project';
+import type {Organization} from 'sentry/types/organization';
+import type {PlatformKey, Project} from 'sentry/types/project';
 import {StackView} from 'sentry/types/stacktrace';
 import {defined} from 'sentry/utils';
+import {trackAnalytics} from 'sentry/utils/analytics';
 import {formatPercentage} from 'sentry/utils/number/formatPercentage';
 import {CallTreeNode} from 'sentry/utils/profiling/callTreeNode';
 import {Frame as ProfilingFrame} from 'sentry/utils/profiling/frame';
 import type {Profile} from 'sentry/utils/profiling/profile/profile';
-import {generateProfileFlamechartRouteWithQuery} from 'sentry/utils/profiling/routes';
+import {
+  generateContinuousProfileFlamechartRouteWithQuery,
+  generateProfileFlamechartRouteWithQuery,
+} from 'sentry/utils/profiling/routes';
 import {formatTo} from 'sentry/utils/profiling/units/units';
 import useOrganization from 'sentry/utils/useOrganization';
 import useProjects from 'sentry/utils/useProjects';
 import {useProfileGroup} from 'sentry/views/profiling/profileGroupProvider';
-
-import type {SpanType} from './types';
 
 const MAX_STACK_DEPTH = 8;
 const MAX_TOP_NODES = 5;
 const MIN_TOP_NODES = 3;
 const TOP_NODE_MIN_COUNT = 3;
 
-interface SpanProfileDetailsProps {
+export interface SpanProfileDetailsProps {
   event: Readonly<EventTransaction>;
-  span: Readonly<SpanType>;
+  span: Readonly<{
+    end_timestamp: number;
+    span_id: string;
+    start_timestamp: number;
+  }>;
   onNoProfileFound?: () => void;
 }
 
-export function useSpanProfileDetails(event, span) {
+export function useSpanProfileDetails(
+  organization: Organization,
+  project: Project | undefined,
+  event: Readonly<EventTransaction>,
+  span: SpanProfileDetailsProps['span']
+) {
   const profileGroup = useProfileGroup();
 
   const processedEvent = useMemo(() => {
@@ -86,7 +99,7 @@ export function useSpanProfileDetails(event, span) {
       profile.unit
     );
     const relativeStopTimestamp = formatTo(
-      span.timestamp - startTimestamp,
+      span.end_timestamp - startTimestamp,
       'second',
       profile.unit
     );
@@ -106,8 +119,8 @@ export function useSpanProfileDetails(event, span) {
   const maxNodes = useMemo(() => {
     // find the number of nodes with the minimum number of samples
     let hasMinCount = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i]!.count >= TOP_NODE_MIN_COUNT) {
+    for (const node of nodes) {
+      if (node.count >= TOP_NODE_MIN_COUNT) {
         hasMinCount += 1;
       } else {
         break;
@@ -131,9 +144,43 @@ export function useSpanProfileDetails(event, span) {
     };
   }, [index, maxNodes, event, nodes]);
 
+  const profileTarget = useMemo(() => {
+    if (defined(project)) {
+      const profileContext = event.contexts.profile ?? {};
+
+      if (defined(profileContext.profile_id)) {
+        return generateProfileFlamechartRouteWithQuery({
+          organization,
+          projectSlug: project.slug,
+          profileId: profileContext.profile_id,
+          query: {
+            spanId: span.span_id,
+          },
+        });
+      }
+
+      if (defined(profileContext.profiler_id)) {
+        return generateContinuousProfileFlamechartRouteWithQuery({
+          organization,
+          projectSlug: project.slug,
+          profilerId: profileContext.profiler_id,
+          start: new Date(event.startTimestamp * 1000).toISOString(),
+          end: new Date(event.endTimestamp * 1000).toISOString(),
+          query: {
+            eventId: event.id,
+            spanId: span.span_id,
+          },
+        });
+      }
+    }
+
+    return undefined;
+  }, [organization, project, event, span]);
+
   return {
     processedEvent,
     profileGroup,
+    profileTarget,
     profile,
     nodes,
     index,
@@ -156,8 +203,7 @@ export function SpanProfileDetails({
   const project = projects.find(p => p.id === event.projectID);
   const {
     processedEvent,
-    profileGroup,
-    profile,
+    profileTarget,
     nodes,
     index,
     setIndex,
@@ -166,25 +212,9 @@ export function SpanProfileDetails({
     hasPrevious,
     totalWeight,
     frames,
-  } = useSpanProfileDetails(event, span);
+  } = useSpanProfileDetails(organization, project, event, span);
 
-  const spanTarget =
-    project &&
-    profileGroup &&
-    profileGroup.metadata.profileID &&
-    profile &&
-    generateProfileFlamechartRouteWithQuery({
-      orgSlug: organization.slug,
-      projectSlug: project.slug,
-      profileId: profileGroup.metadata.profileID,
-      query: {
-        tid: String(profile.threadId),
-        spanId: span.span_id,
-        sorting: 'call order',
-      },
-    });
-
-  if (!defined(profile) || !defined(spanTarget)) {
+  if (!defined(profileTarget)) {
     return null;
   }
 
@@ -223,7 +253,7 @@ export function SpanProfileDetails({
           )}
         />
         <SpanDetailsItem>
-          <ButtonBar merged>
+          <ButtonBar merged gap="none">
             <Button
               icon={<IconChevron direction="left" />}
               aria-label={t('Previous')}
@@ -231,6 +261,10 @@ export function SpanProfileDetails({
               disabled={!hasPrevious}
               onClick={() => {
                 setIndex(prevIndex => prevIndex - 1);
+                trackAnalytics('profiling_views.trace.profile_context.pagination', {
+                  organization,
+                  direction: 'Previous',
+                });
               }}
             />
             <Button
@@ -240,12 +274,16 @@ export function SpanProfileDetails({
               disabled={!hasNext}
               onClick={() => {
                 setIndex(prevIndex => prevIndex + 1);
+                trackAnalytics('profiling_views.trace.profile_context.pagination', {
+                  organization,
+                  direction: 'Next',
+                });
               }}
             />
           </ButtonBar>
         </SpanDetailsItem>
         <SpanDetailsItem>
-          <LinkButton icon={<IconProfiling />} to={spanTarget} size="xs">
+          <LinkButton icon={<IconProfiling />} to={profileTarget} size="xs">
             {t('Profile')}
           </LinkButton>
         </SpanDetailsItem>
@@ -268,7 +306,11 @@ export function SpanProfileDetails({
   );
 }
 
-function getTopNodes(profile: Profile, startTimestamp, stopTimestamp): CallTreeNode[] {
+function getTopNodes(
+  profile: Profile,
+  startTimestamp: any,
+  stopTimestamp: any
+): CallTreeNode[] {
   let duration = profile.startedAt;
 
   const callTree: CallTreeNode = new CallTreeNode(ProfilingFrame.Root, null);
@@ -432,5 +474,5 @@ const SpanDetailsItem = styled('span')<{grow?: boolean}>`
 
 const SectionSubtext = styled('span')`
   color: ${p => p.theme.subText};
-  font-size: ${p => p.theme.fontSizeMedium};
+  font-size: ${p => p.theme.fontSize.md};
 `;

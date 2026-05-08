@@ -61,14 +61,15 @@ class OrganizationSerializerTest(TestCase):
         result = serialize(organization, user)
 
         assert result["id"] == str(organization.id)
-        assert result["features"] == {
+        assert result["features"] == [
             "advanced-search",
+            "anomaly-detection-rollout",
             "change-alerts",
             "crash-rate-alerts",
             "custom-symbol-sources",
-            "data-forwarding",
             "dashboards-basic",
             "dashboards-edit",
+            "data-forwarding",
             "discover-basic",
             "discover-query",
             "event-attachments",
@@ -82,23 +83,25 @@ class OrganizationSerializerTest(TestCase):
             "integrations-incident-management",
             "integrations-issue-basic",
             "integrations-issue-sync",
+            "integrations-scm-multi-org",
             "integrations-stacktrace-link",
             "integrations-ticket-rules",
-            "performance-tracing-without-performance",
+            "integrations-vercel",
             "invite-members",
             "minute-resolution-sessions",
             "new-page-filter",
             "open-membership",
-            "quick-start-updates",
+            "performance-tracing-without-performance",
             "relay",
-            "shared-issues",
             "session-replay-ui",
+            "shared-issues",
             "sso-basic",
             "sso-saml2",
             "symbol-sources",
             "team-insights",
             "team-roles",
-        }
+            "uptime",
+        ]
 
     @mock.patch("sentry.features.batch_has")
     def test_organization_batch_has(self, mock_batch):
@@ -224,14 +227,14 @@ class OnboardingTasksSerializerTest(TestCase):
         task = OrganizationOnboardingTask.objects.create(
             organization_id=self.organization.id,
             task=OnboardingTask.FIRST_PROJECT,
-            status=OnboardingTaskStatus.PENDING,
+            status=OnboardingTaskStatus.COMPLETE,
             user_id=self.user.id,
             completion_seen=completion_seen,
         )
 
         result = serialize(task, self.user, serializer)
         assert result["task"] == "create_project"
-        assert result["status"] == "pending"
+        assert result["status"] == "complete"
         assert result["completionSeen"] == completion_seen
         assert result["data"] == {}
 
@@ -243,13 +246,13 @@ class TrustedRelaySerializer(TestCase):
         task = OrganizationOnboardingTask.objects.create(
             organization_id=self.organization.id,
             task=OnboardingTask.FIRST_PROJECT,
-            status=OnboardingTaskStatus.PENDING,
+            status=OnboardingTaskStatus.COMPLETE,
             user_id=self.user.id,
             completion_seen=completion_seen,
         )
 
         result = serialize(task, self.user, serializer)
         assert result["task"] == "create_project"
-        assert result["status"] == "pending"
+        assert result["status"] == "complete"
         assert result["completionSeen"] == completion_seen
         assert result["data"] == {}

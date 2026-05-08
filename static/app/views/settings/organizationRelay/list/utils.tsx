@@ -3,10 +3,7 @@ import type {Relay, RelayActivity, RelaysByPublickey} from 'sentry/types/relay';
 /**
  * Convert list of individual relay objects into a per-file summary grouped by publicKey
  */
-export function getRelaysByPublicKey(
-  relays: Array<Relay>,
-  relayActivities: Array<RelayActivity>
-) {
+export function getRelaysByPublicKey(relays: Relay[], relayActivities: RelayActivity[]) {
   return relays.reduce<RelaysByPublickey>((relaysByPublicKey, relay) => {
     const {name, description, created, publicKey} = relay;
 
@@ -22,11 +19,4 @@ export function getRelaysByPublicKey(
 
     return relaysByPublicKey;
   }, {});
-}
-
-/**
- * Returns a short publicKey with only 20 characters
- */
-export function getShortPublicKey(publicKey: Relay['publicKey']) {
-  return publicKey.substring(0, 20);
 }

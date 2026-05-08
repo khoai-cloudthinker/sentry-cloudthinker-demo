@@ -27,8 +27,8 @@ interface ImageForAddressProps {
 
 interface HiddenFrameIndicesProps {
   data: StacktraceType;
-  frameCountMap: {[frameIndex: number]: number};
-  toggleFrameMap: {[frameIndex: number]: boolean};
+  frameCountMap: Record<number, number>;
+  toggleFrameMap: Record<number, boolean>;
 }
 
 export function findImageForAddress({event, addrMode, address}: ImageForAddressProps) {
@@ -38,7 +38,7 @@ export function findImageForAddress({event, addrMode, address}: ImageForAddressP
     return null;
   }
 
-  const image = images.find((img, idx) => {
+  const image = images.find((img: any, idx: any) => {
     if (!addrMode || addrMode === 'abs') {
       const [startAddress, endAddress] = getImageRange(img);
       return address >= (startAddress as any) && address < (endAddress as any);
@@ -63,7 +63,7 @@ export function isRepeatedFrame(frame: Frame, nextFrame?: Frame) {
   );
 }
 
-export function getRepeatedFrameIndices(data: StacktraceType) {
+function getRepeatedFrameIndices(data: StacktraceType) {
   const repeats: number[] = [];
   (data.frames ?? []).forEach((frame, frameIdx) => {
     const nextFrame = (data.frames ?? [])[frameIdx + 1];
@@ -84,6 +84,7 @@ export function getHiddenFrameIndices({
   const repeatedIndeces = getRepeatedFrameIndices(data);
   let hiddenFrameIndices: number[] = [];
   Object.keys(toggleFrameMap)
+    // @ts-expect-error TS(7015): Element implicitly has an 'any' type because index... Remove this comment to see the full error message
     .filter(frameIndex => toggleFrameMap[frameIndex] === true)
     .forEach(indexString => {
       const index = parseInt(indexString, 10);
@@ -112,9 +113,9 @@ export function getLastFrameIndex(frames: Frame[]) {
     })
     .filter(frame => frame !== undefined);
 
-  return !inAppFrameIndexes.length
-    ? frames.length - 1
-    : inAppFrameIndexes[inAppFrameIndexes.length - 1];
+  return inAppFrameIndexes.length
+    ? inAppFrameIndexes[inAppFrameIndexes.length - 1]
+    : frames.length - 1;
 }
 
 // TODO(dcramer): support cookies
@@ -153,7 +154,7 @@ export function getCurlCommand(data: EntryRequest['data']) {
       case 'application/x-www-form-urlencoded':
         result +=
           ' \\\n --data "' +
-          escapeBashString(qs.stringify(data.data as {[key: string]: any})) +
+          escapeBashString(qs.stringify(data.data as Record<string, any>)) +
           '"';
         break;
 
@@ -224,12 +225,12 @@ export function getFullUrl(data: EntryRequest['data']): string | undefined {
  */
 export function objectToSortedTupleArray(obj: Record<string, string | string[]>) {
   return Object.keys(obj)
-    .reduce<[string, string][]>((out, k) => {
+    .reduce<Array<[string, string]>>((out, k) => {
       const val = obj[k];
       return out.concat(
         Array.isArray(val)
           ? val.map(v => [k, v]) // key has multiple values (array)
-          : ([[k, val]] as [string, string][]) // key has single value
+          : ([[k, val]] as Array<[string, string]>) // key has single value
       );
     }, [])
     .sort(function ([keyA, valA], [keyB, valB]) {
@@ -438,4 +439,29 @@ export function inferPlatform(event: Event, thread?: Thread): PlatformKey {
   }
 
   return event.platform ?? 'other';
+}
+
+const timestampsFieldCandidates = [
+  'dateCreated',
+  'startTimestamp',
+  'timestamp',
+  'endTimestamp',
+];
+
+export function getEventTimestampInSeconds(event: Event): number | undefined {
+  for (const key of timestampsFieldCandidates) {
+    if (key in event) {
+      const value = event[key as keyof Event];
+
+      if (typeof value === 'number') {
+        return value;
+      }
+
+      if (typeof value === 'string') {
+        return new Date(value).getTime() / 1_000;
+      }
+    }
+  }
+
+  return undefined;
 }

@@ -163,8 +163,16 @@ class UserOption(Model):
         - unused
      - issues:defaults:jira_server
         - unused
-    - prefers_issue_details_streamlined_ui
+     - prefers_issue_details_streamlined_ui
         - Whether the user prefers the new issue details experience (boolean)
+     - prefers_stacked_navigation
+        - Whether the user prefers the new stacked navigation experience (boolean)
+    - prefers_nextjs_insights_overview
+        - Whether the user prefers the new NextJS insights overview experience (boolean)
+    - prefers_agents_insights_module
+        - Whether the user prefers the new Agents insights module experience (boolean)
+     - prefers_chonk_ui
+        - Whether the user prefers the new Chonk UI experience (boolean)
      - language
         - which language to display the app in
      - mail:email
@@ -199,7 +207,7 @@ class UserOption(Model):
     project_id = HybridCloudForeignKey("sentry.Project", null=True, on_delete="CASCADE")
     organization_id = HybridCloudForeignKey("sentry.Organization", null=True, on_delete="CASCADE")
     key = models.CharField(max_length=64)
-    value = PickledObjectField()
+    value = PickledObjectField(null=True)
 
     objects: ClassVar[UserOptionManager] = UserOptionManager()
 

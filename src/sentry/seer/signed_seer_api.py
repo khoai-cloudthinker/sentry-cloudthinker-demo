@@ -4,8 +4,8 @@ import logging
 from random import random
 from typing import Any
 from urllib.parse import urlparse
-from uuid import uuid4
 
+import sentry_sdk
 from django.conf import settings
 from urllib3 import BaseHTTPResponse, HTTPConnectionPool
 
@@ -15,53 +15,52 @@ from sentry.utils import metrics
 logger = logging.getLogger(__name__)
 
 
+@sentry_sdk.tracing.trace
 def make_signed_seer_api_request(
-    connection_pool: HTTPConnectionPool, path: str, body: bytes, timeout: int | None = None
+    connection_pool: HTTPConnectionPool,
+    path: str,
+    body: bytes,
+    timeout: int | float | None = None,
+    retries: int | None = None,
+    metric_tags: dict[str, Any] | None = None,
 ) -> BaseHTTPResponse:
     host = connection_pool.host
     if connection_pool.port:
         host += ":" + str(connection_pool.port)
 
-    url, salt = get_seer_salted_url(f"{connection_pool.scheme}://{host}{path}")
+    url = f"{connection_pool.scheme}://{host}{path}"
     parsed = urlparse(url)
-    auth_headers = sign_with_seer_secret(salt, body)
 
-    timeout_options: dict[str, Any] = {}
+    auth_headers = sign_with_seer_secret(body)
+
+    options: dict[str, Any] = {}
     if timeout:
-        timeout_options["timeout"] = timeout
+        options["timeout"] = timeout
+    if retries is not None:
+        options["retries"] = retries
 
     with metrics.timer(
         "seer.request_to_seer",
         sample_rate=1.0,
-        # Pull off query params, if any
-        tags={"endpoint": parsed.path},
+        tags={"endpoint": parsed.path, **(metric_tags or {})},
     ):
         return connection_pool.urlopen(
             "POST",
-            parsed.path + "?" + parsed.query,
+            parsed.path,
             body=body,
             headers={"content-type": "application/json;charset=utf-8", **auth_headers},
-            **timeout_options,
+            **options,
         )
 
 
-def get_seer_salted_url(url: str) -> tuple[str, str]:
-    if random() < options.get("seer.api.use-nonce-signature"):
-        salt = uuid4().hex
-        url += "?nonce=" + salt
-    else:
-        salt = url
-    return url, salt
-
-
-def sign_with_seer_secret(salt: str, body: bytes):
+def sign_with_seer_secret(body: bytes) -> dict[str, str]:
     auth_headers: dict[str, str] = {}
     if random() < options.get("seer.api.use-shared-secret"):
         if settings.SEER_API_SHARED_SECRET:
-            # if random() < options.get("seer.api.use-nonce-signature"):
-            signature_input = b"%s:%s" % (salt.encode("utf8"), body)
             signature = hmac.new(
-                settings.SEER_API_SHARED_SECRET.encode("utf-8"), signature_input, hashlib.sha256
+                settings.SEER_API_SHARED_SECRET.encode("utf-8"),
+                body,
+                hashlib.sha256,
             ).hexdigest()
             auth_headers["Authorization"] = f"Rpcsignature rpc0:{signature}"
         else:

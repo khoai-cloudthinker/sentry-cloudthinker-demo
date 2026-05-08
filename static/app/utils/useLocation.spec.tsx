@@ -9,7 +9,7 @@ import {TestRouteContext} from 'sentry/views/routeContext';
 
 describe('useLocation', () => {
   it('returns the current location object', function () {
-    let location;
+    let location: any;
     function HomePage() {
       location = useLocation();
       return null;
@@ -26,9 +26,9 @@ describe('useLocation', () => {
     };
 
     render(
-      <TestRouteContext.Provider value={routeContext}>
+      <TestRouteContext value={routeContext}>
         <HomePage />
-      </TestRouteContext.Provider>
+      </TestRouteContext>
     );
 
     expect(location.pathname).toBe('/mock-pathname/');

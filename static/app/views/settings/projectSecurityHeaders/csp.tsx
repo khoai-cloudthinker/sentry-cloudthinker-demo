@@ -1,13 +1,12 @@
 import Access from 'sentry/components/acl/access';
+import {ExternalLink} from 'sentry/components/core/link';
 import Form from 'sentry/components/forms/form';
 import JsonForm from 'sentry/components/forms/jsonForm';
-import ExternalLink from 'sentry/components/links/externalLink';
 import LoadingError from 'sentry/components/loadingError';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
 import Panel from 'sentry/components/panels/panel';
 import PanelBody from 'sentry/components/panels/panelBody';
 import PanelHeader from 'sentry/components/panels/panelHeader';
-import PreviewFeature from 'sentry/components/previewFeature';
 import SentryDocumentTitle from 'sentry/components/sentryDocumentTitle';
 import formGroups from 'sentry/data/forms/cspReports';
 import {t, tct} from 'sentry/locale';
@@ -91,8 +90,6 @@ export default function ProjectCspReports() {
         title={routeTitleGen(t('Content Security Policy (CSP)'), projectId, false)}
       />
       <SettingsPageHeader title={t('Content Security Policy')} />
-
-      <PreviewFeature />
 
       <ReportUri keyList={keyList} orgId={organization.slug} projectId={projectId} />
 

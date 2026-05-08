@@ -2,10 +2,11 @@ import {useMemo} from 'react';
 import styled from '@emotion/styled';
 import beautify from 'js-beautify';
 
+import {ContentSliderDiff} from 'sentry/components/contentSliderDiff';
 import {CopyToClipboardButton} from 'sentry/components/copyToClipboardButton';
 import {useDiffCompareContext} from 'sentry/components/replays/diff/diffCompareContext';
 import DiffFeedbackBanner from 'sentry/components/replays/diff/diffFeedbackBanner';
-import {After, Before, DiffHeader} from 'sentry/components/replays/diff/utils';
+import {After, Before} from 'sentry/components/replays/diff/utils';
 import SplitDiff from 'sentry/components/splitDiff';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
@@ -16,7 +17,10 @@ export function ReplayTextDiff() {
 
   const {data, isLoading} = useExtractPageHtml({
     replay,
-    offsetMsToStopAt: [leftOffsetMs, rightOffsetMs],
+    // Add 1 to each offset so we read the HTML just after the specified time
+    // and can therefore see the results of the mutations that happened at the
+    // requested times, instead of landing on those times directly.
+    offsetMsToStopAt: [leftOffsetMs + 1, rightOffsetMs + 1],
   });
 
   const [leftBody, rightBody] = useMemo(
@@ -27,7 +31,7 @@ export function ReplayTextDiff() {
   return (
     <Container>
       {!isLoading && leftBody === rightBody ? <DiffFeedbackBanner /> : null}
-      <DiffHeader>
+      <ContentSliderDiff.Header>
         <Before startTimestampMs={replay.getStartTimestampMs()} offset={leftOffsetMs}>
           <CopyToClipboardButton
             text={leftBody ?? ''}
@@ -46,7 +50,7 @@ export function ReplayTextDiff() {
             aria-label={t('Copy After')}
           />
         </After>
-      </DiffHeader>
+      </ContentSliderDiff.Header>
       <SplitDiffScrollWrapper>
         <SplitDiff base={leftBody ?? ''} target={rightBody ?? ''} type="words" />
       </SplitDiffScrollWrapper>

@@ -323,7 +323,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 actor=self.owner,
             ).exists()
 
-    @mock.patch("sentry.tasks.auth.logger")
+    @mock.patch("sentry.tasks.auth.auth.logger")
     def test_handle_2fa_required__no_email__warning(self, auth_log):
         user, member = self._create_user_and_member(has_user_email=False)
 
@@ -343,7 +343,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
             extra={"organization_id": self.org.id, "user_id": user.id, "member_id": member.id},
         )
 
-    @mock.patch("sentry.tasks.auth.logger")
+    @mock.patch("sentry.tasks.auth.auth.logger")
     def test_handle_2fa_required__no_actor_and_api_key__ok(self, auth_log):
         user, member = self._create_user_and_member()
 
@@ -379,7 +379,7 @@ class Require2fa(TestCase, HybridCloudTestMixin):
                 == 1
             )
 
-    @mock.patch("sentry.tasks.auth.logger")
+    @mock.patch("sentry.tasks.auth.auth.logger")
     def test_handle_2fa_required__no_ip_address__ok(self, auth_log):
         user, member = self._create_user_and_member()
         self.assert_org_member_mapping(org_member=member)
@@ -433,6 +433,36 @@ class Require2fa(TestCase, HybridCloudTestMixin):
 
         url = org.absolute_url("/organizations/acme/issues/", query="?project=123", fragment="#ref")
         assert url == "http://acme.testserver/issues/?project=123#ref"
+
+    def test_absolute_api_url(self):
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("/restore/")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("/issues/", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+    def test_absolute_api_url_mising_slashes(self):
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("restore")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("/issues", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+        url = org.absolute_api_url("issues/", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+    def test_absolute_api_url_extraneous_slashes(self):
+        org = self.create_organization(owner=self.user, slug="acme")
+        url = org.absolute_api_url("/////restore/////")
+        assert url == "http://testserver/api/0/organizations/acme/restore/"
+
+        url = org.absolute_api_url("////issues", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
+
+        url = org.absolute_api_url("issues////", query="project=123", fragment="ref")
+        assert url == "http://testserver/api/0/organizations/acme/issues/?project=123#ref"
 
     def test_get_bulk_owner_profiles(self):
         u1, u2, u3 = (self.create_user() for _ in range(3))

@@ -72,12 +72,18 @@ export function useEventQuery({groupId}: {groupId: string}): string {
   // For example: "is:unresolved browser.name:firefox" -> "browser.name:firefox"
   // Note: This is _probably_ not accounting for MANY invalid filters which could come in from the
   // issue stream. Will likely have to refine this in the future.
-  const validQuery = parsedQuery.filter(token => {
+  const validQuery = parsedQuery.filter((token: any) => {
     if (token.type === Token.FREE_TEXT) {
       return false;
     }
-    if (token.type === Token.FILTER && !filterKeys.hasOwnProperty(token.key.text)) {
-      return false;
+    if (token.type === Token.FILTER) {
+      let tagKey = token.key.text;
+      if (tagKey.startsWith('tags[')) {
+        tagKey = tagKey.slice(5, -1);
+      }
+      if (!filterKeys.hasOwnProperty(tagKey)) {
+        return false;
+      }
     }
     return true;
   });
@@ -208,7 +214,6 @@ export function EventSearch({
       label={hasStreamlinedUI ? t('Filter events\u2026') : t('Search events')}
       searchSource={searchSource}
       className={className}
-      showUnsubmittedIndicator
       {...queryBuilderProps}
     />
   );

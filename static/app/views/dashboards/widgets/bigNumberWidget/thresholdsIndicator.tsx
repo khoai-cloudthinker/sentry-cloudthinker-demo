@@ -2,10 +2,9 @@ import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
 import type {Polarity} from 'sentry/components/percentChange';
-
-import {normalizeUnit} from '../../utils';
-import {ThresholdsHoverWrapper} from '../../widgetBuilder/buildSteps/thresholdsStep/thresholdsHoverWrapper';
-import type {ThresholdsConfig} from '../../widgetBuilder/buildSteps/thresholdsStep/thresholdsStep';
+import {normalizeUnit} from 'sentry/views/dashboards/utils';
+import {ThresholdsHoverWrapper} from 'sentry/views/dashboards/widgetBuilder/buildSteps/thresholdsStep/thresholdsHoverWrapper';
+import type {ThresholdsConfig} from 'sentry/views/dashboards/widgetBuilder/buildSteps/thresholdsStep/thresholdsStep';
 
 type ValidThresholds = {
   max_values: {
@@ -78,20 +77,22 @@ const Circle = styled('div')<{color: string}>`
 
 type ThresholdState = 'poor' | 'meh' | 'good';
 
-const COLOR_NAME_FOR_STATE: Record<ThresholdState, string> = {
+const COLOR_NAME_FOR_STATE = {
   poor: 'red300',
   meh: 'yellow300',
   good: 'green300',
-};
+} as const satisfies Record<ThresholdState, string>;
 
 function getThresholdState(
   value: number,
   max1: number,
   max2: number,
   preferredPolarity: Polarity
-): string {
+): ThresholdState {
   const [belowMax1, belowMax2, aboveMax2] =
-    preferredPolarity === '+' ? ['poor', 'meh', 'good'] : ['good', 'meh', 'poor'];
+    preferredPolarity === '+'
+      ? (['poor', 'meh', 'good'] as const)
+      : (['good', 'meh', 'poor'] as const);
 
   if (value <= max1) {
     return belowMax1;

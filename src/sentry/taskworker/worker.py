@@ -2,67 +2,28 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import queue
+import signal
+import threading
 import time
-from multiprocessing.context import TimeoutError
-from multiprocessing.pool import Pool
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.context import ForkContext, SpawnContext
+from multiprocessing.process import BaseProcess
 from typing import Any
-from uuid import uuid4
 
 import grpc
-import orjson
-import sentry_sdk
 from django.conf import settings
-from django.core.cache import cache
-from sentry_protos.sentry.v1.taskworker_pb2 import (
-    TASK_ACTIVATION_STATUS_COMPLETE,
-    TASK_ACTIVATION_STATUS_FAILURE,
-    TASK_ACTIVATION_STATUS_RETRY,
-    FetchNextTask,
-    TaskActivation,
-)
+from sentry_protos.taskbroker.v1.taskbroker_pb2 import FetchNextTask
 
-from sentry.taskworker.client import TaskworkerClient
-from sentry.taskworker.registry import taskregistry
-from sentry.taskworker.task import Task
+from sentry import options
+from sentry.taskworker.client.client import HostTemporarilyUnavailable, TaskworkerClient
+from sentry.taskworker.client.inflight_task_activation import InflightTaskActivation
+from sentry.taskworker.client.processing_result import ProcessingResult
+from sentry.taskworker.constants import DEFAULT_REBALANCE_AFTER, DEFAULT_WORKER_QUEUE_SIZE
+from sentry.taskworker.workerchild import child_process
 from sentry.utils import metrics
-from sentry.utils.memory import track_memory_usage
 
 logger = logging.getLogger("sentry.taskworker.worker")
-
-mp_context = multiprocessing.get_context("spawn")
-
-
-def _init_pool_process() -> None:
-    """initialize pool workers by loading all task modules"""
-    for module in settings.TASKWORKER_IMPORTS:
-        __import__(module)
-
-
-def _process_activation(activation: TaskActivation) -> None:
-    """multiprocess worker method"""
-    parameters = orjson.loads(activation.parameters)
-    args = parameters.get("args", [])
-    kwargs = parameters.get("kwargs", {})
-    headers = {k: v for k, v in activation.headers.items()}
-
-    transaction = sentry_sdk.continue_trace(
-        environ_or_headers=headers,
-        op="task.taskworker",
-        name=f"{activation.namespace}:{activation.taskname}",
-    )
-    with (
-        track_memory_usage("taskworker.worker.memory_change"),
-        sentry_sdk.start_transaction(transaction),
-    ):
-        taskregistry.get(activation.namespace).get(activation.taskname)(*args, **kwargs)
-
-
-AT_MOST_ONCE_TIMEOUT = 60 * 60 * 24  # 1 day
-
-
-def get_at_most_once_key(namespace: str, taskname: str, task_id: str) -> str:
-    # tw:amo -> taskworker:at_most_once
-    return f"tw:amo:{namespace}:{taskname}:{task_id}"
 
 
 class TaskWorker:
@@ -76,35 +37,54 @@ class TaskWorker:
     Taskworkers can be run with `sentry run taskworker`
     """
 
+    mp_context: ForkContext | SpawnContext
+
     def __init__(
         self,
         rpc_host: str,
-        max_task_count: int | None = None,
+        num_brokers: int | None,
+        max_child_task_count: int | None = None,
         namespace: str | None = None,
+        concurrency: int = 1,
+        child_tasks_queue_maxsize: int = DEFAULT_WORKER_QUEUE_SIZE,
+        result_queue_maxsize: int = DEFAULT_WORKER_QUEUE_SIZE,
+        rebalance_after: int = DEFAULT_REBALANCE_AFTER,
+        processing_pool_name: str | None = None,
+        process_type: str = "spawn",
         **options: dict[str, Any],
     ) -> None:
         self.options = options
-        self._execution_count = 0
-        self._worker_id = uuid4().hex
-        self._max_task_count = max_task_count
+        self._max_child_task_count = max_child_task_count
         self._namespace = namespace
-        self.client = TaskworkerClient(rpc_host)
-        self._pool: Pool | None = None
-        self._build_pool()
+        self._concurrency = concurrency
+        self.client = TaskworkerClient(rpc_host, num_brokers, rebalance_after)
+        if process_type == "fork":
+            self.mp_context = multiprocessing.get_context("fork")
+        elif process_type == "spawn":
+            self.mp_context = multiprocessing.get_context("spawn")
+        else:
+            raise ValueError(f"Invalid process type: {process_type}")
+        self._process_type = process_type
 
-    def __del__(self) -> None:
-        if self._pool:
-            self._pool.terminate()
+        self._child_tasks: multiprocessing.Queue[InflightTaskActivation] = self.mp_context.Queue(
+            maxsize=child_tasks_queue_maxsize
+        )
+        self._processed_tasks: multiprocessing.Queue[ProcessingResult] = self.mp_context.Queue(
+            maxsize=result_queue_maxsize
+        )
+        self._children: list[BaseProcess] = []
+        self._shutdown_event = self.mp_context.Event()
+        self._result_thread: threading.Thread | None = None
+        self._spawn_children_thread: threading.Thread | None = None
 
-    def _build_pool(self) -> None:
-        if self._pool:
-            self._pool.terminate()
-        self._pool = mp_context.Pool(processes=1, initializer=_init_pool_process)
+        self._gettask_backoff_seconds = 0
+        self._setstatus_backoff_seconds = 0
+
+        self._processing_pool_name: str = processing_pool_name or "unknown"
 
     def do_imports(self) -> None:
         for module in settings.TASKWORKER_IMPORTS:
             __import__(module)
-        self._build_pool()
 
     def start(self) -> int:
         """
@@ -114,171 +94,279 @@ class TaskWorker:
         completes its max_task_count when it shuts down.
         """
         self.do_imports()
-        next_task: TaskActivation | None = None
-        task: TaskActivation | None = None
+        self.start_result_thread()
+        self.start_spawn_children_thread()
+
+        # Convert signals into KeyboardInterrupt.
+        # Running shutdown() within the signal handler can lead to deadlocks
+        def signal_handler(*args: Any) -> None:
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+
         try:
             while True:
-                if next_task:
-                    task = next_task
-                    next_task = None
-                else:
-                    task = self.fetch_task()
-
-                if not task:
-                    metrics.incr("taskworker.worker.no_task.pause")
-                    time.sleep(1)
-                    continue
-
-                next_task = self.process_task(task)
-                if (
-                    self._max_task_count is not None
-                    and self._max_task_count <= self._execution_count
-                ):
-                    metrics.incr(
-                        "taskworker.worker.max_task_count_reached",
-                        tags={"count": self._execution_count},
-                    )
-                    logger.info("Max task execution count reached. Terminating")
-                    return 0
-
+                self.run_once()
         except KeyboardInterrupt:
-            return 1
-        except Exception:
-            logger.exception("Worker process crashed")
-            return 2
+            self.shutdown()
+            raise
 
-    def fetch_task(self) -> TaskActivation | None:
+    def run_once(self) -> None:
+        """Access point for tests to run a single worker loop"""
+        self._add_task()
+
+    def shutdown(self) -> None:
+        """
+        Shutdown cleanly
+        Activate the shutdown event and drain results before terminating children.
+        """
+        logger.info("taskworker.worker.shutdown.start")
+        self._shutdown_event.set()
+
+        logger.info("taskworker.worker.shutdown.spawn_children")
+        if self._spawn_children_thread:
+            self._spawn_children_thread.join()
+
+        logger.info("taskworker.worker.shutdown.children")
+        for child in self._children:
+            child.terminate()
+        for child in self._children:
+            child.join()
+
+        logger.info("taskworker.worker.shutdown.result")
+        if self._result_thread:
+            # Use a timeout as sometimes this thread can deadlock on the Event.
+            self._result_thread.join(timeout=5)
+
+        # Drain any remaining results synchronously
+        while True:
+            try:
+                result = self._processed_tasks.get_nowait()
+                self._send_result(result, fetch=False)
+            except queue.Empty:
+                break
+
+        logger.info("taskworker.worker.shutdown.complete")
+
+    def _add_task(self) -> bool:
+        """
+        Add a task to child tasks queue. Returns False if no new task was fetched.
+        """
+        if self._child_tasks.full():
+            # I want to see how this differs between pools that operate well,
+            # and those that are not as effective. I suspect that with a consistent
+            # load of slowish tasks (like 5-15 seconds) that this will happen
+            # infrequently, resulting in the child tasks queue being full
+            # causing processing deadline expiration.
+            # Whereas in pools that have consistent short tasks, this happens
+            # more frequently, allowing workers to run more smoothly.
+            metrics.incr(
+                "taskworker.worker.add_tasks.child_tasks_full",
+                tags={"processing_pool": self._processing_pool_name},
+            )
+            # If we weren't able to add a task, backoff for a bit
+            time.sleep(0.1)
+            return False
+
+        inflight = self.fetch_task()
+        if inflight:
+            try:
+                start_time = time.monotonic()
+                self._child_tasks.put(inflight)
+                metrics.distribution(
+                    "taskworker.worker.child_task.put.duration",
+                    time.monotonic() - start_time,
+                    tags={"processing_pool": self._processing_pool_name},
+                )
+            except queue.Full:
+                metrics.incr(
+                    "taskworker.worker.child_tasks.put.full",
+                    tags={"processing_pool": self._processing_pool_name},
+                )
+                logger.warning(
+                    "taskworker.add_task.child_task_queue_full",
+                    extra={
+                        "task_id": inflight.activation.id,
+                        "processing_pool": self._processing_pool_name,
+                    },
+                )
+            return True
+        else:
+            return False
+
+    def start_result_thread(self) -> None:
+        """
+        Start a thread that delivers results and fetches new tasks.
+        We need to ship results in a thread because the RPC calls block for 20-50ms,
+        and many tasks execute more quickly than that.
+
+        Without additional threads, we end up publishing results too slowly
+        and tasks accumulate in the `processed_tasks` queues and can cross
+        their processing deadline.
+        """
+
+        def result_thread() -> None:
+            logger.debug("taskworker.worker.result_thread.started")
+            iopool = ThreadPoolExecutor(max_workers=self._concurrency)
+            with iopool as executor:
+                while not self._shutdown_event.is_set():
+                    fetch_next = self._processing_pool_name not in options.get(
+                        "taskworker.fetch_next.disabled_pools"
+                    )
+
+                    try:
+                        result = self._processed_tasks.get(timeout=1.0)
+                        executor.submit(self._send_result, result, fetch_next)
+                    except queue.Empty:
+                        metrics.incr(
+                            "taskworker.worker.result_thread.queue_empty",
+                            tags={"processing_pool": self._processing_pool_name},
+                        )
+                        continue
+
+        self._result_thread = threading.Thread(
+            name="send-result", target=result_thread, daemon=True
+        )
+        self._result_thread.start()
+
+    def _send_result(self, result: ProcessingResult, fetch: bool = True) -> bool:
+        """
+        Send a result to the broker and conditionally fetch an additional task
+
+        Run in a thread to avoid blocking the process, and during shutdown/
+        See `start_result_thread`
+        """
+        metrics.distribution(
+            "taskworker.worker.complete_duration",
+            time.monotonic() - result.receive_timestamp,
+            tags={"processing_pool": self._processing_pool_name},
+        )
+
+        if fetch:
+            fetch_next = None
+            if not self._child_tasks.full():
+                fetch_next = FetchNextTask(namespace=self._namespace)
+
+            next = self._send_update_task(result, fetch_next)
+            if next:
+                try:
+                    start_time = time.monotonic()
+                    self._child_tasks.put(next)
+                    metrics.distribution(
+                        "taskworker.worker.child_task.put.duration",
+                        time.monotonic() - start_time,
+                        tags={"processing_pool": self._processing_pool_name},
+                    )
+                except queue.Full:
+                    logger.warning(
+                        "taskworker.send_result.child_task_queue_full",
+                        extra={
+                            "task_id": next.activation.id,
+                            "processing_pool": self._processing_pool_name,
+                        },
+                    )
+            return True
+
+        self._send_update_task(result, fetch_next=None)
+        return True
+
+    def _send_update_task(
+        self, result: ProcessingResult, fetch_next: FetchNextTask | None
+    ) -> InflightTaskActivation | None:
+        """
+        Do the RPC call to this worker's taskbroker, and handle errors
+        """
+        logger.debug(
+            "taskworker.workers._send_result",
+            extra={
+                "task_id": result.task_id,
+                "next": fetch_next is not None,
+                "processing_pool": self._processing_pool_name,
+            },
+        )
+        # Use the shutdown_event as a sleep mechanism
+        self._shutdown_event.wait(self._setstatus_backoff_seconds)
+
+        try:
+            next_task = self.client.update_task(result, fetch_next)
+            self._setstatus_backoff_seconds = 0
+            return next_task
+        except grpc.RpcError as e:
+            self._setstatus_backoff_seconds = min(self._setstatus_backoff_seconds + 1, 10)
+            if e.code() == grpc.StatusCode.UNAVAILABLE:
+                self._processed_tasks.put(result)
+            logger.warning(
+                "taskworker.send_update_task.failed",
+                extra={"task_id": result.task_id, "error": e},
+            )
+            return None
+        except HostTemporarilyUnavailable as e:
+            logger.info(
+                "taskworker.send_update_task.temporarily_unavailable",
+                extra={"task_id": result.task_id, "error": str(e)},
+            )
+            self._processed_tasks.put(result)
+            return None
+
+    def start_spawn_children_thread(self) -> None:
+        def spawn_children_thread() -> None:
+            logger.debug("taskworker.worker.spawn_children_thread.started")
+            while not self._shutdown_event.is_set():
+                self._children = [child for child in self._children if child.is_alive()]
+                if len(self._children) >= self._concurrency:
+                    time.sleep(0.1)
+                    continue
+                for i in range(self._concurrency - len(self._children)):
+                    process = self.mp_context.Process(
+                        name=f"taskworker-child-{i}",
+                        target=child_process,
+                        args=(
+                            self._child_tasks,
+                            self._processed_tasks,
+                            self._shutdown_event,
+                            self._max_child_task_count,
+                            self._processing_pool_name,
+                            self._process_type,
+                        ),
+                    )
+                    process.start()
+                    self._children.append(process)
+                    logger.info(
+                        "taskworker.spawn_child",
+                        extra={"pid": process.pid, "processing_pool": self._processing_pool_name},
+                    )
+
+        self._spawn_children_thread = threading.Thread(
+            name="spawn-children", target=spawn_children_thread, daemon=True
+        )
+        self._spawn_children_thread.start()
+
+    def fetch_task(self) -> InflightTaskActivation | None:
+        # Use the shutdown_event as a sleep mechanism
+        self._shutdown_event.wait(self._gettask_backoff_seconds)
         try:
             activation = self.client.get_task(self._namespace)
-        except grpc.RpcError:
-            metrics.incr("taskworker.worker.get_task.failed")
-            logger.info("get_task failed. Retrying in 1 second")
+        except grpc.RpcError as e:
+            logger.info(
+                "taskworker.fetch_task.failed",
+                extra={"error": e, "processing_pool": self._processing_pool_name},
+            )
+
+            self._gettask_backoff_seconds = min(self._gettask_backoff_seconds + 1, 5)
             return None
 
         if not activation:
-            metrics.incr("taskworker.worker.get_task.not_found")
-            logger.debug("No task fetched")
-            return None
-
-        metrics.incr("taskworker.worker.get_task.success")
-        return activation
-
-    def _get_known_task(self, activation: TaskActivation) -> Task[Any, Any] | None:
-        if not taskregistry.contains(activation.namespace):
-            logger.error(
-                "taskworker.invalid_namespace",
-                extra={"namespace": activation.namespace, "taskname": activation.taskname},
-            )
-            return None
-
-        namespace = taskregistry.get(activation.namespace)
-        if not namespace.contains(activation.taskname):
-            logger.error(
-                "taskworker.invalid_taskname",
-                extra={"namespace": activation.namespace, "taskname": activation.taskname},
-            )
-            return None
-        return namespace.get(activation.taskname)
-
-    def process_task(self, activation: TaskActivation) -> TaskActivation | None:
-        assert self._pool
-        task = self._get_known_task(activation)
-        if not task:
             metrics.incr(
-                "taskworker.worker.unknown_task",
-                tags={"namespace": activation.namespace, "taskname": activation.taskname},
+                "taskworker.worker.fetch_task.not_found",
+                tags={"processing_pool": self._processing_pool_name},
             )
-            self._execution_count += 1
-            return self.client.update_task(
-                task_id=activation.id,
-                status=TASK_ACTIVATION_STATUS_FAILURE,
-                fetch_next_task=FetchNextTask(namespace=self._namespace),
+            logger.debug(
+                "taskworker.fetch_task.not_found",
+                extra={"processing_pool": self._processing_pool_name},
             )
+            self._gettask_backoff_seconds = min(self._gettask_backoff_seconds + 1, 5)
+            return None
 
-        if task.at_most_once:
-            key = get_at_most_once_key(activation.namespace, activation.taskname, activation.id)
-            if cache.add(key, "1", timeout=AT_MOST_ONCE_TIMEOUT):  # The key didn't exist
-                metrics.incr(
-                    "taskworker.task.at_most_once.executed", tags={"task": activation.taskname}
-                )
-            else:
-                metrics.incr(
-                    "taskworker.worker.at_most_once.skipped", tags={"task": activation.taskname}
-                )
-                return None
-
-        processing_timeout = activation.processing_deadline_duration
-        namespace = taskregistry.get(activation.namespace)
-        next_state = TASK_ACTIVATION_STATUS_FAILURE
-        result = None
-        execution_start_time = 0.0
-        try:
-            execution_start_time = time.time()
-
-            result = self._pool.apply_async(
-                func=_process_activation,
-                args=(activation,),
-            )
-            # Will trigger a TimeoutError if the task execution runs long
-            result.get(timeout=processing_timeout)
-
-            next_state = TASK_ACTIVATION_STATUS_COMPLETE
-        except TimeoutError:
-            logger.info(
-                "taskworker.task_execution_timeout",
-                extra={
-                    "taskname": activation.taskname,
-                    "processing_deadline": processing_timeout,
-                },
-            )
-            # When a task times out we kill the entire pool. This is necessary because
-            # stdlib multiprocessing.Pool doesn't expose ways to terminate individual tasks.
-            self._build_pool()
-        except Exception as err:
-            if namespace.get(activation.taskname).should_retry(activation.retry_state, err):
-                logger.info("taskworker.task.retry", extra={"task": activation.taskname})
-                next_state = TASK_ACTIVATION_STATUS_RETRY
-
-            if next_state != TASK_ACTIVATION_STATUS_RETRY:
-                logger.info(
-                    "taskworker.task_errored", extra={"type": str(err.__class__), "error": str(err)}
-                )
-
-        execution_complete_time = time.time()
-        self._execution_count += 1
-
-        task_added_time = activation.received_at.ToDatetime().timestamp()
-        execution_duration = execution_complete_time - execution_start_time
-        execution_latency = execution_complete_time - task_added_time
-        logger.info(
-            "taskworker.task_execution",
-            extra={
-                "taskname": activation.taskname,
-                "execution_duration": execution_duration,
-                "execution_latency": execution_latency,
-                "status": next_state,
-            },
-        )
-        metrics.incr(
-            "taskworker.worker.execute_task",
-            tags={
-                "namespace": activation.namespace,
-                "status": next_state,
-            },
-        )
-        metrics.distribution(
-            "taskworker.worker.execution_duration",
-            execution_duration,
-            tags={"namespace": activation.namespace},
-        )
-        metrics.distribution(
-            "taskworker.worker.execution_latency",
-            execution_latency,
-            tags={"namespace": activation.namespace},
-        )
-
-        return self.client.update_task(
-            task_id=activation.id,
-            status=next_state,
-            fetch_next_task=FetchNextTask(namespace=self._namespace),
-        )
+        self._gettask_backoff_seconds = 0
+        return activation

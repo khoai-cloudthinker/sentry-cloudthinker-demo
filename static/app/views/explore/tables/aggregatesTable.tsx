@@ -1,22 +1,23 @@
 import {Fragment, useMemo, useRef} from 'react';
+import {useTheme} from '@emotion/react';
 import styled from '@emotion/styled';
 
+import {Link} from 'sentry/components/core/link';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import EmptyStateWarning from 'sentry/components/emptyStateWarning';
-import {GridResizer} from 'sentry/components/gridEditable/styles';
 import LoadingIndicator from 'sentry/components/loadingIndicator';
 import Pagination from 'sentry/components/pagination';
-import {CHART_PALETTE} from 'sentry/constants/chartPalette';
+import {GridResizer} from 'sentry/components/tables/gridEditable/styles';
 import {IconArrow} from 'sentry/icons/iconArrow';
+import {IconStack} from 'sentry/icons/iconStack';
 import {IconWarning} from 'sentry/icons/iconWarning';
 import {t} from 'sentry/locale';
-import type {Confidence} from 'sentry/types/organization';
+import type {TagCollection} from 'sentry/types/group';
 import {defined} from 'sentry/utils';
-import {
-  fieldAlignment,
-  parseFunction,
-  prettifyParsedFunction,
-} from 'sentry/utils/discover/fields';
-import useOrganization from 'sentry/utils/useOrganization';
+import {fieldAlignment} from 'sentry/utils/discover/fields';
+import {useLocation} from 'sentry/utils/useLocation';
+import useProjects from 'sentry/utils/useProjects';
+import type {TableColumn} from 'sentry/views/discover/table/types';
 import {
   Table,
   TableBody,
@@ -29,90 +30,114 @@ import {
   useTableStyles,
 } from 'sentry/views/explore/components/table';
 import {
-  useExploreDataset,
+  useExploreAggregateFields,
+  useExploreFields,
   useExploreGroupBys,
   useExploreQuery,
   useExploreSortBys,
-  useExploreTitle,
   useExploreVisualizes,
   useSetExploreSortBys,
 } from 'sentry/views/explore/contexts/pageParamsContext';
-import {useSpanTags} from 'sentry/views/explore/contexts/spanTagsContext';
-import {useAnalytics} from 'sentry/views/explore/hooks/useAnalytics';
+import {isGroupBy} from 'sentry/views/explore/contexts/pageParamsContext/aggregateFields';
+import {useTraceItemTags} from 'sentry/views/explore/contexts/spanTagsContext';
 import type {AggregatesTableResult} from 'sentry/views/explore/hooks/useExploreAggregatesTable';
+import {usePaginationAnalytics} from 'sentry/views/explore/hooks/usePaginationAnalytics';
 import {TOP_EVENTS_LIMIT, useTopEvents} from 'sentry/views/explore/hooks/useTopEvents';
+import {prettifyAggregation, viewSamplesTarget} from 'sentry/views/explore/utils';
 
 import {FieldRenderer} from './fieldRenderer';
 
 interface AggregatesTableProps {
   aggregatesTableResult: AggregatesTableResult;
-  confidences: Confidence[];
 }
 
-export function AggregatesTable({
-  aggregatesTableResult,
-  confidences,
-}: AggregatesTableProps) {
+export function AggregatesTable({aggregatesTableResult}: AggregatesTableProps) {
+  const theme = useTheme();
+  const location = useLocation();
+  const {projects} = useProjects();
+
+  const {result, eventView} = aggregatesTableResult;
+
   const topEvents = useTopEvents();
-  const organization = useOrganization();
-  const title = useExploreTitle();
-  const dataset = useExploreDataset();
+  const aggregateFields = useExploreAggregateFields();
+  const fields = useExploreFields();
   const groupBys = useExploreGroupBys();
   const visualizes = useExploreVisualizes();
-
-  const {result, eventView, fields} = aggregatesTableResult;
-
   const sorts = useExploreSortBys();
   const setSorts = useSetExploreSortBys();
   const query = useExploreQuery();
 
-  const columns = useMemo(() => eventView.getColumns(), [eventView]);
-
-  useAnalytics({
-    dataset,
-    resultLength: result.data?.length,
-    resultMode: 'aggregates',
-    resultStatus: result.status,
-    visualizes,
-    organization,
-    columns: groupBys,
-    userQuery: query,
-    confidences,
-    title,
-  });
+  const visibleAggregateFields = useMemo(
+    () =>
+      aggregateFields.filter(aggregateField => {
+        if (isGroupBy(aggregateField)) {
+          return Boolean(aggregateField.groupBy);
+        }
+        return true;
+      }),
+    [aggregateFields]
+  );
 
   const tableRef = useRef<HTMLTableElement>(null);
-  const {initialTableStyles, onResizeMouseDown} = useTableStyles(fields, tableRef);
+  const {initialTableStyles, onResizeMouseDown} = useTableStyles(
+    visibleAggregateFields.map(aggregateField => {
+      if (isGroupBy(aggregateField)) {
+        return aggregateField.groupBy;
+      }
+      return aggregateField.yAxis;
+    }),
+    tableRef,
+    {
+      minimumColumnWidth: 50,
+      prefixColumnWidth: 'min-content',
+    }
+  );
 
   const meta = result.meta ?? {};
 
-  const numberTags = useSpanTags('number');
-  const stringTags = useSpanTags('string');
+  const {tags: numberTags} = useTraceItemTags('number');
+  const {tags: stringTags} = useTraceItemTags('string');
+
+  const numberOfRowsNeedingColor = Math.min(result.data?.length ?? 0, TOP_EVENTS_LIMIT);
+
+  const palette = theme.chart.getColorPalette(numberOfRowsNeedingColor - 1);
+
+  const paginationAnalyticsEvent = usePaginationAnalytics(
+    'aggregates',
+    result.data?.length ?? 0
+  );
+
+  const columns = useMemo(() => {
+    return eventView.getColumns().reduce(
+      (acc, col) => {
+        acc[col.key] = col;
+        return acc;
+      },
+      {} as Record<string, TableColumn<string>>
+    );
+  }, [eventView]);
 
   return (
     <Fragment>
-      <Table ref={tableRef} styles={initialTableStyles}>
+      <Table ref={tableRef} style={initialTableStyles}>
         <TableHead>
           <TableRow>
-            {fields.map((field, i) => {
+            <TableHeadCell isFirst={false}>
+              <TableHeadCellContent />
+            </TableHeadCell>
+            {visibleAggregateFields.map((aggregateField, i) => {
               // Hide column names before alignment is determined
               if (result.isPending) {
                 return <TableHeadCell key={i} isFirst={i === 0} />;
               }
 
-              let label = field;
+              const field = isGroupBy(aggregateField)
+                ? aggregateField.groupBy
+                : aggregateField.yAxis;
 
               const fieldType = meta.fields?.[field];
               const align = fieldAlignment(field, fieldType);
-              const tag = stringTags[field] ?? numberTags[field] ?? null;
-              if (tag) {
-                label = tag.name;
-              }
-
-              const func = parseFunction(field);
-              if (func) {
-                label = prettifyParsedFunction(func);
-              }
+              const label = prettifyField(field, stringTags, numberTags);
 
               const direction = sorts.find(s => s.field === field)?.kind;
 
@@ -124,7 +149,9 @@ export function AggregatesTable({
               return (
                 <TableHeadCell align={align} key={i} isFirst={i === 0}>
                   <TableHeadCellContent onClick={updateSort}>
-                    <span>{label}</span>
+                    <Tooltip showOnlyOnOverflow title={label}>
+                      {label}
+                    </Tooltip>
                     {defined(direction) && (
                       <IconArrow
                         size="xs"
@@ -138,7 +165,7 @@ export function AggregatesTable({
                       />
                     )}
                   </TableHeadCellContent>
-                  {i !== fields.length - 1 && (
+                  {i !== visibleAggregateFields.length - 1 && (
                     <GridResizer
                       dataRows={
                         !result.isError && !result.isPending && result.data
@@ -163,25 +190,48 @@ export function AggregatesTable({
               <IconWarning data-test-id="error-indicator" color="gray300" size="lg" />
             </TableStatus>
           ) : result.isFetched && result.data?.length ? (
-            result.data?.map((row, i) => (
-              <TableRow key={i}>
-                {fields.map((field, j) => {
-                  return (
-                    <TableBodyCell key={j}>
-                      {topEvents && i < topEvents && j === 0 && (
-                        <TopResultsIndicator index={i} />
-                      )}
-                      <FieldRenderer
-                        column={columns[j]!}
-                        data={row}
-                        unit={meta?.units?.[field]}
-                        meta={meta}
-                      />
-                    </TableBodyCell>
-                  );
-                })}
-              </TableRow>
-            ))
+            result.data?.map((row, i) => {
+              const target = viewSamplesTarget({
+                location,
+                query,
+                fields,
+                groupBys,
+                visualizes,
+                sorts,
+                row,
+                projects,
+              });
+              return (
+                <TableRow key={i}>
+                  <TableBodyCell>
+                    {topEvents && i < topEvents && (
+                      <TopResultsIndicator color={palette[i]!} />
+                    )}
+                    <Tooltip title={t('View Samples')} containerDisplayMode="flex">
+                      <StyledLink to={target}>
+                        <IconStack />
+                      </StyledLink>
+                    </Tooltip>
+                  </TableBodyCell>
+                  {visibleAggregateFields.map((aggregateField, j) => {
+                    const field = isGroupBy(aggregateField)
+                      ? aggregateField.groupBy
+                      : aggregateField.yAxis;
+
+                    return (
+                      <TableBodyCell key={j}>
+                        <FieldRenderer
+                          column={columns[field]}
+                          data={row}
+                          unit={meta?.units?.[field]}
+                          meta={meta}
+                        />
+                      </TableBodyCell>
+                    );
+                  })}
+                </TableRow>
+              );
+            })
           ) : (
             <TableStatus>
               <EmptyStateWarning>
@@ -191,20 +241,37 @@ export function AggregatesTable({
           )}
         </TableBody>
       </Table>
-      <Pagination pageLinks={result.pageLinks} />
+      <Pagination
+        pageLinks={result.pageLinks}
+        paginationAnalyticsEvent={paginationAnalyticsEvent}
+      />
     </Fragment>
   );
 }
 
-const TopResultsIndicator = styled('div')<{index: number}>`
+function prettifyField(
+  field: string,
+  stringTags: TagCollection,
+  numberTags: TagCollection
+): string {
+  const tag = stringTags[field] ?? numberTags[field] ?? null;
+  if (tag) {
+    return tag.name;
+  }
+
+  return prettifyAggregation(field) ?? field;
+}
+
+const TopResultsIndicator = styled('div')<{color: string}>`
   position: absolute;
   left: -1px;
-  margin-top: 4.5px;
   width: 9px;
-  height: 15px;
+  height: 16px;
   border-radius: 0 3px 3px 0;
 
-  background-color: ${p => {
-    return CHART_PALETTE[TOP_EVENTS_LIMIT - 1]![p.index];
-  }};
+  background-color: ${p => p.color};
+`;
+
+const StyledLink = styled(Link)`
+  display: flex;
 `;

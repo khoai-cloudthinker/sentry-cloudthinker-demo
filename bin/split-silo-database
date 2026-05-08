@@ -33,9 +33,9 @@ def split_database(tables: list[str], source: str, destination: str, reset: bool
 
     with get_docker_client() as client:
         postgres_container = (
-            "sentry_postgres"
-            if os.environ.get("USE_NEW_DEVSERVICES") != "1"
-            else "sentry-postgres-1"
+            "sentry-postgres-1"
+            if os.environ.get("USE_OLD_DEVSERVICES") != "1"
+            else "sentry_postgres"
         )
         postgres = client.containers.get(postgres_container)
 
@@ -74,28 +74,6 @@ def split_database(tables: list[str], source: str, destination: str, reset: bool
         if verbose:
             click.echo(f">> Running {' '.join(import_command)}")
         exec_run(postgres, import_command)
-
-        if destination == "region" and reset:
-            click.echo(">> Cloning stored procedures")
-            function_dump = [
-                "psql",
-                "-U",
-                "postgres",
-                source,
-                "-c",
-                "'\\sf sentry_increment_project_counter'",
-            ]
-            function_sql = exec_run(postgres, function_dump)
-
-            import_function = [
-                "psql",
-                "-U",
-                "postgres",
-                destination,
-                "-c",
-                "'" + function_sql.decode("utf8") + "'",
-            ]
-            exec_run(postgres, import_function)
 
 
 def revise_organization_mappings(legacy_region_name: str):

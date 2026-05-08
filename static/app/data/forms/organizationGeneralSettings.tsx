@@ -1,5 +1,6 @@
+import {FeatureBadge} from 'sentry/components/core/badge/featureBadge';
+import {ExternalLink} from 'sentry/components/core/link';
 import type {JsonFormObject} from 'sentry/components/forms/types';
-import ExternalLink from 'sentry/components/links/externalLink';
 import {t, tct} from 'sentry/locale';
 import ConfigStore from 'sentry/stores/configStore';
 import slugify from 'sentry/utils/slugify';
@@ -44,15 +45,24 @@ const formGroups: JsonFormObject[] = [
         visible: () => !ConfigStore.get('isSelfHostedErrorsOnly'),
       },
       {
-        name: 'uptimeAutodetection',
+        name: 'enablePrReviewTestGeneration',
         type: 'boolean',
-        label: t('Automatically Configure Uptime Alerts'),
-        help: t('Detect most-used URLs for uptime monitoring.'),
-        // TOOD(epurkhiser): Currently there's no need for users to change this
-        // setting as it will just be confusing. In the future when
-        // autodetection is used for suggested URLs it will make more sense to
-        // for users to have the option to disable this.
-        visible: false,
+        label: tct('Enable PR Review and Test Generation [badge]', {
+          badge: <FeatureBadge type="beta" style={{marginBottom: '2px'}} />,
+        }),
+        help: tct(
+          'Use AI to generate feedback and tests in pull requests [link:Learn more]',
+          {
+            link: (
+              <ExternalLink href="https://docs.sentry.io/product/ai-in-sentry/sentry-prevent-ai/" />
+            ),
+          }
+        ),
+        visible: ({model}) => {
+          // Show field when AI features are enabled (hideAiFeatures is false)
+          const hideAiFeatures = model.getValue('hideAiFeatures');
+          return hideAiFeatures;
+        },
       },
     ],
   },

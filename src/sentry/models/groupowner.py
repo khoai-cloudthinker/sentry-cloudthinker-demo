@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import itertools
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, TypedDict
 
 from django.conf import settings
 from django.db import models
+from django.db.models import BigIntegerField, F
+from django.db.models import JSONField as DjangoJSONField
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
 from django.utils import timezone
 
 from sentry.backup.scopes import RelocationScope
@@ -75,6 +80,20 @@ class GroupOwner(Model):
     class Meta:
         app_label = "sentry"
         db_table = "sentry_groupowner"
+
+        indexes = [
+            models.Index(
+                F("type"),
+                Cast(
+                    KeyTextTransform(
+                        "commitId",
+                        Cast(F("context"), DjangoJSONField()),
+                    ),
+                    BigIntegerField(),
+                ),
+                name="groupowner_type_json_commitid",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         keys = [k for k in (self.user_id, self.team_id) if k is not None]
@@ -177,7 +196,7 @@ class GroupOwner(Model):
             cache.delete_many(cache_keys)
 
 
-def get_owner_details(group_list: list[Group], user: Any) -> dict[int, list[OwnersSerialized]]:
+def get_owner_details(group_list: Sequence[Group]) -> dict[int, list[OwnersSerialized]]:
     group_ids = [g.id for g in group_list]
     group_owners = GroupOwner.objects.filter(group__in=group_ids).exclude(
         user_id__isnull=True, team_id__isnull=True

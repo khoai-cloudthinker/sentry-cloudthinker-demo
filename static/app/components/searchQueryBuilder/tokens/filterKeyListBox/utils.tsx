@@ -1,12 +1,19 @@
 import styled from '@emotion/styled';
 
-import {getEscapedKey} from 'sentry/components/compactSelect/utils';
+import {getEscapedKey} from 'sentry/components/core/compactSelect/utils';
+import {
+  ASK_SEER_CONSENT_ITEM_KEY,
+  ASK_SEER_ITEM_KEY,
+} from 'sentry/components/searchQueryBuilder/askSeer';
 import {FormattedQuery} from 'sentry/components/searchQueryBuilder/formattedQuery';
 import {KeyDescription} from 'sentry/components/searchQueryBuilder/tokens/filterKeyListBox/keyDescription';
 import type {
+  AskSeerConsentItem,
+  AskSeerItem,
   FilterValueItem,
   KeyItem,
   KeySectionItem,
+  RawSearchFilterValueItem,
   RawSearchItem,
   RecentQueryItem,
 } from 'sentry/components/searchQueryBuilder/tokens/filterKeyListBox/types';
@@ -14,14 +21,19 @@ import type {
   FieldDefinitionGetter,
   FilterKeySection,
 } from 'sentry/components/searchQueryBuilder/types';
+import type {Token, TokenResult} from 'sentry/components/searchSyntax/parser';
+import {
+  getKeyLabel as getFilterKeyLabel,
+  getKeyName,
+} from 'sentry/components/searchSyntax/utils';
 import {t} from 'sentry/locale';
 import type {RecentSearch, Tag, TagCollection} from 'sentry/types/group';
 import {defined} from 'sentry/utils';
-import {type FieldDefinition, FieldKind} from 'sentry/utils/fields';
+import {type FieldDefinition, FieldKind, prettifyTagKey} from 'sentry/utils/fields';
 import {escapeFilterValue} from 'sentry/utils/tokenizeSearch';
 
-export const ALL_CATEGORY_VALUE = '__all' as const;
-export const RECENT_SEARCH_CATEGORY_VALUE = '__recent_searches' as const;
+export const ALL_CATEGORY_VALUE = '__all';
+export const RECENT_SEARCH_CATEGORY_VALUE = '__recent_searches';
 
 export const ALL_CATEGORY = {value: ALL_CATEGORY_VALUE, label: t('All')};
 export const RECENT_SEARCH_CATEGORY = {
@@ -32,7 +44,7 @@ export const RECENT_SEARCH_CATEGORY = {
 const RECENT_FILTER_KEY_PREFIX = '__recent_filter_key__';
 const RECENT_QUERY_KEY_PREFIX = '__recent_search__';
 
-function trimQuotes(value) {
+function trimQuotes(value: any) {
   return value.replace(/^"+|"+$/g, '');
 }
 
@@ -40,7 +52,7 @@ export function createRecentFilterOptionKey(filter: string) {
   return getEscapedKey(`${RECENT_FILTER_KEY_PREFIX}${filter}`);
 }
 
-export function createRecentQueryOptionKey(filter: string) {
+function createRecentQueryOptionKey(filter: string) {
   return getEscapedKey(`${RECENT_QUERY_KEY_PREFIX}${filter}`);
 }
 
@@ -59,7 +71,9 @@ export function getKeyLabel(
     return `${tag.key}()`;
   }
 
-  return tag.key;
+  // Some columns in explore can be formatted as an explicity number tag.
+  // We want to strip the explicit tag syntax before displaying where possible.
+  return prettifyTagKey(tag.key);
 }
 
 export function createSection(
@@ -136,13 +150,32 @@ export function createFilterValueItem(key: string, value: string): FilterValueIt
   };
 }
 
-export function createRecentFilterItem({filter}: {filter: string}) {
+export function createRawSearchFilterValueItem(
+  key: string,
+  value: string
+): RawSearchFilterValueItem {
+  const filter = `${key}:${escapeFilterValue(value)}`;
+
   return {
-    key: createRecentFilterOptionKey(filter),
+    key: getEscapedKey(`${key}:${value}`),
+    label: <FormattedQuery query={filter} />,
     value: filter,
     textValue: filter,
+    hideCheck: true,
+    showDetailsInOverlay: true,
+    details: null,
+    type: 'raw-search-filter-value',
+  };
+}
+
+export function createRecentFilterItem({filter}: {filter: TokenResult<Token.FILTER>}) {
+  const key = getKeyName(filter.key);
+  return {
+    key: createRecentFilterOptionKey(key),
+    value: key,
+    textValue: key,
     type: 'recent-filter' as const,
-    label: filter,
+    label: getFilterKeyLabel(filter.key),
   };
 }
 
@@ -167,6 +200,28 @@ export function createRecentQueryItem({
         fieldDefinitionGetter={getFieldDefinition}
       />
     ),
+    hideCheck: true,
+  };
+}
+
+export function createAskSeerItem(): AskSeerItem {
+  return {
+    key: getEscapedKey(ASK_SEER_ITEM_KEY),
+    value: ASK_SEER_ITEM_KEY,
+    textValue: 'Ask Seer',
+    type: 'ask-seer' as const,
+    label: t('Ask Seer'),
+    hideCheck: true,
+  };
+}
+
+export function createAskSeerConsentItem(): AskSeerConsentItem {
+  return {
+    key: getEscapedKey(ASK_SEER_CONSENT_ITEM_KEY),
+    value: ASK_SEER_CONSENT_ITEM_KEY,
+    textValue: 'Enable Gen AI',
+    type: 'ask-seer-consent' as const,
+    label: t('Enable Gen AI'),
     hideCheck: true,
   };
 }

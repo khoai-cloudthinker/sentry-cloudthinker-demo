@@ -10,27 +10,37 @@ import pytest
 from django.utils.functional import cached_property
 
 from sentry import eventstore
+from sentry.conf.server import DEFAULT_GROUPING_CONFIG
 from sentry.event_manager import EventManager, get_event_type, materialize_metadata
 from sentry.eventstore.models import Event
 from sentry.grouping.api import (
     GroupingConfig,
-    apply_server_fingerprinting,
+    apply_server_side_fingerprinting,
     get_default_grouping_config_dict,
     load_grouping_config,
 )
 from sentry.grouping.component import BaseGroupingComponent
 from sentry.grouping.enhancer import Enhancements
 from sentry.grouping.fingerprinting import FingerprintingRules
-from sentry.grouping.strategies.configurations import CONFIGURATIONS
+from sentry.grouping.strategies.configurations import CONFIGURATIONS, register_strategy_config
 from sentry.grouping.variants import BaseVariant
 from sentry.models.project import Project
-from sentry.projectoptions.defaults import DEFAULT_GROUPING_CONFIG
 from sentry.stacktraces.processing import normalize_stacktraces_for_grouping
 from sentry.testutils.helpers.eventprocessing import save_new_event
 from sentry.utils import json
 
 GROUPING_INPUTS_DIR = path.join(path.dirname(__file__), "grouping_inputs")
 FINGERPRINT_INPUTS_DIR = path.join(path.dirname(__file__), "fingerprint_inputs")
+
+# Create a grouping config to be used only in tests, in which message parameterization is turned
+# off. This lets us easily force an event to have different hashes for different configs. (We use a
+# purposefully old date so that it can be used as a secondary config.)
+NO_MSG_PARAM_CONFIG = "no-msg-param-tests-only:2012-12-31"
+register_strategy_config(
+    id=NO_MSG_PARAM_CONFIG,
+    base=DEFAULT_GROUPING_CONFIG,
+    initial_context={"normalize_message": False},
+)
 
 
 class GroupingInput:
@@ -54,7 +64,7 @@ class GroupingInput:
         normalize_stacktraces_for_grouping(data, load_grouping_config(grouping_config))
 
         data.setdefault("fingerprint", ["{{ default }}"])
-        apply_server_fingerprinting(data, fingerprinting_config)
+        apply_server_side_fingerprinting(data, fingerprinting_config)
         event_type = get_event_type(data)
         event_metadata = event_type.get_metadata(data)
         data.update(materialize_metadata(data, event_type, event_metadata))
@@ -88,10 +98,10 @@ class GroupingInput:
         grouping_config = get_default_grouping_config_dict(config_name)
 
         # Add in any extra grouping configuration from the input data
-        grouping_config["enhancements"] = Enhancements.from_config_string(
+        grouping_config["enhancements"] = Enhancements.from_rules_text(
             self.data.get("_grouping", {}).get("enhancements", ""),
-            bases=Enhancements.loads(grouping_config["enhancements"]).bases,
-        ).dumps()
+            bases=Enhancements.from_base64_string(grouping_config["enhancements"]).bases,
+        ).base64_string
         fingerprinting_config = FingerprintingRules.from_json(
             {"rules": self.data.get("_fingerprinting_rules", [])},
             bases=CONFIGURATIONS[config_name].fingerprinting_bases,
@@ -142,7 +152,7 @@ class FingerprintInput:
         data = mgr.get_data()
 
         data.setdefault("fingerprint", ["{{ default }}"])
-        apply_server_fingerprinting(data, config)
+        apply_server_side_fingerprinting(data, config)
         event_type = get_event_type(data)
         event_metadata = event_type.get_metadata(data)
         data.update(materialize_metadata(data, event_type, event_metadata))

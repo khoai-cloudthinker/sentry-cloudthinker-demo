@@ -5,27 +5,23 @@ import type {Location} from 'history';
 import {PlatformIcon} from 'platformicons';
 
 import {CodeSnippet} from 'sentry/components/codeSnippet';
-import type {GridColumnOrder} from 'sentry/components/gridEditable';
-import GridEditable from 'sentry/components/gridEditable';
-import Link from 'sentry/components/links/link';
+import {Link} from 'sentry/components/core/link';
+import {Tooltip} from 'sentry/components/core/tooltip';
 import renderSortableHeaderCell from 'sentry/components/replays/renderSortableHeaderCell';
-import useQueryBasedColumnResize from 'sentry/components/replays/useQueryBasedColumnResize';
-import useQueryBasedSorting from 'sentry/components/replays/useQueryBasedSorting';
+import type {GridColumnOrder} from 'sentry/components/tables/gridEditable';
+import GridEditable from 'sentry/components/tables/gridEditable';
+import useQueryBasedColumnResize from 'sentry/components/tables/gridEditable/useQueryBasedColumnResize';
+import useQueryBasedSorting from 'sentry/components/tables/gridEditable/useQueryBasedSorting';
 import TextOverflow from 'sentry/components/textOverflow';
-import {Tooltip} from 'sentry/components/tooltip';
 import {IconCursorArrow} from 'sentry/icons';
 import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
-import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 import {useLocation} from 'sentry/utils/useLocation';
 import useOrganization from 'sentry/utils/useOrganization';
 import useProjects from 'sentry/utils/useProjects';
 import {WiderHovercard} from 'sentry/views/insights/common/components/tableCells/spanDescriptionCell';
+import {makeReplaysPathname} from 'sentry/views/replays/pathnames';
 import type {DeadRageSelectorItem} from 'sentry/views/replays/types';
-
-export interface UrlState {
-  widths: string[];
-}
 
 export function transformSelectorQuery(selector: string) {
   return selector
@@ -36,7 +32,7 @@ export function transformSelectorQuery(selector: string) {
     .replaceAll('*', '\\*');
 }
 interface Props {
-  clickCountColumns: {key: string; name: string}[];
+  clickCountColumns: Array<{key: string; name: string}>;
   clickCountSortable: boolean;
   data: DeadRageSelectorItem[];
   isError: boolean;
@@ -45,7 +41,7 @@ interface Props {
   title?: ReactNode;
 }
 
-const BASE_COLUMNS: GridColumnOrder<string>[] = [
+const BASE_COLUMNS: Array<GridColumnOrder<string>> = [
   {key: 'project_id', name: 'project'},
   {key: 'element', name: 'element'},
   {key: 'dom_element', name: 'selector'},
@@ -105,7 +101,7 @@ export default function SelectorTable({
   const queryPrefix = currentSort.field.includes('count_dead_clicks') ? 'dead' : 'rage';
 
   const renderBodyCell = useCallback(
-    (column, dataRow) => {
+    (column: any, dataRow: any) => {
       const value = dataRow[column.key];
       switch (column.key) {
         case 'dom_element':
@@ -182,12 +178,17 @@ export function SelectorLink({
     </TooltipContainer>
   );
 
+  const pathname = makeReplaysPathname({
+    path: '/',
+    organization,
+  });
+
   return (
     <StyledTextOverflow>
       <WiderHovercard position="right" body={hovercardContent}>
-        <Link
+        <StyledLink
           to={{
-            pathname: normalizeUrl(`/organizations/${organization.slug}/replays/`),
+            pathname,
             query: {
               ...location.query,
               query: selectorQuery,
@@ -197,7 +198,7 @@ export function SelectorLink({
           }}
         >
           <TextOverflow>{value}</TextOverflow>
-        </Link>
+        </StyledLink>
       </WiderHovercard>
     </StyledTextOverflow>
   );
@@ -209,7 +210,7 @@ function renderClickCount<T>(column: GridColumnOrder<string>, dataRow: T) {
   return (
     <ClickCount>
       <IconCursorArrow size="xs" color={color} />
-      {dataRow[column.key]}
+      {dataRow[column.key as keyof T] as React.ReactNode}
     </ClickCount>
   );
 }
@@ -221,6 +222,10 @@ const ClickCount = styled(TextOverflow)`
   gap: ${space(0.75)};
   align-items: center;
   justify-content: start;
+`;
+
+const StyledLink = styled(Link)`
+  min-width: 0;
 `;
 
 const StyledTextOverflow = styled(TextOverflow)`
@@ -238,7 +243,7 @@ const SelectorScroll = styled('div')`
 `;
 
 const Subtitle = styled('div')`
-  font-size: ${p => p.theme.fontSizeMedium};
+  font-size: ${p => p.theme.fontSize.md};
 `;
 
 const Title = styled('div')`

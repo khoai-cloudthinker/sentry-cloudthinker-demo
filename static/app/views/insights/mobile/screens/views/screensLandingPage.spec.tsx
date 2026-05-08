@@ -1,14 +1,16 @@
 import type {Location} from 'history';
 import {OrganizationFixture} from 'sentry-fixture/organization';
+import {PageFilterStateFixture} from 'sentry-fixture/pageFilters';
 import {ProjectFixture} from 'sentry-fixture/project';
 
 import {render, screen, waitFor, within} from 'sentry-test/reactTestingLibrary';
 
+import ProjectsStore from 'sentry/stores/projectsStore';
 import {useLocation} from 'sentry/utils/useLocation';
 import usePageFilters from 'sentry/utils/usePageFilters';
 import useCrossPlatformProject from 'sentry/views/insights/mobile/common/queries/useCrossPlatformProject';
 import {MODULE_FEATURE} from 'sentry/views/insights/mobile/screens/settings';
-import {ScreensLandingPage} from 'sentry/views/insights/mobile/screens/views/screensLandingPage';
+import ScreensLandingPage from 'sentry/views/insights/mobile/screens/views/screensLandingPage';
 
 jest.mock('sentry/utils/usePageFilters');
 jest.mock('sentry/utils/useLocation');
@@ -18,13 +20,20 @@ describe('Screens Landing Page', function () {
   const organization = OrganizationFixture({
     features: [MODULE_FEATURE],
   });
-  const project = ProjectFixture({platform: 'react-native'});
+
+  const project = ProjectFixture({
+    hasInsightsScreenLoad: true,
+    firstTransactionEvent: true,
+    platform: 'react-native',
+  });
+
+  ProjectsStore.loadInitialData([project]);
 
   jest.mocked(useLocation).mockReturnValue({
     action: 'PUSH',
     hash: '',
     key: '',
-    pathname: '/organizations/org-slug/insights/mobile-screens',
+    pathname: '/organizations/org-slug/insights/mobile-vitals',
     query: {
       project: project.id,
     },
@@ -32,22 +41,20 @@ describe('Screens Landing Page', function () {
     state: undefined,
   } as Location);
 
-  jest.mocked(usePageFilters).mockReturnValue({
-    isReady: true,
-    desyncedFilters: new Set(),
-    pinnedFilters: new Set(),
-    shouldPersist: true,
-    selection: {
-      datetime: {
-        period: '10d',
-        start: null,
-        end: null,
-        utc: false,
+  jest.mocked(usePageFilters).mockReturnValue(
+    PageFilterStateFixture({
+      selection: {
+        datetime: {
+          period: '10d',
+          start: null,
+          end: null,
+          utc: false,
+        },
+        environments: [],
+        projects: [parseInt(project.id, 10)],
       },
-      environments: [],
-      projects: [parseInt(project.id, 10)],
-    },
-  });
+    })
+  );
 
   jest.mocked(useCrossPlatformProject).mockReturnValue({
     project,
@@ -73,7 +80,7 @@ describe('Screens Landing Page', function () {
     });
 
     it('shows the platform selector for hybrid sdks', async function () {
-      render(<ScreensLandingPage />, {organization});
+      render(<ScreensLandingPage />, {organization, deprecatedRouterMocks: true});
       expect(await screen.findByLabelText('Android')).toBeInTheDocument();
     });
 
@@ -82,7 +89,7 @@ describe('Screens Landing Page', function () {
         action: 'PUSH',
         hash: '',
         key: '',
-        pathname: '/organizations/org-slug/insights/mobile-screens',
+        pathname: '/organizations/org-slug/insights/mobile-vitals',
         query: {
           project: project.id,
         },
@@ -118,10 +125,12 @@ describe('Screens Landing Page', function () {
             isMetricsExtractedData: false,
             tips: {},
             datasetReason: 'unchanged',
-            dataset: 'metrics',
+            dataset: 'spans',
           },
         },
-        match: [MockApiClient.matchQuery({dataset: 'metrics'})],
+        match: [
+          MockApiClient.matchQuery({referrer: 'api.starfish.mobile-screens-metrics'}),
+        ],
       });
 
       const spanMetricsMock = MockApiClient.addMockResponse({
@@ -149,13 +158,17 @@ describe('Screens Landing Page', function () {
             isMetricsExtractedData: false,
             tips: {},
             datasetReason: 'unchanged',
-            dataset: 'spansMetrics',
+            dataset: 'spans',
           },
         },
-        match: [MockApiClient.matchQuery({dataset: 'spansMetrics'})],
+        match: [
+          MockApiClient.matchQuery({
+            referrer: 'api.starfish.mobile-screens-span-metrics',
+          }),
+        ],
       });
 
-      render(<ScreensLandingPage />, {organization});
+      render(<ScreensLandingPage />, {organization, deprecatedRouterMocks: true});
 
       await waitFor(() => {
         expect(metricsMock).toHaveBeenCalled();
@@ -172,7 +185,7 @@ describe('Screens Landing Page', function () {
         {header: 'Avg. Frame Delay', value: '7'},
       ];
 
-      const topSection = screen.getByTestId('mobile-screens-top-metrics');
+      const topSection = screen.getByTestId('mobile-vitals-top-metrics');
 
       for (const card of cards) {
         expect(within(topSection).getByText(card.header)).toBeInTheDocument();
@@ -196,7 +209,7 @@ describe('Screens Landing Page', function () {
 
     it('shows no content if permission is missing', async function () {
       organization.features = [];
-      render(<ScreensLandingPage />, {organization});
+      render(<ScreensLandingPage />, {organization, deprecatedRouterMocks: true});
       expect(
         await screen.findByText("You don't have access to this feature")
       ).toBeInTheDocument();
@@ -204,8 +217,8 @@ describe('Screens Landing Page', function () {
 
     it('shows content if permission is there', async function () {
       organization.features = [MODULE_FEATURE, 'insights-entry-points'];
-      render(<ScreensLandingPage />, {organization});
-      expect(await screen.findAllByText('Mobile Screens')).toHaveLength(2);
+      render(<ScreensLandingPage />, {organization, deprecatedRouterMocks: true});
+      expect(await screen.findAllByText('Mobile Vitals')).toHaveLength(2);
     });
   });
 });

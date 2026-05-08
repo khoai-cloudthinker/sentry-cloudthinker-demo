@@ -14,13 +14,19 @@ from sentry.models.project import Project
 from sentry.search.eap.types import SearchResolverConfig
 from sentry.search.events.types import SnubaParams
 from sentry.seer.anomaly_detection.types import AnomalyType, TimeSeriesPoint
-from sentry.snuba import metrics_performance, spans_eap, spans_rpc
+from sentry.snuba import metrics_performance, ourlogs, spans_rpc
 from sentry.snuba.metrics.extraction import MetricSpecType
 from sentry.snuba.models import SnubaQuery, SnubaQueryEventType
 from sentry.snuba.referrer import Referrer
 from sentry.snuba.sessions_v2 import QueryDefinition
 from sentry.snuba.utils import DATASET_OPTIONS, get_dataset
 from sentry.utils.snuba import SnubaTSResult
+from sentry.workflow_engine.models import Detector
+from sentry.workflow_engine.types import (
+    DetectorEvaluationResult,
+    DetectorGroupKey,
+    DetectorPriorityLevel,
+)
 
 NUM_DAYS = 28
 
@@ -29,6 +35,21 @@ SNUBA_QUERY_EVENT_TYPE_TO_STRING = {
     SnubaQueryEventType.EventType.DEFAULT: "default",
     SnubaQueryEventType.EventType.TRANSACTION: "transaction",
 }
+
+
+def get_anomaly_evaluation_from_workflow_engine(
+    detector: Detector,
+    data_packet_processing_results: list[
+        tuple[Detector, dict[DetectorGroupKey, DetectorEvaluationResult]]
+    ],
+) -> bool | DetectorEvaluationResult | None:
+    evaluation = None
+    for result in data_packet_processing_results:
+        if result[0].id == detector.id:
+            evaluation = result[1][None]
+            if evaluation:
+                return evaluation.priority == DetectorPriorityLevel.HIGH
+    return evaluation
 
 
 def has_anomaly(anomaly: TimeSeriesPoint, label: str) -> bool:
@@ -157,20 +178,26 @@ def format_crash_free_data(data: SnubaTSResult) -> list[TimeSeriesPoint]:
 
     for time, count in zip(nested_data.get("intervals"), series.get("sum(session)", 0)):
         date = datetime.strptime(time, "%Y-%m-%dT%H:%M:%SZ")
-        ts_point = TimeSeriesPoint(timestamp=date.timestamp(), value=count)
+        count_value = 0.0 if count is None else float(count)
+        ts_point = TimeSeriesPoint(timestamp=date.timestamp(), value=count_value)
         formatted_data.append(ts_point)
     return formatted_data
 
 
 def format_snuba_ts_data(
-    data: SnubaTSResult, query_columns: list[str], organization: Organization
+    data: SnubaTSResult,
+    query_columns: list[str],
+    organization: Organization,
+    transform_alias_to_input_format: bool = False,
 ) -> list[TimeSeriesPoint]:
     formatted_data: list[TimeSeriesPoint] = []
 
     serializer = SnubaTSResultSerializer(organization=organization, lookup=None, user=None)
     serialized_result = serializer.serialize(
         data,
-        resolve_axis_column(query_columns[0]),
+        resolve_axis_column(
+            query_columns[0], transform_alias_to_input_format=transform_alias_to_input_format
+        ),
         allow_partial_buckets=False,
         zerofill_results=False,
         extra_columns=None,
@@ -197,13 +224,22 @@ def format_historical_data(
     if dataset == metrics_performance:
         return format_crash_free_data(data)
 
-    return format_snuba_ts_data(data, query_columns, organization)
+    return format_snuba_ts_data(
+        data, query_columns, organization, transform_alias_to_input_format=dataset == spans_rpc
+    )
 
 
-def get_dataset_from_label(dataset_label: str):
+def get_dataset_from_label_and_event_types(
+    dataset_label: str, event_types: list[SnubaQueryEventType.EventType] | None = None
+):
     if dataset_label == "events":
         # DATASET_OPTIONS expects the name 'errors'
         dataset_label = "errors"
+    elif dataset_label == "events_analytics_platform":
+        if event_types and SnubaQueryEventType.EventType.TRACE_ITEM_LOG in event_types:
+            dataset_label = "ourlogs"
+        else:
+            dataset_label = "spans"
     elif dataset_label in ["generic_metrics", "transactions"]:
         # XXX: performance alerts dataset differs locally vs in prod
         dataset_label = "metricsEnhanced"
@@ -235,18 +271,8 @@ def fetch_historical_data(
     if start is None:
         start = end - timedelta(days=NUM_DAYS)
     granularity = snuba_query.time_window
-
-    dataset_label = snuba_query.dataset
-
-    if dataset_label == "events":
-        # DATASET_OPTIONS expects the name 'errors'
-        dataset_label = "errors"
-    elif dataset_label == "events_analytics_platform":
-        dataset_label = "spans"
-    elif dataset_label in ["generic_metrics", "transactions"]:
-        # XXX: performance alerts dataset differs locally vs in prod
-        dataset_label = "metricsEnhanced"
-    dataset = get_dataset_from_label(dataset_label)
+    event_types = get_event_types(snuba_query, event_types)
+    dataset = get_dataset_from_label_and_event_types(snuba_query.dataset, event_types)
 
     if not project or not dataset or not organization:
         return None
@@ -262,16 +288,16 @@ def fetch_historical_data(
         end=end,
         stats_period=None,
         environments=environments,
+        granularity_secs=granularity,
     )
 
     if dataset == metrics_performance:
         return get_crash_free_historical_data(start, end, project, organization, granularity)
-    elif dataset in [spans_eap, spans_rpc]:
+    elif dataset == spans_rpc:
         results = spans_rpc.run_timeseries_query(
             params=snuba_params,
             query_string=snuba_query.query,
             y_axes=query_columns,
-            granularity_secs=granularity,
             referrer=(
                 Referrer.ANOMALY_DETECTION_HISTORICAL_DATA_QUERY.value
                 if is_store_data_request
@@ -281,10 +307,27 @@ def fetch_historical_data(
                 auto_fields=False,
                 use_aggregate_conditions=False,
             ),
+            sampling_mode="NORMAL",
+        )
+        return results
+    elif dataset == ourlogs:
+        results = ourlogs.run_timeseries_query(
+            params=snuba_params,
+            query_string=snuba_query.query,
+            y_axes=query_columns,
+            referrer=(
+                Referrer.ANOMALY_DETECTION_HISTORICAL_DATA_QUERY.value
+                if is_store_data_request
+                else Referrer.ANOMALY_DETECTION_RETURN_HISTORICAL_ANOMALIES.value
+            ),
+            config=SearchResolverConfig(
+                auto_fields=False,
+                use_aggregate_conditions=False,
+            ),
+            sampling_mode="NORMAL",
         )
         return results
     else:
-        event_types = get_event_types(snuba_query, event_types)
         snuba_query_string = get_snuba_query_string(snuba_query, event_types)
         historical_data = dataset.timeseries_query(
             selected_columns=query_columns,

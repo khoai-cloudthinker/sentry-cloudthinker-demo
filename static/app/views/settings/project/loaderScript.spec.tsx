@@ -75,9 +75,9 @@ describe('LoaderScript', function () {
 
     // Loader Script is rendered
     expect(screen.getByText(`Client Key: ${projectKey.name}`)).toBeInTheDocument();
-    const loaderScript = screen.getByRole('textbox', {
+    const loaderScript = screen.getByRole<HTMLInputElement>('textbox', {
       name: 'Loader Script',
-    }) as HTMLInputElement;
+    });
     const loaderScriptValue = loaderScript.value;
     expect(loaderScriptValue).toEqual(expect.stringContaining(projectKeys[0]!.dsn.cdn));
   });
@@ -98,6 +98,8 @@ describe('LoaderScript', function () {
             'http://dev.getsentry.net:8000/api/1/security-report/?sentry_key=188ee45a58094d939428d8585aa6f662',
           unreal: '',
           crons: '',
+          playstation:
+            'http://dev.getsentry.net:8000/api/1/playstation?sentry_key=188ee45a58094d939428d8585aa6f662',
         },
         public: '188ee45a58094d939428d8585aa6f662',
         secret: 'a33bf9aba64c4bbdaf873bb9023b6d2c',
@@ -137,7 +139,7 @@ describe('LoaderScript', function () {
 
     const allLoaderScripts = screen.getAllByRole('textbox', {
       name: 'Loader Script',
-    }) as HTMLInputElement[];
+    });
 
     expect(allLoaderScripts).toHaveLength(2);
   });
@@ -236,6 +238,8 @@ describe('LoaderScript', function () {
             'http://dev.getsentry.net:8000/api/1/security-report/?sentry_key=188ee45a58094d939428d8585aa6f662',
           unreal: '',
           crons: '',
+          playstation:
+            'http://dev.getsentry.net:8000/api/1/playstation?sentry_key=188ee45a58094d939428d8585aa6f662',
         },
         public: '188ee45a58094d939428d8585aa6f662',
         secret: 'a33bf9aba64c4bbdaf873bb9023b6d2c',

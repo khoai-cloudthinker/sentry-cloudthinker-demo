@@ -9,7 +9,7 @@ import {TestRouteContext} from 'sentry/views/routeContext';
 
 describe('useRouter', () => {
   it('returns the current router object', function () {
-    let actualRouter;
+    let actualRouter: any;
     function HomePage() {
       actualRouter = useRouter();
       return null;
@@ -23,9 +23,9 @@ describe('useRouter', () => {
     };
 
     render(
-      <TestRouteContext.Provider value={routeContext}>
+      <TestRouteContext value={routeContext}>
         <HomePage />
-      </TestRouteContext.Provider>
+      </TestRouteContext>
     );
     expect(actualRouter).toEqual(routeContext.router);
   });

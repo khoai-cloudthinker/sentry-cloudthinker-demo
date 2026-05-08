@@ -1,6 +1,5 @@
 import type {ApiQueryKey, UseApiQueryOptions} from 'sentry/utils/queryClient';
 import {keepPreviousData, useApiQuery} from 'sentry/utils/queryClient';
-import type {QueryCount, QueryCounts} from 'sentry/views/issueList/utils';
 
 interface FetchIssueCountsParameters {
   environment: string[];
@@ -12,10 +11,9 @@ interface FetchIssueCountsParameters {
   sort?: string;
   start?: string | null;
   statsPeriod?: string | null;
-  useGroupSnubaDataset?: boolean;
 }
 
-export const makeFetchIssueCounts = ({
+const makeFetchIssueCounts = ({
   orgSlug,
   ...requestParams
 }: FetchIssueCountsParameters): ApiQueryKey => [
@@ -27,9 +25,9 @@ export const makeFetchIssueCounts = ({
 
 export const useFetchIssueCounts = (
   params: FetchIssueCountsParameters,
-  options: Partial<UseApiQueryOptions<Record<string, QueryCount>>> = {}
+  options: Partial<UseApiQueryOptions<Record<string, number>>> = {}
 ) => {
-  return useApiQuery<QueryCounts>(makeFetchIssueCounts(params), {
+  return useApiQuery<Record<string, number>>(makeFetchIssueCounts(params), {
     staleTime: 180000, // 3 minutes
     placeholderData: keepPreviousData,
     ...options,

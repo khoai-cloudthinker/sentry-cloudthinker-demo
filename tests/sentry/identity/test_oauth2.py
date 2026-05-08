@@ -1,5 +1,6 @@
 from collections import namedtuple
 from functools import cached_property
+from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, parse_qsl, urlparse
 
@@ -9,18 +10,17 @@ from requests.exceptions import SSLError
 
 import sentry.identity
 from sentry.identity.oauth2 import OAuth2CallbackView, OAuth2LoginView
-from sentry.identity.pipeline import IdentityProviderPipeline
+from sentry.identity.pipeline import IdentityPipeline
 from sentry.identity.providers.dummy import DummyProvider
 from sentry.integrations.types import EventLifecycleOutcome
+from sentry.shared_integrations.exceptions import ApiUnauthorized
 from sentry.testutils.asserts import assert_failure_metric, assert_slo_metric
-from sentry.testutils.cases import TestCase
 from sentry.testutils.silo import control_silo_test
 
 MockResponse = namedtuple("MockResponse", ["headers", "content"])
 
 
 @control_silo_test
-@patch("sentry.integrations.base.INTEGRATION_PROVIDER_TO_TYPE", return_value={"dummy": "dummy"})
 @patch("sentry.integrations.utils.metrics.EventLifecycle.record_event")
 class OAuth2CallbackViewTest(TestCase):
     def setUp(self):
@@ -42,16 +42,12 @@ class OAuth2CallbackViewTest(TestCase):
         )
 
     @responses.activate
-    def test_exchange_token_success(
-        self,
-        mock_record,
-        mock_integration_const,
-    ):
+    def test_exchange_token_success(self, mock_record):
         responses.add(
             responses.POST, "https://example.org/oauth/token", json={"token": "a-fake-token"}
         )
 
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         code = "auth-code"
         result = self.view.exchange_token(self.request, pipeline, code)
         assert "token" in result
@@ -71,12 +67,12 @@ class OAuth2CallbackViewTest(TestCase):
         assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
 
     @responses.activate
-    def test_exchange_token_success_customer_domains(self, mock_record, mock_integration_const):
+    def test_exchange_token_success_customer_domains(self, mock_record):
         responses.add(
             responses.POST, "https://example.org/oauth/token", json={"token": "a-fake-token"}
         )
         self.request.subdomain = "albertos-apples"
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         code = "auth-code"
         result = self.view.exchange_token(self.request, pipeline, code)
         assert "token" in result
@@ -96,14 +92,14 @@ class OAuth2CallbackViewTest(TestCase):
         assert_slo_metric(mock_record, EventLifecycleOutcome.SUCCESS)
 
     @responses.activate
-    def test_exchange_token_ssl_error(self, mock_record, mock_integration_const):
+    def test_exchange_token_ssl_error(self, mock_record):
         def ssl_error(request):
             raise SSLError("Could not build connection")
 
         responses.add_callback(
             responses.POST, "https://example.org/oauth/token", callback=ssl_error
         )
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         code = "auth-code"
         result = self.view.exchange_token(self.request, pipeline, code)
         assert "token" not in result
@@ -114,14 +110,14 @@ class OAuth2CallbackViewTest(TestCase):
         assert_failure_metric(mock_record, "ssl_error")
 
     @responses.activate
-    def test_connection_error(self, mock_record, mock_integration_const):
+    def test_connection_error(self, mock_record):
         def connection_error(request):
             raise ConnectionError("Name or service not known")
 
         responses.add_callback(
             responses.POST, "https://example.org/oauth/token", callback=connection_error
         )
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         code = "auth-code"
         result = self.view.exchange_token(self.request, pipeline, code)
         assert "token" not in result
@@ -132,9 +128,9 @@ class OAuth2CallbackViewTest(TestCase):
         assert_failure_metric(mock_record, "connection_error")
 
     @responses.activate
-    def test_exchange_token_no_json(self, mock_record, mock_integration_const):
+    def test_exchange_token_no_json(self, mock_record):
         responses.add(responses.POST, "https://example.org/oauth/token", body="")
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         code = "auth-code"
         result = self.view.exchange_token(self.request, pipeline, code)
         assert "token" not in result
@@ -143,6 +139,23 @@ class OAuth2CallbackViewTest(TestCase):
         assert "JSON" in result["error_description"]
 
         assert_failure_metric(mock_record, "json_error")
+
+    @responses.activate
+    def test_api_error(self, mock_record):
+        responses.add(
+            responses.POST,
+            "https://example.org/oauth/token",
+            json={"token": "a-fake-token"},
+            status=401,
+        )
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
+        code = "auth-code"
+        result = self.view.exchange_token(self.request, pipeline, code)
+        assert "token" not in result
+        assert "error" in result
+        assert "401" in result["error"]
+
+        assert_failure_metric(mock_record, ApiUnauthorized('{"token": "a-fake-token"}'))
 
 
 @control_silo_test
@@ -167,7 +180,7 @@ class OAuth2LoginViewTest(TestCase):
         )
 
     def test_simple(self):
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         response = self.view.dispatch(self.request, pipeline)
 
         assert response.status_code == 302
@@ -183,7 +196,7 @@ class OAuth2LoginViewTest(TestCase):
 
     def test_customer_domains(self):
         self.request.subdomain = "albertos-apples"
-        pipeline = IdentityProviderPipeline(request=self.request, provider_key="dummy")
+        pipeline = IdentityPipeline(request=self.request, provider_key="dummy")
         response = self.view.dispatch(self.request, pipeline)
 
         assert response.status_code == 302

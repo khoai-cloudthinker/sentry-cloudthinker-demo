@@ -1,5 +1,4 @@
-import moment from 'moment-timezone';
-
+import type {PageFilters} from 'sentry/types/core';
 import type {Series} from 'sentry/types/echarts';
 import {encodeSort, type EventsMetaType} from 'sentry/utils/discover/eventView';
 import {
@@ -11,27 +10,19 @@ import type {MutableSearch} from 'sentry/utils/tokenizeSearch';
 import {useLocation} from 'sentry/utils/useLocation';
 import useOrganization from 'sentry/utils/useOrganization';
 import usePageFilters from 'sentry/utils/usePageFilters';
+import type {SamplingMode} from 'sentry/views/explore/hooks/useProgressiveQuery';
 import {getSeriesEventView} from 'sentry/views/insights/common/queries/getSeriesEventView';
+import {DEFAULT_SAMPLING_MODE} from 'sentry/views/insights/common/queries/useDiscover';
 import {
   getRetryDelay,
   shouldRetryHandler,
 } from 'sentry/views/insights/common/utils/retryHandlers';
-import type {
-  MetricsProperty,
-  SpanFunctions,
-  SpanIndexedField,
-  SpanMetricsProperty,
-} from 'sentry/views/insights/types';
+import type {SpanProperty} from 'sentry/views/insights/types';
 
-import {DATE_FORMAT} from './useSpansQuery';
+import {convertDiscoverTimeseriesResponse} from './convertDiscoverTimeseriesResponse';
 
-export interface MetricTimeseriesRow {
-  [key: string]: number;
-  interval: number;
-}
-
-type DiscoverSeries = Series & {
-  meta?: EventsMetaType;
+export type DiscoverSeries = Series & {
+  meta: EventsMetaType;
 };
 
 interface UseMetricsSeriesOptions<Fields> {
@@ -39,56 +30,47 @@ interface UseMetricsSeriesOptions<Fields> {
   interval?: string;
   overriddenRoute?: string;
   referrer?: string;
-  search?: MutableSearch;
+  samplingMode?: SamplingMode;
+  search?: MutableSearch | string;
+  // TODO: Remove string type and always require MutableSearch
+  transformAliasToInputFormat?: boolean;
   yAxis?: Fields;
 }
 
-export const useSpanMetricsSeries = <Fields extends SpanMetricsProperty[]>(
-  options: UseMetricsSeriesOptions<Fields> = {},
-  referrer: string
-) => {
-  return useDiscoverSeries<Fields>(options, DiscoverDatasets.SPANS_METRICS, referrer);
-};
-
-export const useMetricsSeries = <Fields extends MetricsProperty[]>(
-  options: UseMetricsSeriesOptions<Fields> = {},
-  referrer: string
-) => {
-  return useDiscoverSeries<Fields>(options, DiscoverDatasets.METRICS, referrer);
-};
-
-/**
- * TODO: Remove string type, added to fix types for 'count()'
- */
-export const useSpanIndexedSeries = <
-  Fields extends SpanIndexedField[] | SpanFunctions[] | string[],
->(
+export const useSpanSeries = <Fields extends SpanProperty[]>(
   options: UseMetricsSeriesOptions<Fields> = {},
   referrer: string,
-  dataset?: DiscoverDatasets
+  pageFilters?: PageFilters
 ) => {
   return useDiscoverSeries<Fields>(
     options,
-    dataset ?? DiscoverDatasets.SPANS_INDEXED,
-    referrer
+    DiscoverDatasets.SPANS_EAP_RPC,
+    referrer,
+    pageFilters
   );
 };
 
 const useDiscoverSeries = <T extends string[]>(
   options: UseMetricsSeriesOptions<T> = {},
   dataset: DiscoverDatasets,
-  referrer: string
+  referrer: string,
+  pageFilters?: PageFilters
 ) => {
-  const {search = undefined, yAxis = [], interval = undefined} = options;
+  const {
+    search = undefined,
+    yAxis = [],
+    interval = undefined,
+    samplingMode = DEFAULT_SAMPLING_MODE,
+  } = options;
 
-  const pageFilters = usePageFilters();
+  const defaultPageFilters = usePageFilters();
   const location = useLocation();
   const organization = useOrganization();
 
   const eventView = getSeriesEventView(
     search,
     undefined,
-    pageFilters.selection,
+    pageFilters || defaultPageFilters.selection,
     yAxis,
     undefined,
     dataset
@@ -117,9 +99,11 @@ const useDiscoverSeries = <T extends string[]>(
       partial: 1,
       orderby: eventView.sorts?.[0] ? encodeSort(eventView.sorts?.[0]) : undefined,
       interval: eventView.interval,
+      transformAliasToInputFormat: options.transformAliasToInputFormat ? '1' : '0',
+      sampling: samplingMode,
     }),
     options: {
-      enabled: options.enabled && pageFilters.isReady,
+      enabled: options.enabled && defaultPageFilters.isReady,
       refetchOnWindowFocus: false,
       retry: shouldRetryHandler,
       retryDelay: getRetryDelay,
@@ -131,6 +115,7 @@ const useDiscoverSeries = <T extends string[]>(
   const parsedData: Record<string, DiscoverSeries> = {};
 
   yAxis.forEach(seriesName => {
+    // @ts-expect-error TS(7053): Element implicitly has an 'any' type because expre... Remove this comment to see the full error message
     const dataSeries = result.data?.[seriesName] ?? result?.data ?? {};
     const convertedSeries: DiscoverSeries = {
       seriesName,
@@ -143,12 +128,3 @@ const useDiscoverSeries = <T extends string[]>(
 
   return {...result, data: parsedData as Record<T[number], DiscoverSeries>};
 };
-
-function convertDiscoverTimeseriesResponse(data: any[]): DiscoverSeries['data'] {
-  return data.map(([timestamp, [{count: value}]]) => {
-    return {
-      name: moment(parseInt(timestamp, 10) * 1000).format(DATE_FORMAT),
-      value,
-    };
-  });
-}

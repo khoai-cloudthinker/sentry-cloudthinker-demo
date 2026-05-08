@@ -1,4 +1,5 @@
 from sentry.models.organizationonboardingtask import (
+    OnboardingTask,
     OnboardingTaskStatus,
     OrganizationOnboardingTask,
 )
@@ -17,7 +18,7 @@ class SkipOnboardingTaskTest(APITestCase):
         """
         Test if the tasks marked as skippable in the new quick start are skipped
         """
-        skippable_tasks = OrganizationOnboardingTask.NEW_SKIPPABLE_TASKS
+        skippable_tasks = OrganizationOnboardingTask.SKIPPABLE_TASKS
 
         def get_skipped_tasks():
             return set(
@@ -34,7 +35,7 @@ class SkipOnboardingTaskTest(APITestCase):
             # Mark the task as skipped via API call
             self.get_success_response(
                 self.organization.slug,
-                task=OrganizationOnboardingTask.TASK_KEY_MAP.get(task_id),
+                task=OrganizationOnboardingTask.TASK_KEY_MAP.get(OnboardingTask(task_id)),
                 status="skipped",
             )
 

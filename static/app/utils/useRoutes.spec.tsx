@@ -9,7 +9,7 @@ import {TestRouteContext} from 'sentry/views/routeContext';
 
 describe('useRoutes', () => {
   it('returns the current routes object', function () {
-    let routes;
+    let routes: any;
     function HomePage() {
       routes = useRoutes();
       return null;
@@ -28,9 +28,9 @@ describe('useRoutes', () => {
     };
 
     render(
-      <TestRouteContext.Provider value={routeContext}>
+      <TestRouteContext value={routeContext}>
         <HomePage />
-      </TestRouteContext.Provider>
+      </TestRouteContext>
     );
     expect(routes).toHaveLength(1);
     expect(routes[0]).toEqual({path: '/', component: HomePage});

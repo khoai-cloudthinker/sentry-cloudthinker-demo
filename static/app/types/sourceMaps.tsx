@@ -1,6 +1,7 @@
 export type DebugIdBundleAssociation = {
   dist: string[] | string | null;
   release: string;
+  exists?: boolean;
 };
 
 export type DebugIdBundle = {
@@ -17,12 +18,12 @@ export type DebugIdBundleArtifact = {
   date: string;
   dateModified: string;
   fileCount: number;
-  files: {
+  files: Array<{
     debugId: string;
     filePath: string;
     fileSize: number;
     fileType: number;
     id: string;
     sourcemap: string | null;
-  }[];
+  }>;
 };

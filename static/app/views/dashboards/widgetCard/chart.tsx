@@ -11,6 +11,7 @@ import omit from 'lodash/omit';
 import {AreaChart} from 'sentry/components/charts/areaChart';
 import {BarChart} from 'sentry/components/charts/barChart';
 import ChartZoom from 'sentry/components/charts/chartZoom';
+import {getFormatter} from 'sentry/components/charts/components/tooltip';
 import ErrorPanel from 'sentry/components/charts/errorPanel';
 import {LineChart} from 'sentry/components/charts/lineChart';
 import ReleaseSeries from 'sentry/components/charts/releaseSeries';
@@ -22,6 +23,7 @@ import LoadingIndicator from 'sentry/components/loadingIndicator';
 import type {PlaceholderProps} from 'sentry/components/placeholder';
 import Placeholder from 'sentry/components/placeholder';
 import {IconWarning} from 'sentry/icons';
+import {t} from 'sentry/locale';
 import {space} from 'sentry/styles/space';
 import type {PageFilters} from 'sentry/types/core';
 import type {
@@ -37,30 +39,38 @@ import {
   getDurationUnit,
   tooltipFormatter,
 } from 'sentry/utils/discover/charts';
-import type {EventsMetaType} from 'sentry/utils/discover/eventView';
-import type {AggregationOutputType} from 'sentry/utils/discover/fields';
+import type {EventsMetaType, MetaType} from 'sentry/utils/discover/eventView';
+import type {RenderFunctionBaggage} from 'sentry/utils/discover/fieldRenderers';
+import type {AggregationOutputType, DataUnit, Sort} from 'sentry/utils/discover/fields';
 import {
   aggregateOutputType,
   getAggregateArg,
   getEquation,
   getMeasurementSlug,
+  isAggregateField,
   isEquation,
   maybeEquationAlias,
   stripDerivedMetricsPrefix,
   stripEquationPrefix,
 } from 'sentry/utils/discover/fields';
 import getDynamicText from 'sentry/utils/getDynamicText';
+import {decodeSorts} from 'sentry/utils/queryString';
+import {getDatasetConfig} from 'sentry/views/dashboards/datasetConfig/base';
+import type {Widget} from 'sentry/views/dashboards/types';
+import {DisplayType, WidgetType} from 'sentry/views/dashboards/types';
 import {eventViewFromWidget} from 'sentry/views/dashboards/utils';
-import ConfidenceWarning from 'sentry/views/dashboards/widgetCard/confidenceWarning';
-import {getBucketSize} from 'sentry/views/dashboards/widgetCard/utils';
+import {getBucketSize} from 'sentry/views/dashboards/utils/getBucketSize';
 import WidgetLegendNameEncoderDecoder from 'sentry/views/dashboards/widgetLegendNameEncoderDecoder';
-
-import {getFormatter} from '../../../components/charts/components/tooltip';
-import {getDatasetConfig} from '../datasetConfig/base';
-import type {Widget} from '../types';
-import {DisplayType} from '../types';
-import type WidgetLegendSelectionState from '../widgetLegendSelectionState';
-import {BigNumberWidgetVisualization} from '../widgets/bigNumberWidget/bigNumberWidgetVisualization';
+import type WidgetLegendSelectionState from 'sentry/views/dashboards/widgetLegendSelectionState';
+import {BigNumberWidgetVisualization} from 'sentry/views/dashboards/widgets/bigNumberWidget/bigNumberWidgetVisualization';
+import type {TabularColumn} from 'sentry/views/dashboards/widgets/common/types';
+import {TableWidgetVisualization} from 'sentry/views/dashboards/widgets/tableWidget/tableWidgetVisualization';
+import {
+  convertTableDataToTabularData,
+  decodeColumnAliases,
+} from 'sentry/views/dashboards/widgets/tableWidget/utils';
+import {decodeColumnOrder} from 'sentry/views/discover/utils';
+import {ConfidenceFooter} from 'sentry/views/explore/spans/charts/confidenceFooter';
 
 import type {GenericWidgetQueriesChildrenProps} from './genericWidgetQueries';
 
@@ -84,18 +94,25 @@ type WidgetCardChartProps = Pick<
   widgetLegendState: WidgetLegendSelectionState;
   chartGroup?: string;
   confidence?: Confidence;
+  disableZoom?: boolean;
   expandNumbers?: boolean;
   isMobile?: boolean;
+  isSampled?: boolean | null;
   legendOptions?: LegendComponentOption;
+  minTableColumnWidth?: number;
   noPadding?: boolean;
   onLegendSelectChanged?: EChartEventHandler<{
     name: string;
     selected: Record<string, boolean>;
     type: 'legendselectchanged';
   }>;
+  onWidgetTableResizeColumn?: (columns: TabularColumn[]) => void;
+  onWidgetTableSort?: (sort: Sort) => void;
   onZoom?: EChartDataZoomHandler;
+  sampleCount?: number;
   shouldResize?: boolean;
   showConfidenceWarning?: boolean;
+  showLoadingText?: boolean;
   timeseriesResultsTypes?: Record<string, AggregationOutputType>;
   windowWidth?: number;
 };
@@ -131,66 +148,115 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
     return !isEqual(currentProps, nextProps);
   }
 
-  tableResultComponent({
-    loading,
-    errorMessage,
-    tableResults,
-  }: TableResultProps): React.ReactNode {
-    const {location, widget, selection} = this.props;
-    if (errorMessage) {
-      return (
-        <StyledErrorPanel>
-          <IconWarning color="gray500" size="lg" />
-        </StyledErrorPanel>
-      );
-    }
-
-    if (typeof tableResults === 'undefined') {
+  tableResultComponent({loading, tableResults}: TableResultProps): React.ReactNode {
+    const {
+      widget,
+      selection,
+      minTableColumnWidth,
+      location,
+      organization,
+      theme,
+      onWidgetTableSort,
+      onWidgetTableResizeColumn,
+    } = this.props;
+    if (loading || !tableResults?.[0]) {
       // Align height to other charts.
       return <LoadingPlaceholder />;
     }
 
     const datasetConfig = getDatasetConfig(widget.widgetType);
 
+    const getCustomFieldRenderer = (
+      field: string,
+      meta: MetaType,
+      org?: Organization
+    ) => {
+      return datasetConfig.getCustomFieldRenderer?.(field, meta, widget, org) || null;
+    };
+
     return tableResults.map((result, i) => {
       const fields = widget.queries[i]?.fields?.map(stripDerivedMetricsPrefix) ?? [];
       const fieldAliases = widget.queries[i]?.fieldAliases ?? [];
+      const fieldHeaderMap = datasetConfig.getFieldHeaderMap?.() ?? {};
       const eventView = eventViewFromWidget(widget.title, widget.queries[0]!, selection);
+      const columns = decodeColumnOrder(
+        fields.map(field => ({
+          field,
+        })),
+        tableResults[i]?.meta
+      ).map((column, index) => ({
+        key: column.key,
+        width: widget.tableWidths?.[index] ?? minTableColumnWidth ?? column.width,
+        type: column.type === 'never' ? null : column.type,
+        sortable:
+          widget.widgetType === WidgetType.RELEASE ? isAggregateField(column.key) : true,
+      }));
+      const aliases = decodeColumnAliases(columns, fieldAliases, fieldHeaderMap);
+      const tableData = convertTableDataToTabularData(tableResults?.[i]);
+      const sort = decodeSorts(widget.queries[0]?.orderby)?.[0];
 
       return (
         <TableWrapper key={`table:${result.title}`}>
-          <StyledSimpleTableChart
-            eventView={eventView}
-            fieldAliases={fieldAliases}
-            location={location}
-            fields={fields}
-            title={tableResults.length > 1 ? result.title : ''}
-            loading={loading}
-            loader={<LoadingPlaceholder />}
-            metadata={result.meta}
-            data={result.data}
-            stickyHeaders
-            fieldHeaderMap={datasetConfig.getFieldHeaderMap?.(widget.queries[i])}
-            getCustomFieldRenderer={datasetConfig.getCustomFieldRenderer}
-          />
+          {organization.features.includes('dashboards-use-widget-table-visualization') ? (
+            <TableWidgetVisualization
+              columns={columns}
+              tableData={tableData}
+              frameless
+              scrollable
+              fit="max-content"
+              aliases={aliases}
+              onChangeSort={onWidgetTableSort}
+              sort={sort}
+              getRenderer={(field, _dataRow, meta) => {
+                const customRenderer = datasetConfig.getCustomFieldRenderer?.(
+                  field,
+                  meta as MetaType,
+                  widget,
+                  organization
+                )!;
+
+                return customRenderer;
+              }}
+              makeBaggage={(field, _dataRow, meta) => {
+                const unit = meta.units?.[field] as string | undefined;
+
+                return {
+                  location,
+                  organization,
+                  theme,
+                  unit,
+                  eventView,
+                } satisfies RenderFunctionBaggage;
+              }}
+              onResizeColumn={onWidgetTableResizeColumn}
+            />
+          ) : (
+            <StyledSimpleTableChart
+              eventView={eventView}
+              fieldAliases={fieldAliases}
+              location={location}
+              fields={fields}
+              title={tableResults.length > 1 ? result.title : ''}
+              // Bypass the loading state for span widgets because this renders the loading placeholder
+              // and we want to show the underlying data during preflight instead
+              loading={widget.widgetType === WidgetType.SPANS ? false : loading}
+              loader={<LoadingPlaceholder />}
+              metadata={result.meta}
+              data={result.data}
+              stickyHeaders
+              fieldHeaderMap={datasetConfig.getFieldHeaderMap?.(widget.queries[i])}
+              getCustomFieldRenderer={getCustomFieldRenderer}
+              minColumnWidth={
+                minTableColumnWidth ? minTableColumnWidth.toString() + 'px' : undefined
+              }
+            />
+          )}
         </TableWrapper>
       );
     });
   }
 
-  bigNumberComponent({
-    loading,
-    errorMessage,
-    tableResults,
-  }: TableResultProps): React.ReactNode {
-    if (errorMessage) {
-      return (
-        <StyledErrorPanel>
-          <IconWarning color="gray500" size="lg" />
-        </StyledErrorPanel>
-      );
-    }
-
+  bigNumberComponent({loading, tableResults}: TableResultProps): React.ReactNode {
     if (typeof tableResults === 'undefined' || loading) {
       return <BigNumber>{'\u2014'}</BigNumber>;
     }
@@ -233,7 +299,8 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
           key={i}
           field={field}
           value={value}
-          meta={meta}
+          type={meta.fields?.[field] ?? null}
+          unit={(meta.units?.[field] as DataUnit) ?? null}
           thresholds={widget.thresholds ?? undefined}
           preferredPolarity="-"
         />
@@ -258,9 +325,9 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
     }
   };
 
-  chartComponent(chartProps): React.ReactNode {
+  chartComponent(chartProps: any): React.ReactNode {
     const {widget} = this.props;
-    const stacked = widget.queries[0]!?.columns.length > 0;
+    const stacked = widget.queries[0]?.columns.length! > 0;
 
     switch (widget.displayType) {
       case 'bar':
@@ -289,30 +356,11 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
       shouldResize,
       confidence,
       showConfidenceWarning,
+      sampleCount,
+      isSampled,
+      disableZoom,
+      showLoadingText,
     } = this.props;
-
-    if (widget.displayType === 'table') {
-      return getDynamicText({
-        value: (
-          <TransitionChart loading={loading} reloading={loading}>
-            <LoadingScreen loading={loading} />
-            {this.tableResultComponent({tableResults, loading, errorMessage})}
-          </TransitionChart>
-        ),
-        fixed: <Placeholder height="200px" testId="skeleton-ui" />,
-      });
-    }
-
-    if (widget.displayType === 'big_number') {
-      return (
-        <TransitionChart loading={loading} reloading={loading}>
-          <LoadingScreen loading={loading} />
-          <BigNumberResizeWrapper>
-            {this.bigNumberComponent({tableResults, loading, errorMessage})}
-          </BigNumberResizeWrapper>
-        </TransitionChart>
-      );
-    }
 
     if (errorMessage) {
       return (
@@ -322,9 +370,65 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
       );
     }
 
+    if (widget.displayType === 'table') {
+      return getDynamicText({
+        value: (
+          <TransitionChart loading={loading} reloading={loading}>
+            <LoadingScreen loading={loading} showLoadingText={showLoadingText} />
+            {this.tableResultComponent({tableResults, loading})}
+          </TransitionChart>
+        ),
+        fixed: <Placeholder height="200px" testId="skeleton-ui" />,
+      });
+    }
+
+    if (widget.displayType === 'big_number') {
+      return (
+        <TransitionChart loading={loading} reloading={loading}>
+          <LoadingScreen loading={loading} showLoadingText={showLoadingText} />
+          <BigNumberResizeWrapper noPadding={noPadding}>
+            {this.bigNumberComponent({tableResults, loading})}
+          </BigNumberResizeWrapper>
+        </TransitionChart>
+      );
+    }
     const {location, selection, onLegendSelectChanged, widgetLegendState} = this.props;
     const {start, end, period, utc} = selection.datetime;
     const {projects, environments} = selection;
+
+    const otherRegex = new RegExp(`(?:.* : ${OTHER}$)|^${OTHER}$`);
+    const shouldColorOther = timeseriesResults?.some(({seriesName}) =>
+      seriesName?.match(otherRegex)
+    );
+    const colors = timeseriesResults
+      ? (theme.chart
+          .getColorPalette(timeseriesResults.length - (shouldColorOther ? 2 : 1))
+          .slice() as string[])
+      : [];
+    // TODO(wmak): Need to change this when updating dashboards to support variable topEvents
+    if (shouldColorOther) {
+      colors[colors.length] = theme.chartOther;
+    }
+
+    // Create a list of series based on the order of the fields,
+    const series = timeseriesResults
+      ? timeseriesResults
+          .map((values, i: number) => {
+            let seriesName = '';
+            if (values.seriesName !== undefined) {
+              seriesName = isEquation(values.seriesName)
+                ? getEquation(values.seriesName)
+                : values.seriesName;
+            }
+            return {
+              ...values,
+              seriesName,
+              fieldName: seriesName,
+              color: colors[i],
+            };
+          })
+          .filter(Boolean) // NOTE: `timeseriesResults` is a sparse array! We have to filter out the empty slots after the colors are assigned, since the colors are assigned based on sparse array index
+      : [];
 
     const legend = {
       left: 0,
@@ -396,7 +500,7 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
         axisPointer: {
           type: 'cross',
         },
-        formatter: (params, asyncTicket) => {
+        formatter: (params: any, asyncTicket: any) => {
           const {chartGroup} = this.props;
           const isInGroup =
             chartGroup && chartGroup === this.chartRef?.getEchartsInstance().group;
@@ -461,53 +565,26 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
       },
     };
 
+    const ref = this.props.chartGroup ? this.handleRef : undefined;
+
+    // Excluding Other uses a slightly altered regex to match the Other series name
+    // because the series names are formatted with widget IDs to avoid conflicts
+    // when deactivating them across widgets
+    const topEventsCountExcludingOther =
+      timeseriesResults?.length && widget.queries[0]?.columns.length
+        ? Math.floor(timeseriesResults.length / widget.queries[0]?.aggregates.length) -
+          (timeseriesResults?.some(
+            ({seriesName}) =>
+              shouldColorOther ||
+              seriesName?.match(new RegExp(`(?:.* : ${OTHER};)|^${OTHER};`))
+          )
+            ? 1
+            : 0)
+        : undefined;
     return (
-      <ChartZoom period={period} start={start} end={end} utc={utc}>
+      <ChartZoom period={period} start={start} end={end} utc={utc} disabled={disableZoom}>
         {zoomRenderProps => {
-          if (errorMessage) {
-            return (
-              <StyledErrorPanel>
-                <IconWarning color="gray500" size="lg" />
-              </StyledErrorPanel>
-            );
-          }
-
-          const otherRegex = new RegExp(`(?:.* : ${OTHER}$)|^${OTHER}$`);
-          const shouldColorOther = timeseriesResults?.some(({seriesName}) =>
-            seriesName?.match(otherRegex)
-          );
-          const colors = timeseriesResults
-            ? (theme.charts
-                .getColorPalette(timeseriesResults.length - (shouldColorOther ? 3 : 2))
-                ?.slice() as string[])
-            : [];
-          // TODO(wmak): Need to change this when updating dashboards to support variable topEvents
-          if (shouldColorOther) {
-            colors[colors.length] = theme.chartOther;
-          }
-
-          // Create a list of series based on the order of the fields,
-          const series = timeseriesResults
-            ? timeseriesResults
-                .map((values, i: number) => {
-                  let seriesName = '';
-                  if (values.seriesName !== undefined) {
-                    seriesName = isEquation(values.seriesName)
-                      ? getEquation(values.seriesName)
-                      : values.seriesName;
-                  }
-                  return {
-                    ...values,
-                    seriesName,
-                    color: colors[i],
-                  };
-                })
-                .filter(Boolean) // NOTE: `timeseriesResults` is a sparse array! We have to filter out the empty slots after the colors are assigned, since the colors are assigned based on sparse array index
-            : [];
-
-          const forwardedRef = this.props.chartGroup ? this.handleRef : undefined;
-
-          return widgetLegendState.widgetRequiresLegendUnselection(widget) ? (
+          return (
             <ReleaseSeries
               end={end}
               start={start}
@@ -515,6 +592,7 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
               environments={environments}
               projects={projects}
               memoized
+              enabled={widgetLegendState.widgetRequiresLegendUnselection(widget)}
             >
               {({releaseSeries}) => {
                 // make series name into seriesName:widgetId form for individual widget legend control
@@ -525,9 +603,10 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
                     widget,
                     releaseSeries
                   );
+
                 return (
                   <TransitionChart loading={loading} reloading={loading}>
-                    <LoadingScreen loading={loading} />
+                    <LoadingScreen loading={loading} showLoadingText={showLoadingText} />
                     <ChartWrapper
                       autoHeightResize={shouldResize ?? true}
                       noPadding={noPadding}
@@ -540,18 +619,26 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
                             // Override default datazoom behaviour for updating Global Selection Header
                             ...(onZoom ? {onDataZoom: onZoom} : {}),
                             legend,
-                            series: [...series, ...(modifiedReleaseSeriesResults ?? [])],
+                            series: [
+                              ...series,
+                              // only add release series if there is series data
+                              ...(series?.length > 0
+                                ? (modifiedReleaseSeriesResults ?? [])
+                                : []),
+                            ],
                             onLegendSelectChanged,
-                            forwardedRef,
+                            ref,
                           }),
                           fixed: <Placeholder height="200px" testId="skeleton-ui" />,
                         })}
                       </RenderedChartContainer>
 
                       {showConfidenceWarning && confidence && (
-                        <ConfidenceWarning
-                          query={widget.queries[0]?.conditions ?? ''}
+                        <ConfidenceFooter
                           confidence={confidence}
+                          sampleCount={sampleCount}
+                          topEvents={topEventsCountExcludingOther}
+                          isSampled={isSampled}
                         />
                       )}
                     </ChartWrapper>
@@ -559,33 +646,6 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
                 );
               }}
             </ReleaseSeries>
-          ) : (
-            <TransitionChart loading={loading} reloading={loading}>
-              <LoadingScreen loading={loading} />
-              <ChartWrapper autoHeightResize={shouldResize ?? true} noPadding={noPadding}>
-                <RenderedChartContainer>
-                  {getDynamicText({
-                    value: this.chartComponent({
-                      ...zoomRenderProps,
-                      ...chartOptions,
-                      // Override default datazoom behaviour for updating Global Selection Header
-                      ...(onZoom ? {onDataZoom: onZoom} : {}),
-                      legend,
-                      series,
-                      onLegendSelectChanged,
-                      forwardedRef,
-                    }),
-                    fixed: <Placeholder height="200px" testId="skeleton-ui" />,
-                  })}
-                </RenderedChartContainer>
-                {showConfidenceWarning && confidence && (
-                  <ConfidenceWarning
-                    query={widget.queries[0]?.conditions ?? ''}
-                    confidence={confidence}
-                  />
-                )}
-              </ChartWrapper>
-            </TransitionChart>
           );
         }}
       </ChartZoom>
@@ -595,21 +655,34 @@ class WidgetCardChart extends Component<WidgetCardChartProps> {
 
 export default withTheme(WidgetCardChart);
 
-const StyledTransparentLoadingMask = styled(props => (
+const StyledTransparentLoadingMask = styled((props: any) => (
   <TransparentLoadingMask {...props} maskBackgroundColor="transparent" />
 ))`
   display: flex;
+  flex-direction: column;
+  gap: ${space(2)};
   justify-content: center;
   align-items: center;
+  pointer-events: none;
 `;
 
-function LoadingScreen({loading}: {loading: boolean}) {
+function LoadingScreen({
+  loading,
+  showLoadingText,
+}: {
+  loading: boolean;
+  showLoadingText?: boolean;
+}) {
   if (!loading) {
     return null;
   }
+
   return (
     <StyledTransparentLoadingMask visible={loading}>
       <LoadingIndicator mini />
+      {showLoadingText && (
+        <p id="loading-text">{t('Turning data into pixels - almost ready')}</p>
+      )}
     </StyledTransparentLoadingMask>
   );
 }
@@ -620,10 +693,12 @@ const LoadingPlaceholder = styled(({className}: PlaceholderProps) => (
   background-color: ${p => p.theme.surface300};
 `;
 
-const BigNumberResizeWrapper = styled('div')`
+const BigNumberResizeWrapper = styled('div')<{noPadding?: boolean}>`
   flex-grow: 1;
   overflow: hidden;
   position: relative;
+  padding: ${p =>
+    p.noPadding ? `0` : `0${space(1)} ${space(3)} ${space(3)} ${space(3)}`};
 `;
 
 const BigNumber = styled('div')`
@@ -634,7 +709,6 @@ const BigNumber = styled('div')`
   min-height: 0;
   font-size: 32px;
   color: ${p => p.theme.headingColor};
-  padding: ${space(1)} ${space(3)} ${space(3)} ${space(3)};
 
   * {
     text-align: left !important;

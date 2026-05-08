@@ -44,19 +44,21 @@ def get_user_tag(projects: Sequence[Project], key: str, value: str) -> str:
 
 
 def parse_status_value(status: str | int) -> int:
-    if status in STATUS_QUERY_CHOICES:
-        return int(STATUS_QUERY_CHOICES[status])
-    if status in STATUS_QUERY_CHOICES.values():
-        return int(status)
-    raise ValueError("Invalid status value")
+    if isinstance(status, str) and status in STATUS_QUERY_CHOICES:
+        return STATUS_QUERY_CHOICES[status]
+    elif isinstance(status, int) and status in STATUS_QUERY_CHOICES.values():
+        return status
+    else:
+        raise ValueError(f"Invalid status value: {status!r}")
 
 
 def parse_substatus_value(substatus: str | int) -> int:
-    if substatus in SUBSTATUS_UPDATE_CHOICES:
-        return int(SUBSTATUS_UPDATE_CHOICES[substatus])
-    if substatus in SUBSTATUS_UPDATE_CHOICES.values():
-        return int(substatus)
-    raise ValueError("Invalid substatus value")
+    if isinstance(substatus, str) and substatus in SUBSTATUS_UPDATE_CHOICES:
+        return SUBSTATUS_UPDATE_CHOICES[substatus]
+    elif isinstance(substatus, int) and substatus in SUBSTATUS_UPDATE_CHOICES.values():
+        return substatus
+    else:
+        raise ValueError(f"Invalid substatus value: {substatus!r}")
 
 
 def parse_duration(value: str, interval: str) -> float:
@@ -321,7 +323,7 @@ def get_teams_for_users(projects: Sequence[Project], users: Sequence[User]) -> l
 
 
 def parse_actor_value(
-    projects: Sequence[Project], value: str, user: RpcUser | User
+    projects: Sequence[Project], value: str, user: User | RpcUser | AnonymousUser
 ) -> RpcUser | Team:
     if value.startswith("#"):
         return parse_team_value(projects, value)
@@ -329,25 +331,31 @@ def parse_actor_value(
 
 
 def parse_actor_or_none_value(
-    projects: Sequence[Project], value: str, user: User
+    projects: Sequence[Project], value: str, user: User | RpcUser | AnonymousUser
 ) -> RpcUser | Team | None:
     if value == "none":
         return None
     return parse_actor_value(projects, value, user)
 
 
-def parse_user_value(value: str, user: User | RpcUser) -> RpcUser:
+# XXX(dcramer): hacky way to avoid showing any results when
+# an invalid user is entered
+_HACKY_INVALID_USER = RpcUser(id=0)
+
+
+def parse_user_value(value: str, user: User | RpcUser | AnonymousUser) -> RpcUser:
     if value == "me":
         if isinstance(user, User):
             return serialize_rpc_user(user)
-        return user
+        elif isinstance(user, RpcUser):
+            return user
+        else:
+            return _HACKY_INVALID_USER
 
     try:
         return user_service.get_by_username(username=value)[0]
     except IndexError:
-        # XXX(dcramer): hacky way to avoid showing any results when
-        # an invalid user is entered
-        return RpcUser(id=0)
+        return _HACKY_INVALID_USER
 
 
 class LatestReleaseOrders(Enum):
@@ -360,7 +368,7 @@ def get_latest_release(
     environments: Sequence[Environment] | None,
     organization_id: int | None = None,
     adopted=False,
-) -> Sequence[str]:
+) -> list[str]:
     if organization_id is None:
         project = projects[0]
         if isinstance(project, Project):
@@ -369,7 +377,7 @@ def get_latest_release(
             return []
 
     # Convert projects to ids so that we can work with them more easily
-    project_ids = [getattr(project, "id", project) for project in projects]
+    project_ids = [project.id if isinstance(project, Project) else project for project in projects]
 
     semver_project_ids = []
     date_project_ids = []
@@ -402,7 +410,7 @@ def get_latest_release(
     if not versions:
         raise Release.DoesNotExist()
 
-    return list(sorted(versions))
+    return sorted(versions)
 
 
 def _get_release_query_type_sql(query_type: LatestReleaseOrders, last: bool) -> tuple[str, str]:
@@ -427,44 +435,57 @@ def _run_latest_release_query(
     if not project_ids:
         return []
 
-    env_join = ""
-    env_where = ""
+    extra_join_conditions = ""
     extra_conditions = ""
     if environments:
-        env_join = "INNER JOIN sentry_releaseprojectenvironment srpe on srpe.release_id = sr.id"
-        env_where = "AND srpe.environment_id in %s"
-        adopted_table_alias = "srpe"
+        extra_join_conditions = "AND jt.environment_id IN %s"
+        join_table = "sentry_releaseprojectenvironment"
     else:
-        adopted_table_alias = "srp"
+        join_table = "sentry_release_project"
 
     if adopted:
-        extra_conditions += f" AND {adopted_table_alias}.adopted IS NOT NULL AND {adopted_table_alias}.unadopted IS NULL "
+        extra_conditions += " AND jt.adopted IS NOT NULL AND jt.unadopted IS NULL "
 
     rank_order_by, query_type_conditions = _get_release_query_type_sql(query_type, True)
     extra_conditions += query_type_conditions
 
+    # XXX: This query can be very inefficient for projects with a large (100k+)
+    # number of releases. To work around this, we only check 1000 releases
+    # ordered by highest release id, which is generally correlated with
+    # most recent releases for a project. This isn't guaranteed to be correct,
+    # since `date_released` could end up out of order, or we might be using semver.
+    # However, this should be close enough the majority of the time. If a project has
+    # > 400 newer releases that were more recently associated with the "true" most recent
+    # release then likely something is off.
+    # We might be able to remove this kind of hackery once we add retention to the release
+    # and related tables.
     query = f"""
         SELECT DISTINCT version
         FROM (
             SELECT sr.version, rank() OVER (
-                PARTITION BY srp.project_id
+                PARTITION BY jt.project_id
                 ORDER BY {rank_order_by}
             ) AS rank
             FROM "sentry_release" sr
-            INNER JOIN "sentry_release_project" srp ON sr.id = srp.release_id
-            {env_join}
+            INNER JOIN (
+                SELECT release_id, project_id, adopted, unadopted
+                FROM {join_table} jt
+                WHERE jt.project_id IN %s
+                {extra_join_conditions}
+                ORDER BY release_id desc
+                LIMIT 1000
+            ) jt on sr.id = jt.release_id
             WHERE sr.organization_id = %s
             AND sr.status = {ReleaseStatus.OPEN}
-            AND srp.project_id IN %s
             {extra_conditions}
-            {env_where}
         ) sr
         WHERE rank = 1
     """
     cursor = connections[router.db_for_read(Release, replica=True)].cursor()
-    query_args = [organization_id, tuple(project_ids)]
+    query_args: list[int | tuple[int, ...]] = [tuple(project_ids)]
     if environments:
         query_args.append(tuple(e.id for e in environments))
+    query_args.append(organization_id)
     cursor.execute(query, query_args)
     return [row[0] for row in cursor.fetchall()]
 
@@ -707,7 +728,7 @@ def split_query_into_tokens(query: str) -> Sequence[str]:
 def parse_query(
     projects: Sequence[Project],
     query: str,
-    user: User | AnonymousUser,
+    user: User | RpcUser | AnonymousUser,
     environments: Sequence[Environment],
 ) -> dict[str, Any]:
     """| Parses the query string and returns a dict of structured query term values:

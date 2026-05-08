@@ -6,7 +6,7 @@ import normalizeUrl from 'sentry/utils/url/normalizeUrl';
 
 describe('normalizeUrl', function () {
   let configState: Config;
-  let result;
+  let result: any;
 
   beforeEach(function () {
     configState = ConfigStore.getState();
@@ -68,6 +68,11 @@ describe('normalizeUrl', function () {
       ['/settings/account/', '/settings/account/'],
       ['/settings/account/security/', '/settings/account/security/'],
       ['/settings/account/details/', '/settings/account/details/'],
+
+      // Stats views should stay the same
+      ['/settings/stats/', '/settings/stats/'],
+      ['/settings/stats/issues/', '/settings/stats/issues/'],
+      ['/settings/stats/health/', '/settings/stats/health/'],
 
       ['/join-request/acme', '/join-request/'],
       ['/join-request/acme/', '/join-request/'],

@@ -86,6 +86,8 @@ class ActionTarget(FlexibleIntEnum):
     TEAM = 2
     # The target_identifier is an id from the SentryApp model in Sentry
     SENTRY_APP = 3
+    # There is no target_identifier, but we want to send notifications to the issue owners
+    ISSUE_OWNERS = 4
 
     @classmethod
     def as_choices(cls) -> tuple[tuple[int, str], ...]:
@@ -94,6 +96,7 @@ class ActionTarget(FlexibleIntEnum):
             (cls.USER.value, "user"),
             (cls.TEAM.value, "team"),
             (cls.SENTRY_APP.value, "sentry_app"),
+            (cls.ISSUE_OWNERS.value, "issue_owners"),
         )
 
 
@@ -187,10 +190,10 @@ class NotificationActionProject(Model):
     __relocation_scope__ = {RelocationScope.Global, RelocationScope.Organization}
 
     project = FlexibleForeignKey("sentry.Project")
-    action = FlexibleForeignKey("sentry.NotificationAction")
+    action = FlexibleForeignKey("notifications.NotificationAction")
 
     class Meta:
-        app_label = "sentry"
+        app_label = "notifications"
         db_table = "sentry_notificationactionproject"
 
     def get_relocation_scope(self) -> RelocationScope:
@@ -217,7 +220,7 @@ class NotificationAction(AbstractNotificationAction):
     trigger_type = models.SmallIntegerField(choices=_trigger_types)
 
     class Meta:
-        app_label = "sentry"
+        app_label = "notifications"
         db_table = "sentry_notificationaction"
 
     @classmethod

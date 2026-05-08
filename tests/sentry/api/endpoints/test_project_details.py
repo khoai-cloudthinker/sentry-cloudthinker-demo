@@ -9,10 +9,10 @@ from unittest import mock
 import orjson
 from django.db import router
 from django.urls import reverse
-from sentry_relay.processing import normalize_cardinality_limit_config
 
 from sentry import audit_log
 from sentry.constants import RESERVED_PROJECT_SLUGS, ObjectStatus
+from sentry.db.pending_deletion import build_pending_deletion_key
 from sentry.deletions.models.scheduleddeletion import RegionScheduledDeletion
 from sentry.dynamic_sampling import DEFAULT_BIASES, RuleType
 from sentry.dynamic_sampling.rules.base import NEW_MODEL_THRESHOLD_IN_MINUTES
@@ -758,74 +758,6 @@ class ProjectUpdateTest(APITestCase):
         assert project.get_option("filters:react-hydration-errors", "1")
         assert project.get_option("filters:chunk-load-error", "1")
 
-    def test_custom_metrics_cardinality_limit(self):
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=1000,
-        )
-
-        config = self.project.get_option("relay.cardinality-limiter.limits")
-
-        assert config == [
-            {
-                "limit": {
-                    "id": "project-override-custom",
-                    "window": {"windowSeconds": 3600, "granularitySeconds": 600},
-                    "limit": 1000,
-                    "namespace": "custom",
-                    "scope": "name",
-                }
-            }
-        ]
-
-        limit = config[0]["limit"]
-        normalized_limit = normalize_cardinality_limit_config(limit)
-        assert normalized_limit == limit
-
-        assert resp.data["relayCustomMetricCardinalityLimit"] == 1000
-
-    def test_custom_metrics_cardinality_limit_invalid_text(self):
-        resp = self.get_error_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit="text",
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] == ["A valid integer is required."]
-
-    def test_custom_metrics_cardinality_limit_invalid_negative_number(self):
-        resp = self.get_error_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=-1000,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] == [
-            "Cardinality limit must be a non-negative integer."
-        ]
-
-    def test_custom_metrics_cardinality_limit_invalid_too_high(self):
-        resp = self.get_error_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=4_294_967_296,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] == [
-            "Cardinality limit must be smaller or equal to 4,294,967,295."
-        ]
-
-    def test_custom_metrics_cardinality_limit_accepts_none(self):
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=None,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limts", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] is None
-
-    def test_custom_metrics_cardinality_limit_gets_deleted_when_receiving_none(self):
         self.project.update_option(
             "relay.cardinality-limiter.limits",
             [
@@ -840,13 +772,6 @@ class ProjectUpdateTest(APITestCase):
                 }
             ],
         )
-        resp = self.get_success_response(
-            self.org_slug,
-            self.proj_slug,
-            relayCustomMetricCardinalityLimit=None,
-        )
-        assert self.project.get_option("replay.cardinality-limiter.limits", []) == []
-        assert resp.data["relayCustomMetricCardinalityLimit"] is None
 
     def test_bookmarks(self):
         self.get_success_response(self.org_slug, self.proj_slug, isBookmarked="false")
@@ -1034,6 +959,12 @@ class ProjectUpdateTest(APITestCase):
         resp = self.get_error_response(
             self.org_slug,
             self.proj_slug,
+            highlightContext={"! {} #$%$?": ["empty", "context", "type"]},
+        )
+        assert "Key '! {} #$%$?' is invalid" in resp.data["highlightContext"][0]
+        resp = self.get_error_response(
+            self.org_slug,
+            self.proj_slug,
             highlightContext={"bird-words": ["invalid", 123, "integer"]},
         )
         assert "must be a list of strings" in resp.data["highlightContext"][0]
@@ -1050,6 +981,11 @@ class ProjectUpdateTest(APITestCase):
         resp = self.get_error_response(self.org_slug, self.proj_slug, status_code=400, **data)
         assert self.project.get_option("sentry:store_crash_reports") is None
         assert b"storeCrashReports" in resp.content
+
+    def test_store_crash_reports_inherit_organization_settings(self):
+        resp = self.get_success_response(self.org_slug, self.proj_slug, storeCrashReports=None)
+        assert self.project.get_option("sentry:store_crash_reports") is None
+        assert resp.data["storeCrashReports"] is None
 
     def test_react_hydration_errors(self):
         options = {"filters:react-hydration-errors": False}
@@ -1161,32 +1097,6 @@ class ProjectUpdateTest(APITestCase):
         assert self.project.get_option("digests:mail:minimum_delay") == min_delay
         assert self.project.get_option("digests:mail:maximum_delay") == max_delay
 
-    def test_cap_secondary_grouping_expiry(self):
-        now = time()
-
-        response = self.get_response(self.org_slug, self.proj_slug, secondaryGroupingExpiry=0)
-        assert response.status_code == 400
-
-        expiry = int(now + 3600 * 24 * 1)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        assert response.data["secondaryGroupingExpiry"] == expiry
-
-        expiry = int(now + 3600 * 24 * 89)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        assert response.data["secondaryGroupingExpiry"] == expiry
-
-        # Larger timestamps are capped to 91 days:
-        expiry = int(now + 3600 * 24 * 365)
-        response = self.get_success_response(
-            self.org_slug, self.proj_slug, secondaryGroupingExpiry=expiry
-        )
-        expiry = response.data["secondaryGroupingExpiry"]
-        assert (now + 3600 * 24 * 90) < expiry < (now + 3600 * 24 * 92)
-
     @mock.patch("sentry.api.base.create_audit_entry")
     def test_redacted_symbol_source_secrets(self, create_audit_entry):
         with Feature(
@@ -1198,7 +1108,7 @@ class ProjectUpdateTest(APITestCase):
                 "layout": {
                     "type": "native",
                 },
-                "filetypes": ["pe"],
+                "filters": {"filetypes": ["pe"]},
                 "type": "http",
                 "url": "http://honk.beep",
                 "username": "honkhonk",
@@ -1251,7 +1161,7 @@ class ProjectUpdateTest(APITestCase):
                 "layout": {
                     "type": "native",
                 },
-                "filetypes": ["pe"],
+                "filters": {"filetypes": ["pe"]},
                 "type": "http",
                 "url": "http://honk.beep",
                 "username": "honkhonk",
@@ -1286,7 +1196,7 @@ class ProjectUpdateTest(APITestCase):
             "layout": {
                 "type": "native",
             },
-            "filetypes": ["pe"],
+            "filters": {"filetypes": ["pe"]},
             "type": "http",
             "url": "http://honk.beep",
             "username": "honkhonk",
@@ -1299,7 +1209,7 @@ class ProjectUpdateTest(APITestCase):
             "layout": {
                 "type": "native",
             },
-            "filetypes": ["pe"],
+            "filters": {"filetypes": ["pe"]},
             "type": "http",
             "url": "http://honk.beep",
             "username": "honkhonk",
@@ -1334,17 +1244,6 @@ class ProjectUpdateTest(APITestCase):
 
             assert resp.status_code == 200
             assert project.get_option("sentry:symbol_sources", orjson.dumps([source1]).decode())
-
-    @with_feature("organizations:uptime-settings")
-    def test_uptime_settings(self):
-        # test when the value is set to False
-        resp = self.get_success_response(self.org_slug, self.proj_slug, uptimeAutodetection=False)
-        assert self.project.get_option("sentry:uptime_autodetection") is False
-        assert resp.data["uptimeAutodetection"] is False
-        # test when the value is set to True
-        resp = self.get_success_response(self.org_slug, self.proj_slug, uptimeAutodetection=True)
-        assert self.project.get_option("sentry:uptime_autodetection") is True
-        assert resp.data["uptimeAutodetection"] is True
 
     @with_feature({"organizations:dynamic-sampling-custom": False})
     def test_target_sample_rate_without_feature(self):
@@ -1381,6 +1280,22 @@ class ProjectUpdateTest(APITestCase):
         self.organization.update_option("sentry:sampling_mode", DynamicSamplingMode.PROJECT.value)
         self.get_success_response(self.org_slug, self.proj_slug, targetSampleRate=0.1)
         assert self.project.get_option("sentry:target_sample_rate") == 0.1
+
+    def test_no_setting_grouping_configs(self):
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, groupingConfig="some config", status_code=400
+        )
+        assert "Grouping config cannot be manually set" in response.text
+
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, secondaryGroupingConfig="another config", status_code=400
+        )
+        assert "Secondary grouping config cannot be manually set" in response.text
+
+        response = self.get_error_response(
+            self.org_slug, self.proj_slug, secondaryGroupingExpiry=12311121, status_code=400
+        )
+        assert "Secondary grouping expiry cannot be manually set" in response.text
 
 
 class CopyProjectSettingsTest(APITestCase):
@@ -1589,7 +1504,7 @@ class ProjectDeleteTest(APITestCase):
         super().setUp()
         self.login_as(user=self.user)
 
-    @mock.patch("sentry.db.mixin.uuid4")
+    @mock.patch("sentry.db.pending_deletion.uuid4")
     def _delete_project_and_assert_deleted(self, mock_uuid4_mixin):
         mock_uuid4_mixin.return_value = self.get_mock_uuid()
 
@@ -1607,7 +1522,7 @@ class ProjectDeleteTest(APITestCase):
         assert project.slug == "abc123"
         assert OrganizationOption.objects.filter(
             organization_id=project.organization_id,
-            key=project.build_pending_deletion_key(),
+            key=build_pending_deletion_key(project),
         ).exists()
         deleted_project = DeletedProject.objects.get(slug=self.project.slug)
         self.assert_valid_deleted_log(deleted_project, self.project)
@@ -1648,7 +1563,7 @@ class ProjectDeleteTest(APITestCase):
         mock_call_seer_delete_project_grouping_records.assert_called_with(args=[self.project.id])
 
 
-class TestProjectDetailsDynamicSamplingBase(APITestCase, ABC):
+class TestProjectDetailsBase(APITestCase, ABC):
     endpoint = "sentry-api-0-project-details"
     method = "put"
 
@@ -1656,7 +1571,6 @@ class TestProjectDetailsDynamicSamplingBase(APITestCase, ABC):
         self.org_slug = self.project.organization.slug
         self.proj_slug = self.project.slug
         self.login_as(user=self.user)
-        self.new_ds_flag = "organizations:dynamic-sampling"
         self._apply_old_date_to_project_and_org()
 
     def _apply_old_date_to_project_and_org(self):
@@ -1671,11 +1585,12 @@ class TestProjectDetailsDynamicSamplingBase(APITestCase, ABC):
         self.project.update(date_added=old_date)
 
 
-class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingBase):
+class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsBase):
     endpoint = "sentry-api-0-project-details"
 
     def setUp(self):
         super().setUp()
+        self.new_ds_flag = "organizations:dynamic-sampling"
         self.url = reverse(
             "sentry-api-0-project-details",
             kwargs={
@@ -1709,7 +1624,7 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
         so they should get their actual bias preferences.
         """
 
-        new_biases = [{"id": "boostEnvironments", "active": False}]
+        new_biases = [{"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False}]
         self.project.update_option("sentry:dynamic_sampling_biases", new_biases)
         with Feature(
             {
@@ -1720,22 +1635,20 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
                 self.organization.slug, self.project.slug, method="get"
             )
             assert response.data["dynamicSamplingBiases"] == [
-                {"id": "boostEnvironments", "active": False},
-                {
-                    "id": "boostLatestRelease",
-                    "active": True,
-                },
-                {"id": "ignoreHealthChecks", "active": True},
-                {"id": "boostKeyTransactions", "active": True},
-                {"id": "boostLowVolumeTransactions", "active": True},
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": True},
+                {"id": RuleType.IGNORE_HEALTH_CHECKS_RULE.value, "active": True},
+                {"id": RuleType.BOOST_KEY_TRANSACTIONS_RULE.value, "active": True},
+                {"id": RuleType.BOOST_LOW_VOLUME_TRANSACTIONS_RULE.value, "active": True},
                 {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": True},
                 {"id": RuleType.RECALIBRATION_RULE.value, "active": True},
+                {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": False},
             ]
 
     def test_get_dynamic_sampling_biases_with_previously_assigned_biases(self):
         self.project.update_option(
             "sentry:dynamic_sampling_biases",
-            [{"id": "boostEnvironments", "active": False}],
+            [{"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False}],
         )
 
         with Feature(
@@ -1747,16 +1660,14 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
                 self.organization.slug, self.project.slug, method="get"
             )
             assert response.data["dynamicSamplingBiases"] == [
-                {"id": "boostEnvironments", "active": False},
-                {
-                    "id": "boostLatestRelease",
-                    "active": True,
-                },
-                {"id": "ignoreHealthChecks", "active": True},
-                {"id": "boostKeyTransactions", "active": True},
-                {"id": "boostLowVolumeTransactions", "active": True},
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": True},
+                {"id": RuleType.IGNORE_HEALTH_CHECKS_RULE.value, "active": True},
+                {"id": RuleType.BOOST_KEY_TRANSACTIONS_RULE.value, "active": True},
+                {"id": RuleType.BOOST_LOW_VOLUME_TRANSACTIONS_RULE.value, "active": True},
                 {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": True},
                 {"id": RuleType.RECALIBRATION_RULE.value, "active": True},
+                {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": False},
             ]
 
     def test_dynamic_sampling_bias_activation(self):
@@ -1767,7 +1678,7 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
         self.project.update_option(
             "sentry:dynamic_sampling_biases",
             [
-                {"id": "boostEnvironments", "active": False},
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
                 {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": False},
             ],
         )
@@ -1792,7 +1703,7 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
                 HTTP_AUTHORIZATION=authorization,
                 data={
                     "dynamicSamplingBiases": [
-                        {"id": "boostEnvironments", "active": True},
+                        {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": True},
                     ]
                 },
             )
@@ -1811,7 +1722,7 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
         self.project.update_option(
             "sentry:dynamic_sampling_biases",
             [
-                {"id": "boostEnvironments", "active": True},
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": True},
                 {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": False},
             ],
         )
@@ -1836,7 +1747,7 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
                 HTTP_AUTHORIZATION=authorization,
                 data={
                     "dynamicSamplingBiases": [
-                        {"id": "boostEnvironments", "active": False},
+                        {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
                         {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": False},
                     ]
                 },
@@ -1870,16 +1781,14 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
         Test when user is on a new plan and is trying to update dynamic sampling features of a new plan
         """
         new_biases = [
-            {"id": "boostEnvironments", "active": False},
-            {
-                "id": "boostLatestRelease",
-                "active": False,
-            },
-            {"id": "ignoreHealthChecks", "active": False},
-            {"id": "boostKeyTransactions", "active": False},
-            {"id": "boostLowVolumeTransactions", "active": False},
+            {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+            {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": False},
+            {"id": RuleType.IGNORE_HEALTH_CHECKS_RULE.value, "active": False},
+            {"id": RuleType.BOOST_KEY_TRANSACTIONS_RULE.value, "active": False},
+            {"id": RuleType.BOOST_LOW_VOLUME_TRANSACTIONS_RULE.value, "active": False},
             {"id": RuleType.BOOST_REPLAY_ID_RULE.value, "active": False},
             {"id": RuleType.RECALIBRATION_RULE.value, "active": False},
+            {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": False},
         ]
         with Feature(
             {
@@ -1959,6 +1868,142 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
                 "Error: Only 'id' and 'active' fields are allowed for bias."
             ]
 
+    def test_dynamic_sampling_bias_enable_audit_log(self):
+        """Test that enabling a dynamic sampling bias creates the correct audit log entry."""
+        with self.feature("organizations:dynamic-sampling"):
+            # Start with default biases
+            with outbox_runner():
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=DEFAULT_BIASES
+                )
+
+                # Enable a specific bias
+                updated_biases = [
+                    {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": True},
+                ]
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=updated_biases
+                )
+
+            # Check audit log entry was created
+            with assume_test_silo_mode(SiloMode.CONTROL):
+                audit_entry = AuditLogEntry.objects.get(
+                    organization_id=self.organization.id,
+                    event=audit_log.get_event_id("SAMPLING_BIAS_ENABLED"),
+                    target_object=self.project.id,
+                )
+                assert audit_entry is not None
+                assert audit_entry.data["name"] == RuleType.MINIMUM_SAMPLE_RATE_RULE.value
+
+    def test_dynamic_sampling_bias_disable_audit_log(self):
+        """Test that disabling a dynamic sampling bias creates the correct audit log entry."""
+        with self.feature("organizations:dynamic-sampling"):
+            # Start with a bias enabled
+            with outbox_runner():
+                initial_biases = [{"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": True}]
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=initial_biases
+                )
+
+                # Disable the bias
+                disabled_biases = [{"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False}]
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=disabled_biases
+                )
+
+            # Check audit log entry was created
+            with assume_test_silo_mode(SiloMode.CONTROL):
+                audit_entry = AuditLogEntry.objects.get(
+                    organization_id=self.organization.id,
+                    event=audit_log.get_event_id("SAMPLING_BIAS_DISABLED"),
+                    target_object=self.project.id,
+                )
+                assert audit_entry is not None
+                assert audit_entry.data["name"] == RuleType.BOOST_ENVIRONMENTS_RULE.value
+
+    def test_dynamic_sampling_bias_add_new_bias_audit_log(self):
+        """Test that adding a new bias to existing biases creates the correct audit log entry."""
+        with self.feature("organizations:dynamic-sampling"):
+            # Start with some initial biases
+            initial_biases = [
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": False},
+            ]
+            with outbox_runner():
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=initial_biases
+                )
+
+                # Add a new bias that's enabled
+                expanded_biases = [
+                    {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                    {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": False},
+                    {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": True},
+                ]
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=expanded_biases
+                )
+
+            # Check audit log entry was created for the newly enabled bias
+            with assume_test_silo_mode(SiloMode.CONTROL):
+                audit_entry = AuditLogEntry.objects.get(
+                    organization_id=self.organization.id,
+                    event=audit_log.get_event_id("SAMPLING_BIAS_ENABLED"),
+                    target_object=self.project.id,
+                )
+                assert audit_entry is not None
+                assert audit_entry.data["name"] == RuleType.MINIMUM_SAMPLE_RATE_RULE.value
+
+    def test_dynamic_sampling_bias_add_new_inactive_bias_no_audit_log(self):
+        """Test that adding a new bias as inactive does not create an audit log entry."""
+        with self.feature("organizations:dynamic-sampling"):
+            # Start with some initial biases
+            initial_biases = [
+                {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": False},
+            ]
+            with outbox_runner():
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=initial_biases
+                )
+
+                # Add a new bias that's inactive
+                expanded_biases = [
+                    {"id": RuleType.BOOST_ENVIRONMENTS_RULE.value, "active": False},
+                    {"id": RuleType.BOOST_LATEST_RELEASES_RULE.value, "active": False},
+                    {"id": RuleType.MINIMUM_SAMPLE_RATE_RULE.value, "active": False},
+                ]
+                self.get_success_response(
+                    self.org_slug, self.proj_slug, dynamicSamplingBiases=expanded_biases
+                )
+
+            # Check that no audit log entry was created for the inactive bias
+            with assume_test_silo_mode(SiloMode.CONTROL):
+                audit_entries = AuditLogEntry.objects.filter(
+                    organization_id=self.organization.id,
+                    event=audit_log.get_event_id("SAMPLING_BIAS_ENABLED"),
+                    target_object=self.project.id,
+                )
+                assert audit_entries.count() == 0
+
+
+class TestTempestProjectDetails(TestProjectDetailsBase):
+    endpoint = "sentry-api-0-project-details"
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse(
+            "sentry-api-0-project-details",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+        self.login_as(user=self.user)
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            token = ApiToken.objects.create(user=self.user, scope_list=["project:write"])
+        self.authorization = f"Bearer {token.token}"
+
     @with_feature("organizations:tempest-access")
     def test_put_tempest_fetch_screenshots(self):
         # assert default value is False, and that put request updates the value
@@ -1987,3 +2032,118 @@ class TestProjectDetailsDynamicSamplingBiases(TestProjectDetailsDynamicSamplingB
             self.organization.slug, self.project.slug, method="get"
         )
         assert "tempestFetchScreenshots" not in response.data
+
+    @with_feature("organizations:tempest-access")
+    def test_put_tempest_fetch_dumps(self):
+        # assert default value is False, and that put request updates the value
+        assert self.project.get_option("sentry:tempest_fetch_dumps") is False
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchDumps=True
+        )
+        assert response.data["tempestFetchDumps"] is True
+        assert self.project.get_option("sentry:tempest_fetch_dumps") is True
+
+    def test_put_tempest_fetch_dumps_without_feature_flag(self):
+        self.get_error_response(
+            self.organization.slug, self.project.slug, method="put", tempestFetchDumps=True
+        )
+
+    @with_feature("organizations:tempest-access")
+    def test_get_tempest_fetch_dumps_options(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchDumps" in response.data
+        assert response.data["tempestFetchDumps"] is False
+
+    def test_get_tempest_fetch_dumps_options_without_feature_flag(self):
+        response = self.get_success_response(
+            self.organization.slug, self.project.slug, method="get"
+        )
+        assert "tempestFetchDumps" not in response.data
+
+
+class TestSeerProjectDetails(TestProjectDetailsBase):
+    endpoint = "sentry-api-0-project-details"
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse(
+            "sentry-api-0-project-details",
+            kwargs={
+                "organization_id_or_slug": self.project.organization.slug,
+                "project_id_or_slug": self.project.slug,
+            },
+        )
+        self.login_as(user=self.user)
+        with assume_test_silo_mode(SiloMode.CONTROL):
+            token = ApiToken.objects.create(user=self.user, scope_list=["project:write"])
+        self.authorization = f"Bearer {token.token}"
+
+    def test_autofix_automation_tuning(self):
+        # Test without feature flag - should fail
+        resp = self.get_error_response(
+            self.org_slug, self.proj_slug, autofixAutomationTuning="off", status_code=400
+        )
+        assert (
+            "trigger-autofix-on-issue-summary feature enabled"
+            in resp.data["autofixAutomationTuning"][0]
+        )
+        assert self.project.get_option("sentry:autofix_automation_tuning") == "off"  # default
+
+        # Test with feature flag but invalid value - should fail
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_error_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="invalid", status_code=400
+            )
+            assert '"invalid" is not a valid choice.' in resp.data["autofixAutomationTuning"][0]
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "off"  # default
+
+            # Test with feature flag and valid value - should succeed
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="medium"
+            )
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "medium"
+            assert resp.data["autofixAutomationTuning"] == "medium"
+
+            # Test setting back to off
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, autofixAutomationTuning="off"
+            )
+            assert self.project.get_option("sentry:autofix_automation_tuning") == "off"
+            assert resp.data["autofixAutomationTuning"] == "off"
+
+    def test_seer_scanner_automation(self):
+        # Test without feature flag - should fail
+        resp = self.get_error_response(
+            self.org_slug, self.proj_slug, seerScannerAutomation=False, status_code=400
+        )
+        assert (
+            "trigger-autofix-on-issue-summary feature enabled"
+            in resp.data["seerScannerAutomation"][0]
+        )
+        assert self.project.get_option("sentry:seer_scanner_automation") is True  # default
+
+        # Test with feature flag but invalid value - should fail
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_error_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation="invalid", status_code=400
+            )
+            assert "Must be a valid boolean." in resp.data["seerScannerAutomation"][0]
+            assert self.project.get_option("sentry:seer_scanner_automation") is True  # default
+
+        # Test with feature flag and valid value - should succeed
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation=False
+            )
+            assert self.project.get_option("sentry:seer_scanner_automation") is False
+            assert resp.data["seerScannerAutomation"] is False
+
+        # Test setting back to on
+        with self.feature("organizations:trigger-autofix-on-issue-summary"):
+            resp = self.get_success_response(
+                self.org_slug, self.proj_slug, seerScannerAutomation=True
+            )
+            assert self.project.get_option("sentry:seer_scanner_automation") is True
+            assert resp.data["seerScannerAutomation"] is True

@@ -23,8 +23,7 @@ import type {SpanSlug} from 'sentry/utils/performance/suspectSpans/types';
 import useApi from 'sentry/utils/useApi';
 import {useLocation} from 'sentry/utils/useLocation';
 import {useNavigate} from 'sentry/utils/useNavigate';
-
-import {getExclusiveTimeDisplayedValue} from '../utils';
+import {getExclusiveTimeDisplayedValue} from 'sentry/views/performance/transactionSummary/transactionSpans/utils';
 
 type Props = {
   eventView: EventView;
@@ -59,7 +58,7 @@ export default function ExclusiveTimeTimeSeries(props: Props) {
     'percentileArray(spans_exclusive_time, 0.99)',
   ];
 
-  const handleLegendSelectChanged = legendChange => {
+  const handleLegendSelectChanged = (legendChange: any) => {
     const {selected} = legendChange;
     const unselected = Object.keys(selected).filter(key => !selected[key]);
 
@@ -121,14 +120,14 @@ export default function ExclusiveTimeTimeSeries(props: Props) {
                   top: '40px',
                   bottom: '0px',
                 },
-                colors: theme.charts.getColorPalette(yAxis.length - 2),
+                colors: theme.chart.getColorPalette(yAxis.length - 1),
                 seriesOptions: {
                   showSymbol: false,
                 },
                 tooltip: {
                   trigger: 'axis' as const,
                   // p50() coerces the axis to be time based
-                  valueFormatter: (value, _seriesName) =>
+                  valueFormatter: (value: any, _seriesName: any) =>
                     tooltipFormatter(value, 'duration'),
                 },
                 xAxis: timeframe

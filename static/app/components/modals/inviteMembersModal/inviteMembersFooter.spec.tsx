@@ -10,13 +10,11 @@ import {
 import InviteMembersFooter from 'sentry/components/modals/inviteMembersModal/inviteMembersFooter';
 
 describe('InviteRowControlNew', function () {
-  const renderComponent = props => {
+  const renderComponent = (props: any) => {
     render(
-      <InviteMembersContext.Provider
-        value={{...defaultInviteProps, ...props, willInvite: true}}
-      >
+      <InviteMembersContext value={{...defaultInviteProps, ...props, willInvite: true}}>
         <InviteMembersFooter canSend />
-      </InviteMembersContext.Provider>,
+      </InviteMembersContext>,
       {organization: OrganizationFixture()}
     );
   };

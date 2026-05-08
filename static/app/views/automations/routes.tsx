@@ -1,21 +1,22 @@
-import Feature from 'sentry/components/acl/feature';
 import {IndexRoute, Route} from 'sentry/components/route';
-import {makeLazyloadComponent as make} from 'sentry/routes';
+import {makeLazyloadComponent as make} from 'sentry/makeLazyloadComponent';
 
-export function AutomationRoutes() {
-  return (
-    <Feature features="workflow-engine-ui">
-      <Route path="/automations/" withOrgPath>
-        <IndexRoute component={make(() => import('sentry/views/automations/list'))} />
-        <Route
-          path=":automationId/"
-          component={make(() => import('sentry/views/automations/detail'))}
-        />
-        <Route
-          path=":automationId/edit/"
-          component={make(() => import('sentry/views/automations/edit'))}
-        />
-      </Route>
-    </Feature>
-  );
-}
+export const automationRoutes = (
+  <Route path="automations/">
+    <IndexRoute component={make(() => import('sentry/views/automations/list'))} />
+    <Route path="new">
+      <IndexRoute component={make(() => import('sentry/views/automations/new'))} />
+      <Route
+        path="settings/"
+        component={make(() => import('sentry/views/automations/new-settings'))}
+      />
+    </Route>
+    <Route path=":automationId/">
+      <IndexRoute component={make(() => import('sentry/views/automations/detail'))} />
+      <Route
+        path="edit/"
+        component={make(() => import('sentry/views/automations/edit'))}
+      />
+    </Route>
+  </Route>
+);
